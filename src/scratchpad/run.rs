@@ -838,22 +838,37 @@ fn script_functions(ast: &AST) -> Vec<ScriptFunction> {
         .collect()
 }
 
-/// The documentation of a function: its doc-comment lines without their markers, joined by line breaks.
+/// The documentation of a function: its doc-comment lines without their markers, joined by line breaks. Rhai merges the
+/// consecutive `///` lines written above a script function into a single comment, so every comment is split into lines
+/// before its marker is removed; a `/** ... */` block stays a single entry. Absent when there is none.
 fn doc_of(comments: &[&str]) -> Option<String> {
-    let lines: Vec<String> = comments.iter().filter_map(|comment| doc_line(comment)).collect();
+    let lines: Vec<String> = comments
+        .iter()
+        .filter_map(|comment| doc_line(comment))
+        .flatten()
+        .collect();
     (!lines.is_empty()).then_some(lines.join("\n"))
 }
 
-/// The text of one doc-comment, without its marker (`///` or `/**` ... `*/`); `None` for an ordinary comment.
-fn doc_line(comment: &str) -> Option<String> {
-    comment
-        .strip_prefix("///")
-        .map(|text| text.trim().to_owned())
-        .or_else(|| {
-            comment
-                .strip_prefix("/**")
-                .map(|text| text.trim_end_matches("*/").trim().to_owned())
-        })
+/// The documentation lines of one comment: a `/** ... */` block gives a single line, as before; the consecutive `///`
+/// lines that Rhai merges into one comment are read one by one, each stripped of its leading whitespace and its
+/// marker, and the empty ones dropped. `None` for an ordinary comment.
+fn doc_line(comment: &str) -> Option<Vec<String>> {
+    if let Some(text) = comment.strip_prefix("/**") {
+        return Some(vec![text.trim_end_matches("*/").trim().to_owned()]);
+    }
+    if !comment.starts_with("///") {
+        return None;
+    }
+    Some(
+        comment
+            .lines()
+            .filter_map(|line| line.strip_prefix("///"))
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
 }
 
 /// A function signature as the candidates show it: `name(a, b)`.
@@ -2651,6 +2666,78 @@ mod tests {
             "1",
             "the value alone is rendered: {}",
             outcome.text()
+        );
+    }
+
+    // Scenario: les lignes `///` consécutives d'une fonction du LLM perdent leurs marqueurs
+    #[tokio::test]
+    async fn consecutive_doc_lines_of_an_llm_function_lose_their_markers() {
+        let pad = Scratchpad::new(plain());
+        let defined = eval(&pad, "/// Doubles a.\n/// Usage: f(2)\nfn f(a) { a * 2 }").await;
+        assert_eq!(
+            defined.status(),
+            RunStatus::Ok,
+            "the definition runs: {}",
+            defined.text()
+        );
+        let listed = eval(
+            &pad,
+            r#"functions("script")[0].path + " | " + functions("script")[0].doc"#,
+        )
+        .await;
+        assert_eq!(
+            listed.status(),
+            RunStatus::Ok,
+            "the listing runs: {}",
+            listed.text()
+        );
+        assert_eq!(
+            listed.text(),
+            "f | Doubles a.\nUsage: f(2)",
+            "the documentation without any `///` marker"
+        );
+    }
+
+    // Scenario: les blancs de tête et les lignes `///` vides d'une fonction du LLM. The `///` lines of the definition
+    // are indented in the script and one line of the middle is an empty `///`, and the documentation must keep neither
+    // leading blanks nor empty lines.
+    #[tokio::test]
+    async fn indented_and_empty_doc_lines_of_an_llm_function_are_cleaned() {
+        let pad = Scratchpad::new(plain());
+        let defined = eval(
+            &pad,
+            "    /// Doubles a.\n    ///\n    /// Usage: f(2)\n    fn f(a) { a * 2 }",
+        )
+        .await;
+        assert_eq!(
+            defined.status(),
+            RunStatus::Ok,
+            "the definition runs: {}",
+            defined.text()
+        );
+        let listed = eval(
+            &pad,
+            r#"functions("script")[0].path + " | " + functions("script")[0].doc"#,
+        )
+        .await;
+        assert_eq!(
+            listed.status(),
+            RunStatus::Ok,
+            "the listing runs: {}",
+            listed.text()
+        );
+        let doc = listed.text().strip_prefix("f | ").expect("the entry is listed");
+        assert_eq!(
+            doc, "Doubles a.\nUsage: f(2)",
+            "no leading blank and no empty line, the non-empty lines joined by `\\n`"
+        );
+        assert!(
+            !doc.lines().any(str::is_empty),
+            "no empty line in the documentation"
+        );
+        assert!(
+            doc.lines().all(|line| !line.starts_with(char::is_whitespace)),
+            "no leading blank in any line of the documentation"
         );
     }
 }

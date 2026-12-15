@@ -175,12 +175,14 @@ fn describe_capability(name: &str, metadata: Option<&RegistryMetadata>) -> Optio
     (described > 0).then_some(descriptor)
 }
 
-/// Documentation of a function of the metadata: its comment lines without the `///` markers, one line each.
-/// Absent when there is none.
+/// Documentation of a function of the metadata: its comment lines without the `///` markers, one line each. Rhai merges
+/// the consecutive `///` lines of a function written in Rhai into a single comment joined by newlines, so each comment is
+/// read line by line. Absent when there is none.
 fn doc_of(comments: &[String]) -> Option<String> {
     let lines: Vec<&str> = comments
         .iter()
-        .map(|comment| comment.trim_start_matches('/').trim())
+        .flat_map(|comment| comment.lines())
+        .map(|line| line.trim_start_matches('/').trim())
         .filter(|line| !line.is_empty())
         .collect();
     if lines.is_empty() {
@@ -478,7 +480,7 @@ mod tests {
         Scratchpad, ScratchpadEngine, ScratchpadLimits, ScriptErrorClass,
     };
     use crate::session::{CancelHandle, Redactor};
-    use rhai::{FuncRegistration, ImmutableString, Module, Shared};
+    use rhai::{Engine, FuncRegistration, ImmutableString, Module, Scope, Shared};
 
     /// A base engine with the default limits and no presented group.
     fn base() -> ScratchpadEngine {
@@ -1233,6 +1235,83 @@ mod tests {
                     ))
             ],
             "a module with exactly one direct function gets a descriptor with that one function"
+        );
+    }
+
+    // Scenario: les lignes `///` consécutives d'une fonction écrite en Rhai perdent leurs marqueurs. The toolset
+    // is written in Rhai and compiled by rhai (no hand-built string list): rhai merges the consecutive `///`
+    // lines into one comment, and the descriptors read it line by line, without any marker.
+    #[test]
+    fn consecutive_doc_lines_of_a_rhai_toolset_lose_their_markers() {
+        let source = "\
+/// Reads a file.
+/// Usage: read_file(#{path: \"a\"})
+/// Returns its text.
+fn read_file(path) { path }";
+        let engine = Engine::new();
+        let ast = engine.compile(source).expect("the Rhai source compiles");
+        let module = Module::eval_ast_as_new(Scope::new(), &ast, &engine).expect("the module evaluates");
+        let registry = Capabilities::compiled()
+            .with_module("files", Shared::new(module))
+            .expect("a fresh name");
+        let found: Vec<ModuleDescriptor> = descriptors_from_capabilities(&registry)
+            .into_iter()
+            .filter(|descriptor| descriptor.name == "files")
+            .collect();
+        assert_eq!(found.len(), 1, "the module is described once");
+        let functions = found
+            .first()
+            .map(|descriptor| descriptor.functions.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            functions,
+            vec![FunctionDescriptor::new(
+                // The metadata of a compiled Rhai source gives no parameter name: the generic name applies
+                // (inspect.sdd task #6).
+                "read_file",
+                &["arg1"],
+                Some("Reads a file.\nUsage: read_file(#{path: \"a\"})\nReturns its text.")
+            )],
+            "the three comment lines are documented one by one, without any `///` marker"
+        );
+    }
+
+    // Scenario: les blancs de tête et les lignes `///` vides d'une fonction écrite en Rhai (inspect.sdd #10). The
+    // toolset is written in Rhai and compiled by rhai (no hand-built string list): the `///` lines are indented in the
+    // source and one line of the middle is an empty `///`, and the documentation must keep neither leading blanks nor
+    // empty lines.
+    #[test]
+    fn indented_and_empty_doc_lines_of_a_rhai_toolset_are_cleaned() {
+        let source = "\
+            /// Reads a file.
+            ///
+            /// Returns its text.
+            fn read_file(path) { path }";
+        let engine = Engine::new();
+        let ast = engine.compile(source).expect("the Rhai source compiles");
+        let module = Module::eval_ast_as_new(Scope::new(), &ast, &engine).expect("the module evaluates");
+        let registry = Capabilities::compiled()
+            .with_module("files", Shared::new(module))
+            .expect("a fresh name");
+        let found: Vec<ModuleDescriptor> = descriptors_from_capabilities(&registry)
+            .into_iter()
+            .filter(|descriptor| descriptor.name == "files")
+            .collect();
+        assert_eq!(found.len(), 1, "the module is described once");
+        let functions = found
+            .first()
+            .map(|descriptor| descriptor.functions.clone())
+            .unwrap_or_default();
+        assert_eq!(
+            functions,
+            vec![FunctionDescriptor::new(
+                // The metadata of a compiled Rhai source gives no parameter name: the generic name applies
+                // (inspect.sdd task #6).
+                "read_file",
+                &["arg1"],
+                Some("Reads a file.\nReturns its text.")
+            )],
+            "no leading blank and no empty line, the non-empty lines joined by `\\n`"
         );
     }
 

@@ -233,11 +233,14 @@ fn entry(function: &MetadataFunction, path: String, origin: Origin) -> FunctionE
     )
 }
 
-/// Documentation of a function: its `///` comments without the marker, one line each. Absent when there is none.
+/// Documentation of a function: its `///` comments without the marker, one line each. Rhai merges the consecutive
+/// `///` lines of a function written in Rhai into a single comment joined by newlines, so each comment is read line by
+/// line. Absent when there is none.
 fn doc_of(comments: &[String]) -> Option<String> {
     let lines: Vec<&str> = comments
         .iter()
-        .map(|comment| comment.trim_start_matches('/').trim())
+        .flat_map(|comment| comment.lines())
+        .map(|line| line.trim_start_matches('/').trim())
         .filter(|line| !line.is_empty())
         .collect();
     if lines.is_empty() {
@@ -808,7 +811,7 @@ mod tests {
         Presentation, PresentedModule, PresentedSkill, PresentedToolset, ScratchpadLimits,
         register_format_functions,
     };
-    use rhai::{Array, Dynamic, Engine, FuncRegistration, Map, Module, Shared};
+    use rhai::{Array, Dynamic, Engine, FuncRegistration, Map, Module, Scope, Shared};
     use std::sync::Arc;
 
     /// Module `grafana` with `loki_query(query, range)` documented, and a dependency `dep` that is not presented.
@@ -1333,6 +1336,77 @@ mod tests {
             entry.doc(),
             Some("Usage: first(a)\nMiddle.\nUsage: second(b)"),
             "both lines stay in the documentation"
+        );
+    }
+
+    // Scenario: les lignes `///` consécutives d'une fonction écrite en Rhai perdent leurs marqueurs
+    #[test]
+    fn consecutive_doc_lines_of_a_rhai_function_lose_their_markers() {
+        let source = "\
+/// Reads a file.
+/// Usage: read_file(#{path: \"a\"})
+/// Returns its text.
+fn read_file(path) { path }";
+        let mut engine = Engine::new();
+        let ast = engine.compile(source).expect("the Rhai source compiles");
+        let module = Module::eval_ast_as_new(Scope::new(), &ast, &engine).expect("the module evaluates");
+        let _registered = engine.register_static_module("files", Shared::new(module));
+        let presentation = Presentation::new()
+            .with_module(PresentedModule::new("files", Shared::new(Module::new())).expect("valid name"))
+            .expect("the module is presented");
+        let catalog = Catalog::build(&engine, &presentation, &[]).expect("the catalog builds");
+        let entry = catalog
+            .functions()
+            .iter()
+            .find(|entry| entry.path() == "files::read_file")
+            .expect("the entry exists");
+        assert_eq!(
+            entry.doc(),
+            Some("Reads a file.\nUsage: read_file(#{path: \"a\"})\nReturns its text."),
+            "no `///` marker reaches the documentation"
+        );
+        assert_eq!(
+            entry.usage(),
+            Some("read_file(#{path: \"a\"})"),
+            "the usage line, although it is the second one"
+        );
+    }
+
+    // Scenario: les blancs de tête et les lignes `///` vides d'une fonction écrite en Rhai. The toolset is written in
+    // Rhai and compiled by rhai (no hand-built string list): the `///` lines are indented in the source and one line of
+    // the middle is an empty `///`, and the documentation must keep neither leading blanks nor empty lines.
+    #[test]
+    fn indented_and_empty_doc_lines_of_a_rhai_function_are_cleaned() {
+        let source = "\
+            /// Reads a file.
+            ///
+            /// Returns its text.
+            fn read_file(path) { path }";
+        let mut engine = Engine::new();
+        let ast = engine.compile(source).expect("the Rhai source compiles");
+        let module = Module::eval_ast_as_new(Scope::new(), &ast, &engine).expect("the module evaluates");
+        let _registered = engine.register_static_module("files", Shared::new(module));
+        let presentation = Presentation::new()
+            .with_module(PresentedModule::new("files", Shared::new(Module::new())).expect("valid name"))
+            .expect("the module is presented");
+        let catalog = Catalog::build(&engine, &presentation, &[]).expect("the catalog builds");
+        let entry = catalog
+            .functions()
+            .iter()
+            .find(|entry| entry.path() == "files::read_file")
+            .expect("the entry exists");
+        let doc = entry.doc().expect("the function is documented");
+        assert_eq!(
+            doc, "Reads a file.\nReturns its text.",
+            "no leading blank and no empty line, the non-empty lines joined by `\\n`"
+        );
+        assert!(
+            !doc.lines().any(str::is_empty),
+            "no empty line in the documentation"
+        );
+        assert!(
+            doc.lines().all(|line| !line.starts_with(char::is_whitespace)),
+            "no leading blank in any line of the documentation"
         );
     }
 
