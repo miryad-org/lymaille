@@ -298,10 +298,15 @@ struct Table {
     last_run: u64,
 }
 
+/// The allowed list of the registry: the name of each sub-agent mapped to its result schema and its number of
+/// corrections. The keys are the list of allowed names.
+type Declared = BTreeMap<String, (Value, u32)>;
+
 /// Registry of the runs of the sub-agents of one main session.
 pub struct RunRegistry<L> {
     launcher: Arc<L>,
-    declared: BTreeMap<String, (Value, u32)>,
+    /// The allowed list, behind a lock so that `set_subagents` can replace it on a living registry.
+    declared: Mutex<Declared>,
     reporter: Arc<Reporter>,
     table: Mutex<Table>,
 }
@@ -337,7 +342,7 @@ impl<L: SubagentLauncher> RunRegistry<L> {
         }
         Ok(Self {
             launcher,
-            declared,
+            declared: Mutex::new(declared),
             reporter: Arc::new(Reporter {
                 sink,
                 clock,
@@ -374,7 +379,8 @@ impl<L: SubagentLauncher> RunRegistry<L> {
         cancel: &CancelHandle,
         session: &SessionId,
     ) -> DelegationResult<RunHandle> {
-        if !self.declared.contains_key(subagent) {
+        let known = self.lock_declared()?.contains_key(subagent);
+        if !known {
             return Err(DelegationError::UnknownSubagent {
                 name: subagent.to_owned(),
             });
@@ -390,14 +396,21 @@ impl<L: SubagentLauncher> RunRegistry<L> {
         cancel: &CancelHandle,
         resume: Option<SessionId>,
     ) -> DelegationResult<RunHandle> {
-        let Some((schema, corrections)) = self.declared.get(subagent) else {
-            return Err(DelegationError::UnknownSubagent {
-                name: subagent.to_owned(),
-            });
+        // Read under the lock of the declared list, then released: the lock of the table is taken alone, never with it.
+        let (schema, corrections) = {
+            let declared = self.lock_declared()?;
+            let Some((schema, corrections)) = declared.get(subagent) else {
+                return Err(DelegationError::UnknownSubagent {
+                    name: subagent.to_owned(),
+                });
+            };
+            let copied = (schema.clone(), *corrections);
+            drop(declared);
+            copied
         };
         // Checked before anything is registered: the spawn below needs the runtime, and a refusal must leave no entry behind.
         let _runtime = Handle::try_current().map_err(|_absent| DelegationError::NoRuntime)?;
-        let collector = Arc::new(ResultCollector::new(subagent, schema, *corrections)?);
+        let collector = Arc::new(ResultCollector::new(subagent, &schema, corrections)?);
         let child = cancel.child();
         let resumed = resume.is_some();
         let entry = {
@@ -416,7 +429,7 @@ impl<L: SubagentLauncher> RunRegistry<L> {
                 subagent: subagent.to_owned(),
                 session,
                 restored: false,
-                normalized: Normalized::new(subagent, schema, *corrections)?,
+                normalized: Normalized::new(subagent, &schema, corrections)?,
                 collector: Arc::clone(&collector),
                 cancel: child.clone(),
                 done: watch::channel(false).0,
@@ -525,11 +538,14 @@ impl<L: SubagentLauncher> RunRegistry<L> {
     ///
     /// Each restored run is registered with its counter moved past its number, so that new runs are numbered after it.
     pub fn restore(&self, records: Vec<RunRecord>) -> DelegationResult<()> {
+        // The allowed list is read once under its own lock and released before the lock of the table: the two locks
+        // are never held at once.
+        let declared = self.lock_declared()?.clone();
         let mut table = self.lock()?;
         let mut restored = Vec::with_capacity(records.len());
         let mut seen = BTreeSet::new();
         for record in records {
-            let Some((schema, corrections)) = self.declared.get(record.subagent()) else {
+            let Some((schema, corrections)) = declared.get(record.subagent()) else {
                 return Err(DelegationError::UnknownSubagent {
                     name: record.subagent().to_owned(),
                 });
@@ -572,6 +588,58 @@ impl<L: SubagentLauncher> RunRegistry<L> {
         Ok(())
     }
 
+    /// The highest run number the registry assigned or restored so far, `0` for a fresh registry.
+    ///
+    /// The host saves it with the [`RunRecord`] and gives it to a fresh registry through [`RunRegistry::restore_run_counter`],
+    /// so that the next run takes a number past it and a sub-agent session `<main session>-<run>` is never used twice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DelegationError::Poisoned`] when the lock of the registry is poisoned.
+    pub fn run_counter(&self) -> DelegationResult<u64> {
+        Ok(self.lock()?.last_run)
+    }
+
+    /// Raises the counter of the run numbers to `number` when it is higher, and never lowers it.
+    ///
+    /// Gives back to a fresh registry the counter saved with the [`RunRecord`]: after a restart the next run takes a number
+    /// past it, so the sub-agent session `<main session>-<run>` is never used twice. A number below the counter is accepted
+    /// and leaves it untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DelegationError::Poisoned`] when the lock of the registry is poisoned.
+    pub fn restore_run_counter(&self, number: u64) -> DelegationResult<()> {
+        let mut table = self.lock()?;
+        table.last_run = table.last_run.max(number);
+        drop(table);
+        Ok(())
+    }
+
+    /// Replaces the allowed list of the living registry (`sebt3/lymaille#33`): the same table as the first parameter of
+    /// [`RunRegistry::new`], the name of each allowed sub-agent mapped to its result schema and its number of
+    /// corrections.
+    ///
+    /// Every schema is compiled first, all-or-nothing: a refusal leaves the current list in place. Then the list is
+    /// replaced at once. The runs in progress, restored or concluded, their unread results, the counter and the event
+    /// hub are left untouched; a run in progress of a sub-agent removed from the list goes to its end with the
+    /// collectors it already has. [`RunRegistry::start`], [`RunRegistry::resume`] and [`RunRegistry::restore`] read
+    /// the new list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DelegationError::InvalidSchema`] when a schema does not compile as a JSON Schema, leaving the
+    /// current list in place, and [`DelegationError::Poisoned`] when the lock of the declared list is poisoned.
+    pub fn set_subagents(&self, declared: BTreeMap<String, (Value, u32)>) -> DelegationResult<()> {
+        for (subagent, (schema, corrections)) in &declared {
+            let _checked = ResultCollector::new(subagent, schema, *corrections)?;
+        }
+        let mut current = self.lock_declared()?;
+        *current = declared;
+        drop(current);
+        Ok(())
+    }
+
     /// Run registered under `run`.
     fn find(&self, run: &RunId) -> DelegationResult<Arc<Entry>> {
         let entry = self.lock()?.entries.get(run).cloned();
@@ -583,6 +651,13 @@ impl<L: SubagentLauncher> RunRegistry<L> {
     /// Locks the table. A poisoned lock is reported, never recovered: the table may hold a half-written run.
     fn lock(&self) -> DelegationResult<MutexGuard<'_, Table>> {
         self.table.lock().map_err(|_poisoned| DelegationError::Poisoned)
+    }
+
+    /// Locks the declared list. A poisoned lock is reported, never recovered: the list may hold a half-written entry.
+    fn lock_declared(&self) -> DelegationResult<MutexGuard<'_, Declared>> {
+        self.declared
+            .lock()
+            .map_err(|_poisoned| DelegationError::Poisoned)
     }
 }
 
@@ -1917,6 +1992,101 @@ mod tests {
         let _stopped = bounded_wait(&rig.registry, handle.run()).await;
     }
 
+    // Scenario: le compteur survit à un redémarrage
+    #[tokio::test]
+    async fn the_run_counter_survives_a_restart() {
+        let rig = rig(&["awaiting"]);
+        let caller = CancelHandle::new();
+        let first = rig
+            .registry
+            .start("awaiting", "task", &caller)
+            .expect("a declared sub-agent starts");
+        let second = rig
+            .registry
+            .start("awaiting", "task", &caller)
+            .expect("a declared sub-agent starts");
+        caller.cancel();
+        let _one = bounded_wait(&rig.registry, first.run()).await;
+        let _two = bounded_wait(&rig.registry, second.run()).await;
+        assert_eq!(
+            rig.registry.run_counter().expect("the counter is read"),
+            2,
+            "the counter of the first registry is the highest number assigned"
+        );
+        let restarted = rig_with(
+            &["awaiting"],
+            Arc::new(RecordingSink::new()),
+            Arc::new(EventHub::new()),
+            Arc::new(Scripted::new()),
+        );
+        restarted
+            .registry
+            .restore_run_counter(2)
+            .expect("the restored counter is taken");
+        let fresh = CancelHandle::new();
+        let handle = restarted
+            .registry
+            .start("awaiting", "task", &fresh)
+            .expect("a declared sub-agent starts");
+        assert_eq!(
+            handle.run().as_str(),
+            "run-3",
+            "the new run takes the number past the restored counter"
+        );
+        settle_until(|| restarted.launcher.requests().len() == 1).await;
+        let requests = restarted.launcher.requests();
+        assert_eq!(
+            requests,
+            vec![(
+                SessionId::new("main-session-run-3").expect("a non-empty identifier"),
+                false
+            )],
+            "the run keeps the session of its number, on a fresh, not resumed session"
+        );
+        fresh.cancel();
+        let _finished = bounded_wait(&restarted.registry, handle.run()).await;
+    }
+
+    // Scenario: restore_run_counter ne fait jamais reculer le compteur
+    #[tokio::test]
+    async fn restore_run_counter_never_lowers_the_counter() {
+        let rig = rig(&["awaiting"]);
+        rig.registry
+            .restore(vec![sample_record("run-5", "awaiting", "session-5")])
+            .expect("the record is restored");
+        rig.registry
+            .restore_run_counter(2)
+            .expect("a lower counter is accepted");
+        assert_eq!(
+            rig.registry.run_counter().expect("the counter is read"),
+            5,
+            "a lower counter never lowers the counter"
+        );
+        let caller = CancelHandle::new();
+        let handle = rig
+            .registry
+            .start("awaiting", "task", &caller)
+            .expect("a declared sub-agent starts");
+        assert_eq!(
+            handle.run().as_str(),
+            "run-6",
+            "the run takes the number past the counter still at 5"
+        );
+        caller.cancel();
+        let _stopped = bounded_wait(&rig.registry, handle.run()).await;
+    }
+
+    // Scenario: un registre neuf a un compteur à zéro
+    #[tokio::test]
+    async fn a_fresh_registry_has_a_zero_counter() {
+        let rig = rig(&["answering"]);
+        assert_eq!(
+            rig.registry.run_counter().expect("the counter is read"),
+            0,
+            "a fresh registry has its counter at zero"
+        );
+    }
+
     // Scenario: resume refuse une session qui n'appartient pas à un run restauré de ce sous-agent
     #[tokio::test]
     async fn resume_refuses_a_session_of_no_restored_run_of_that_subagent() {
@@ -3086,5 +3256,145 @@ mod tests {
                 "max_turns {max_turns} gives {expected_calls} model call(s); 0 is treated as 1"
             );
         }
+    }
+
+    // --- live allowed list (sebt3/lymaille#33) --------------------------------------------------------------------
+
+    // Scenario: remplacer la liste autorisée garde runs, résultats et compteur
+    #[tokio::test]
+    async fn replacing_the_allowed_list_keeps_runs_results_and_the_counter() {
+        let rig = rig(&["answering"]);
+        let done = rig
+            .registry
+            .start("answering", "task", &CancelHandle::new())
+            .expect("a declared sub-agent starts");
+        rig.launcher.release();
+        settle_until(|| matches!(rig.registry.status(done.run()), Ok(RunProgress::Ended(_)))).await;
+        let caller = CancelHandle::new();
+        let running = rig
+            .registry
+            .start("answering", "task", &caller)
+            .expect("a declared sub-agent starts");
+        rig.registry
+            .set_subagents(declared(&["reviewer"]))
+            .expect("a valid list replaces the allowed one");
+        let RunProgress::Ended(outcome) = rig.registry.status(done.run()).expect("the ended run is known")
+        else {
+            panic!("run-1 ended before the replacement, its outcome stands");
+        };
+        assert_eq!(
+            outcome.status(),
+            SubagentStatus::Valid,
+            "the ended run keeps its outcome after the replacement"
+        );
+        assert_eq!(
+            outcome.result(),
+            Some(&json!({"answer": ANSWER})),
+            "its unread result is still readable after the replacement"
+        );
+        rig.launcher.release();
+        let finished = bounded_wait(&rig.registry, running.run()).await;
+        assert_eq!(
+            finished.status(),
+            SubagentStatus::Valid,
+            "the run in progress of a removed sub-agent goes to its end"
+        );
+        assert_eq!(
+            finished.result(),
+            Some(&json!({"answer": ANSWER})),
+            "it ends with the collector it already had"
+        );
+        assert_eq!(
+            rig.registry.run_counter().expect("the counter is read"),
+            2,
+            "the replacement does not touch the counter"
+        );
+        let refused = rig.registry.start("answering", "task", &CancelHandle::new());
+        assert!(
+            matches!(&refused, Err(DelegationError::UnknownSubagent { name }) if name == "answering"),
+            "a sub-agent absent from the new list is refused by start"
+        );
+        let third = rig
+            .registry
+            .start("reviewer", "task", &caller)
+            .expect("a sub-agent of the new list starts");
+        assert_eq!(
+            third.run().as_str(),
+            "run-3",
+            "the sub-agent of the new list takes the next number"
+        );
+        rig.launcher.release();
+        let third_outcome = bounded_wait(&rig.registry, third.run()).await;
+        assert_eq!(
+            third_outcome.status(),
+            SubagentStatus::Valid,
+            "the run of the new sub-agent goes to its end"
+        );
+    }
+
+    // Scenario: une liste dont un schéma est invalide ne remplace rien
+    #[tokio::test]
+    async fn a_list_with_an_invalid_schema_replaces_nothing() {
+        let rig = rig(&["answering"]);
+        let mut refused_list = declared(&["answering", "reviewer"]);
+        let _previous = refused_list.insert(
+            "broken".to_owned(),
+            (json!({"type": "entier"}), DEFAULT_CORRECTIONS),
+        );
+        let refused = rig.registry.set_subagents(refused_list);
+        assert!(
+            matches!(&refused, Err(DelegationError::InvalidSchema { subagent, .. }) if subagent == "broken"),
+            "a list with a schema that does not compile is refused, naming the sub-agent"
+        );
+        let only_new = rig.registry.start("reviewer", "task", &CancelHandle::new());
+        assert!(
+            matches!(&only_new, Err(DelegationError::UnknownSubagent { name }) if name == "reviewer"),
+            "the refused list does not replace the allowed one: reviewer is not allowed"
+        );
+        let caller = CancelHandle::new();
+        let handle = rig
+            .registry
+            .start("answering", "task", &caller)
+            .expect("the old list is still in force");
+        assert_eq!(
+            handle.run().as_str(),
+            "run-1",
+            "the refused replacement took no run number"
+        );
+        rig.launcher.release();
+        let _stopped = bounded_wait(&rig.registry, handle.run()).await;
+    }
+
+    // Must: liste autorisée vivante — « Verrou empoisonné : Poisoned »
+    #[tokio::test]
+    async fn a_poisoned_declared_lock_is_reported_and_never_recovered() {
+        let rig = rig(&["answering"]);
+        let _poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = rig.registry.declared.lock().expect("a fresh lock");
+            panic!("poison the declared lock on purpose");
+        }));
+        let session = SessionId::new("nope").expect("a non-empty text makes a session identifier");
+        assert!(
+            matches!(
+                rig.registry.start("answering", "task", &CancelHandle::new()),
+                Err(DelegationError::Poisoned)
+            ),
+            "a start on a poisoned declared lock is reported, never recovered"
+        );
+        assert!(
+            matches!(
+                rig.registry.set_subagents(declared(&["answering"])),
+                Err(DelegationError::Poisoned)
+            ),
+            "a replacement on a poisoned declared lock is reported, never recovered"
+        );
+        assert!(
+            matches!(
+                rig.registry
+                    .resume("answering", "task", &CancelHandle::new(), &session),
+                Err(DelegationError::Poisoned)
+            ),
+            "a resume on a poisoned declared lock is reported, never recovered"
+        );
     }
 }
