@@ -105,6 +105,11 @@ Scenario: le niveau d'une entrée de brouillon se porte
   When level est lu sur chacune
   Then la première rend `None`, la seconde rend `Shared`, et list_drafts rend toujours des maps `{kind, name}` sans niveau
 
+Scenario: un drapeau optionnel absent vaut faux
+  Given un rôle de brouillon de toolset sans clé `required`, puis un autre avec `required: true`, puis un autre avec `required: false`
+  When le brouillon est lu
+  Then le premier rôle n'est pas requis, le deuxième l'est, le troisième ne l'est pas ; une valeur non booléenne est refusée avec un texte qui nomme la clé et le type trouvé
+
 Tasks:
   [x] #1 Tests puis implémentation (lot T1), déclaration dans ./mod.rs et ré-export dans ../lib.rs.
   [x] #2 Posé : les types de contexte n'ont pas de brouillon dans @ContextTypeStore ; le brouillon vit dans le @DraftStore de l'hôte (`put_type_draft`, `get_type_draft`). À confirmer par le développeur principal.
@@ -114,3 +119,5 @@ Tasks:
   [x] #4 Remplacement de skill et test du plafond de rendu (Décision du 2026-10-31 (lot T2, lacune relevée à la validation de T1)) : dépend de ./toolset.sdd #P7.
   [x] #5 Lot 0.3.1-B (`sebt3/lymaille#13` point 4, `agent-sessions/toolsets#FR-23`, `AC-18`) : test du Scenario « le niveau d'une entrée de brouillon se porte », vu échouer, puis le champ optionnel de @DraftEntry, @DraftEntry::with_level et @DraftEntry::level. @DraftEntry n'est pas sérialisé : aucun changement de format. Aucun appelant de @DraftEntry::new ne change.
       Validé le 2026-11-18 (validator) : rouge E0599 vu ; deux tests (None/Shared ; maps `{kind, name}` du module Rhai inchangées) ; le mutant de la ligne du diff est neutralisé par le compilateur (`unused_mut` deny), non par un test — consigné comme tel. Survivant relevé HORS tâche, à ouvrir en durcissement dans ce fichier : `flag_of` (builder.rs:214, `false → true` sur drapeau optionnel absent), lacune préexistante depuis T1. `scripts/check` vert hors `dependencies` (RUSTSEC-2026-0543 `chrono`, préexistant, précédent `SKIP=deny`). Clôt la part FR-23/`AC-18` du lot.
+  [x] #6 `sebt3/lymaille#19`, `flag_of` : durcir les tests (le mutant `false → true` sur drapeau absent survit, relevé 2026-11-18) selon le Scenario ci-dessus ; aucune modification du code de production attendue. Vérifier le mutant : `scripts/mutants` sur le fichier si le script le permet, sinon muter à la main `map_or(Ok(false)` en `map_or(Ok(true)` et constater le test rouge, puis restaurer.
+      Validé le 2026-12-15 (validator PASS ; mutations manuelles tuées ; `SKIP=deny scripts/check` vert, 1674 tests).

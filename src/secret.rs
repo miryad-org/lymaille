@@ -8,7 +8,9 @@
 ///
 /// The default heuristic ([`DefaultSecretDetector`]) flags credentials in a URL (`://` followed by `@`), `sk-` at the
 /// start of the text, and anywhere on a word boundary the prefix `sk-` or `Bearer`, in any ASCII case, followed by a
-/// plausible token of at least 16 characters.
+/// plausible token of at least 16 characters. A word boundary is the start of the text or a preceding character that
+/// is not ASCII alphanumeric (so a non-ASCII letter such as `é` is a boundary), and the spaces between the prefix and
+/// the token are any Unicode whitespace, tab included.
 pub trait SecretDetector: Send + Sync {
     /// Returns true when `text` looks like a secret.
     fn looks_like_secret(&self, text: &str) -> bool;
@@ -18,7 +20,9 @@ pub trait SecretDetector: Send + Sync {
 ///
 /// A text looks like a secret when it holds credentials in a URL (`://` followed by `@`), or starts with `sk-`, or
 /// carries the prefix `sk-` or `Bearer`, in any ASCII case, on a word boundary followed by a plausible token: at least
-/// 16 characters of `A-Z a-z 0-9 . _ ~ + / = -`, right after the prefix or after its spaces.
+/// 16 characters of `A-Z a-z 0-9 . _ ~ + / = -`, right after the prefix or after its whitespace. A word boundary is
+/// the start of the text or a preceding character that is not ASCII alphanumeric; the whitespace is any Unicode
+/// whitespace, tab included.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DefaultSecretDetector;
@@ -33,9 +37,10 @@ impl SecretDetector for DefaultSecretDetector {
 ///
 /// - credentials in a URL: `://` followed by `@` somewhere after it;
 /// - `sk-` at the very start of the text, whatever follows it;
-/// - anywhere in the text, on a word boundary (the start, or a preceding character that is not alphanumeric), the
-///   prefix `sk-` or `Bearer`, ignoring ASCII case, followed by a plausible token: at least 16 characters of
-///   `A-Z a-z 0-9 . _ ~ + / = -`, right after the prefix or after its spaces.
+/// - anywhere in the text, on a word boundary (the start, or a preceding character that is not ASCII alphanumeric,
+///   so a non-ASCII letter such as `é` is a boundary), the prefix `sk-` or `Bearer`, ignoring ASCII case, followed by
+///   a plausible token: at least 16 characters of `A-Z a-z 0-9 . _ ~ + / = -`, right after the prefix or after its
+///   whitespace (any Unicode whitespace, tab included).
 ///
 /// Never panics: the boundary and the prefixes are read character by character, and a prefix that does not land on a
 /// character boundary never matches.
@@ -82,19 +87,19 @@ fn has_prefixed_token(text: &str, prefix: &str) -> bool {
 }
 
 /// Tells whether `index`, a character boundary of `text`, is the start of a word: the start of the text, or a
-/// preceding character that is not alphanumeric.
+/// preceding character that is not ASCII alphanumeric (so a non-ASCII letter such as `é` is a boundary).
 fn on_word_boundary(text: &str, index: usize) -> bool {
     index == 0
         || text
             .get(..index)
             .and_then(|before| before.chars().next_back())
-            .is_none_or(|previous| !previous.is_alphanumeric())
+            .is_none_or(|previous| !previous.is_ascii_alphanumeric())
 }
 
 /// Tells whether `rest` starts with a plausible token: at least [`MIN_TOKEN_LEN`] characters of the token alphabet
-/// right away, or after the prefix's spaces.
+/// right away, or after the prefix's whitespace (any Unicode whitespace, tab included).
 fn has_plausible_token(rest: &str) -> bool {
-    rest.trim_start_matches(' ')
+    rest.trim_start()
         .chars()
         .take_while(|c| is_token_char(*c))
         .count()
@@ -223,6 +228,28 @@ mod tests {
                 "a multi-byte text must not look like a secret: {text}"
             );
         }
+    }
+
+    // Scenario: un préfixe collé à une lettre non-ASCII est vu (the é is written escaped: clippy::non_ascii_literal
+    // forbids the raw form)
+    #[test]
+    fn a_prefix_glued_to_a_non_ascii_letter_is_seen() {
+        for text in ["\u{e9}Bearer abcdefghijklmnop0123", "\u{e9}sk-abcdefghijklmnop0"] {
+            assert!(
+                looks_like_secret(text),
+                "a prefix glued to a non-ASCII letter must look like a secret: {text}"
+            );
+        }
+    }
+
+    // Scenario: une tabulation entre `Bearer` et le jeton est vue
+    #[test]
+    fn a_tab_between_bearer_and_the_token_is_seen() {
+        let text = "Bearer\tabcdefghijklmnop0123";
+        assert!(
+            looks_like_secret(text),
+            "a tab between the prefix and the token must look like a secret: {text}"
+        );
     }
 
     // Scenario: un détecteur de l'hôte remplace le défaut

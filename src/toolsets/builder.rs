@@ -1276,4 +1276,66 @@ mod tests {
             "the map carries no level: {text}"
         );
     }
+
+    // Scenario: un drapeau optionnel absent vaut faux (builder.sdd #6, sebt3/lymaille#19)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_absent_optional_flag_is_false() {
+        let host = Host::default();
+        let script = r#"toolset_builder::put_toolset_draft(#{
+            name: "grafana",
+            version: "1.0.0",
+            description: "Grafana queries",
+            functions: "fn query(expr) { expr }",
+            roles: [
+                #{ name: "absent" },
+                #{ name: "forced", required: true },
+                #{ name: "explicit", required: false }
+            ]
+        })"#;
+        let outcome = run(&pad(&host), script).await;
+        assert_eq!(outcome.status(), RunStatus::Ok, "{}", outcome.text());
+        let draft = host.draft("grafana").expect("the draft is readable");
+        let roles = draft.roles();
+        assert!(
+            !roles.get("absent").expect("the role is declared").required(),
+            "a role without the `required` key is not required"
+        );
+        assert!(
+            roles.get("forced").expect("the role is declared").required(),
+            "`required: true` marks the role as required"
+        );
+        assert!(
+            !roles.get("explicit").expect("the role is declared").required(),
+            "`required: false` leaves the role optional"
+        );
+        // A non-boolean value is refused with a text naming the key and the type found.
+        let broken = run(
+            &pad(&host),
+            r#"toolset_builder::put_toolset_draft(#{
+                name: "alerts",
+                version: "1.0.0",
+                description: "Alerts",
+                functions: "fn query(expr) { expr }",
+                roles: [#{ name: "broken", required: "yes" }]
+            })"#,
+        )
+        .await;
+        assert_eq!(
+            broken.status(),
+            RunStatus::Failed(ScriptErrorClass::Runtime),
+            "{}",
+            broken.text()
+        );
+        assert!(
+            broken.text().contains("required"),
+            "the key is named: {}",
+            broken.text()
+        );
+        assert!(
+            broken.text().contains("string"),
+            "the type found is named: {}",
+            broken.text()
+        );
+        assert!(host.draft("alerts").is_none(), "nothing is written");
+    }
 }
