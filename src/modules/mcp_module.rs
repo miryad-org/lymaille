@@ -489,10 +489,13 @@ impl<C: McpConnector> ToolCall<C> {
     }
 }
 
-/// The failure of a call that is not an unreachable server.
+/// The failure of a call that is not an unreachable server. A crossed limit is a tool failure with the text of the
+/// connector, never retried (`sebt3/lymaille#41`).
 fn failure_of(error: McpError) -> CallFailure {
     match error {
-        McpError::Failed(text) | McpError::Unreachable(text) => CallFailure::Failed(text),
+        McpError::Failed(text) | McpError::Unreachable(text) | McpError::LimitExceeded(text) => {
+            CallFailure::Failed(text)
+        }
     }
 }
 
@@ -1362,6 +1365,38 @@ mod tests {
         assert!(!text.contains("unreachable"), "{text}");
         assert_eq!(reconnects_of(&sink).len(), 1, "one attempt only");
         assert_eq!(connector.order(), vec!["call_tool", "reconnect", "call_tool"]);
+        assert_eq!(calls_of(&sink)[0].status, "error");
+    }
+
+    // Must (mcp_module.sdd, sebt3/lymaille#41): a LimitExceeded is rendered as a tool failure with the connector's text,
+    // never retried and never reconnected
+    #[tokio::test(flavor = "multi_thread")]
+    async fn limit_exceeded_is_a_tool_failure_never_retried() {
+        let connector = Arc::new(OrderedConnector::new(vec![Err(McpError::LimitExceeded(
+            "the answer went beyond the 1 MiB limit".to_owned(),
+        ))]));
+        let sink = Arc::new(RecordingSink::new());
+        let engine = engine_with(&connector, env(&sink, quick())).await;
+        let text = error_text(engine.eval::<Dynamic>("grafana::get_pods(#{})"));
+        assert!(
+            text.contains("the tool failed"),
+            "the failure is rendered as a tool failure: {text}"
+        );
+        assert!(
+            text.contains("the answer went beyond the 1 MiB limit"),
+            "the connector's text, the crossed limit, is kept: {text}"
+        );
+        assert!(!text.contains("unreachable"), "not an unreachable: {text}");
+        assert_eq!(
+            reconnects_of(&sink),
+            no_reconnects(),
+            "no retry and no reconnection"
+        );
+        assert_eq!(
+            connector.order(),
+            vec!["call_tool"],
+            "a single call reaches the connector"
+        );
         assert_eq!(calls_of(&sink)[0].status, "error");
     }
 

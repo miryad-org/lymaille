@@ -19,6 +19,11 @@ pub enum McpError {
     /// retry.
     #[error("the MCP server failed: {0}")]
     Failed(String),
+    /// The server answered beyond one of the limits of the connector (bytes, tools, pages). The text names the crossed
+    /// limit, never the content of the answer nor the URL. The caller neither reconnects nor retries: the same server
+    /// would answer the same (`sebt3/lymaille#41`).
+    #[error("the MCP server answered beyond a limit: {0}")]
+    LimitExceeded(String),
 }
 
 /// A tool as an MCP server describes it: its name, its description and its input schema.
@@ -108,8 +113,8 @@ pub trait McpLister: Send + Sync {
     ///
     /// # Errors
     ///
-    /// Returns [`McpError::Unreachable`] when the server does not answer, and [`McpError::Failed`] when its answer is
-    /// unreadable.
+    /// Returns [`McpError::Unreachable`] when the server does not answer, [`McpError::Failed`] when its answer is
+    /// unreadable, and [`McpError::LimitExceeded`] when its answer goes beyond one of the limits of the connector.
     fn list_tools(&self) -> impl Future<Output = Result<Vec<McpTool>, McpError>> + Send;
 }
 
@@ -119,8 +124,9 @@ pub trait McpConnector: McpLister {
     ///
     /// # Errors
     ///
-    /// Returns [`McpError::Unreachable`] when the server does not answer, and [`McpError::Failed`] when the server answers
-    /// with an error (unknown tool, error of the tool, unreadable answer).
+    /// Returns [`McpError::Unreachable`] when the server does not answer, [`McpError::Failed`] when the server answers
+    /// with an error (unknown tool, error of the tool, unreadable answer), and [`McpError::LimitExceeded`] when its
+    /// answer goes beyond one of the limits of the connector.
     fn call_tool(
         &self,
         name: &str,
@@ -551,6 +557,11 @@ mod tests {
         assert_eq!(
             McpError::Failed("unknown tool".to_owned()).to_string(),
             "the MCP server failed: unknown tool"
+        );
+        // Scenario (mcp.sdd #8, sebt3/lymaille#41): display of the crossed limit
+        assert_eq!(
+            McpError::LimitExceeded("the 1 MiB answer limit".to_owned()).to_string(),
+            "the MCP server answered beyond a limit: the 1 MiB answer limit"
         );
     }
 

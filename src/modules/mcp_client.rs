@@ -17,8 +17,8 @@ use rmcp::handler::client::ClientHandler;
 )]
 use rmcp::model::LoggingMessageNotificationParam;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, CustomNotification, ResourceUpdatedNotificationParam,
-    TaskStatusNotificationParams, Tool,
+    CallToolRequestParams, CallToolResult, CustomNotification, PaginatedRequestParams,
+    ResourceUpdatedNotificationParam, TaskStatusNotificationParams, Tool,
 };
 use rmcp::service::ClientInitializeError;
 use rmcp::service::NotificationContext;
@@ -41,16 +41,35 @@ pub struct McpClientConfig {
     url: String,
     request_timeout: Duration,
     connect_timeout: Duration,
+    /// Maximum bytes of an answer of the server (`sebt3/lymaille#41`).
+    max_response_bytes: usize,
+    /// Maximum tools of a listing (`sebt3/lymaille#41`).
+    max_tools: usize,
+    /// Maximum pages of a listing (`sebt3/lymaille#41`).
+    max_pages: usize,
 }
 
+/// The default byte cap of an answer: 1 MiB (`sebt3/lymaille#41`).
+const DEFAULT_MAX_RESPONSE_BYTES: usize = 1_048_576;
+
+/// The default cap of a listing: 500 tools (`sebt3/lymaille#41`).
+const DEFAULT_MAX_TOOLS: usize = 500;
+
+/// The default cap of a listing: 20 pages (`sebt3/lymaille#41`).
+const DEFAULT_MAX_PAGES: usize = 20;
+
 impl McpClientConfig {
-    /// Builds a configuration for the server at `url`, with 30 s per request and 10 s to connect.
+    /// Builds a configuration for the server at `url`, with 30 s per request, 10 s to connect, 1 MiB of answer,
+    /// 500 tools and 20 pages per listing.
     #[must_use]
     pub fn new(url: &str) -> Self {
         Self {
             url: url.to_owned(),
             request_timeout: Duration::from_secs(30),
             connect_timeout: Duration::from_secs(10),
+            max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
+            max_tools: DEFAULT_MAX_TOOLS,
+            max_pages: DEFAULT_MAX_PAGES,
         }
     }
 
@@ -67,14 +86,41 @@ impl McpClientConfig {
         self.connect_timeout = timeout;
         self
     }
+
+    /// Sets the maximum bytes of an answer of the server. A value of 0 is accepted as is: every answer then crosses
+    /// the cap (`sebt3/lymaille#41`).
+    #[must_use]
+    pub const fn with_max_response_bytes(mut self, bytes: usize) -> Self {
+        self.max_response_bytes = bytes;
+        self
+    }
+
+    /// Sets the maximum tools of a listing. A value of 0 is accepted as is: any tool then crosses the cap
+    /// (`sebt3/lymaille#41`).
+    #[must_use]
+    pub const fn with_max_tools(mut self, tools: usize) -> Self {
+        self.max_tools = tools;
+        self
+    }
+
+    /// Sets the maximum pages of a listing. A value of 0 is accepted as is: any page then crosses the cap
+    /// (`sebt3/lymaille#41`).
+    #[must_use]
+    pub const fn with_max_pages(mut self, pages: usize) -> Self {
+        self.max_pages = pages;
+        self
+    }
 }
 
 impl fmt::Debug for McpClientConfig {
-    // Not the URL: it may carry a token in its query.
+    // Not the URL: it may carry a token in its query. The caps are not secrets: they show.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("McpClientConfig")
             .field("request_timeout", &self.request_timeout)
             .field("connect_timeout", &self.connect_timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("max_tools", &self.max_tools)
+            .field("max_pages", &self.max_pages)
             .finish_non_exhaustive()
     }
 }
@@ -212,6 +258,10 @@ impl<A: McpAuth> RmcpConnector<A> {
         if let Some(token) = headers.bearer() {
             transport_config = transport_config.auth_header(token);
         }
+        // The byte cap of the connector is the byte cap of the transport: `rmcp` then refuses an answer beyond it
+        // instead of reading it (`sebt3/lymaille#41`).
+        transport_config.max_sse_event_size = self.config.max_response_bytes;
+        transport_config.max_json_response_size = self.config.max_response_bytes;
         let transport = StreamableHttpClientTransport::from_config(transport_config);
         let opened = timeout(
             self.config.connect_timeout,
@@ -238,6 +288,40 @@ impl<A: McpAuth> RmcpConnector<A> {
             .await
             .map_err(|_elapsed| McpError::Unreachable("the request timed out".to_owned()))?
             .map_err(|error| service_error(&error))
+    }
+
+    /// Follows the cursor of `tools/list` page by page, stopping at the caps of the configuration
+    /// (`sebt3/lymaille#41`): a listing beyond `max_pages` pages or beyond `max_tools` tools fails with
+    /// `LimitExceeded`; nothing is silently truncated.
+    async fn list_all_pages(&self, peer: &Peer<RoleClient>) -> Result<Vec<Tool>, McpError> {
+        let mut tools: Vec<Tool> = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut pages = 0usize;
+        loop {
+            let params = cursor
+                .as_ref()
+                .map(|next| PaginatedRequestParams::default().with_cursor(Some(next.clone())));
+            let page = self.bounded(peer.list_tools(params)).await?;
+            tools.extend(page.tools);
+            pages = pages.saturating_add(1);
+            if pages > self.config.max_pages {
+                return Err(McpError::LimitExceeded(format!(
+                    "the listing went beyond max_pages ({} pages)",
+                    self.config.max_pages
+                )));
+            }
+            if tools.len() > self.config.max_tools {
+                return Err(McpError::LimitExceeded(format!(
+                    "the listing went beyond max_tools ({} tools)",
+                    self.config.max_tools
+                )));
+            }
+            let Some(next) = page.next_cursor else {
+                break;
+            };
+            cursor = Some(next);
+        }
+        Ok(tools)
     }
 }
 
@@ -297,12 +381,27 @@ fn status_after(text: &str, marker: &str) -> Option<String> {
     (digits.len() == 3).then_some(digits)
 }
 
+/// The run of digits that follows `marker` in `text`, if any.
+fn digits_after(text: &str, marker: &str) -> Option<String> {
+    let (_, rest) = text.split_once(marker)?;
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    (!digits.is_empty()).then_some(digits)
+}
+
 /// Fallback of [`classify`]: `HttpStatusError` is not reachable through the `source` chain of the transport error (only its
 /// text is), and the errors that carry a `reqwest::Error` cannot be named without depending on `reqwest`, so the text is
-/// read. The texts are those of `rmcp` 3.8.0 (`unexpected server response: HTTP 403 Forbidden: ...` for a refusal,
+/// read. The texts are those of `rmcp` 3.11.0 (`unexpected server response: HTTP 403 Forbidden: ...` for a refusal,
 /// `... error: HTTP 503` for a 429 or a 5xx); a test per case warns when `rmcp` changes them. Any other text is never
 /// rendered: it carries the URL of the server, which may hold a token. The body of the answer is never repeated.
 fn classify_text(text: &str) -> McpError {
+    // `StreamableHttpError::ResponseBodyTooLarge` (rmcp 3.11) is `StreamableHttpError<reqwest::Error>`: not nameable
+    // without depending on `reqwest`, so its text is read. It names the cap the transport received, which is
+    // `max_response_bytes` of the configuration (`sebt3/lymaille#41`).
+    if let Some(size) = digits_after(text, "HTTP response body exceeded the maximum size of ") {
+        return McpError::LimitExceeded(format!(
+            "the answer of the server went beyond max_response_bytes ({size} bytes)"
+        ));
+    }
     if let Some(status) = status_after(text, "unexpected server response: HTTP ")
         && status.starts_with('4')
     {
@@ -366,7 +465,7 @@ fn tool_value(result: &CallToolResult) -> Result<Value, McpError> {
 impl<A: McpAuth> McpLister for RmcpConnector<A> {
     async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
         let peer = self.peer().await?;
-        let tools = self.bounded(peer.list_all_tools()).await?;
+        let tools = self.list_all_pages(&peer).await?;
         Ok(tools.iter().map(mcp_tool).collect())
     }
 }
@@ -455,6 +554,14 @@ mod tests {
         Notify,
         /// Like `Notify`, but sends 300 numbered notifications before the result.
         Flood,
+        /// Answers `tools/list` with a single tool whose description is far beyond 4 KiB (`sebt3/lymaille#41`).
+        BigList,
+        /// Answers the tool `big` with a text far beyond 4 KiB (`sebt3/lymaille#41`).
+        BigCall,
+        /// Answers `tools/list` with one tool per page and `count` pages in all (`sebt3/lymaille#41`).
+        Pages(usize),
+        /// Answers `tools/list` with a single SSE event holding an answer far beyond 4 KiB (`sebt3/lymaille#41`).
+        SseBig,
     }
 
     /// A request the fake server received: its JSON-RPC method (empty when it has none) and its headers, in lower case.
@@ -610,6 +717,18 @@ mod tests {
         let _closed = stream.shutdown().await;
     }
 
+    /// Writes an event stream answer holding a single event: the JSON-RPC answer itself, however large it is, then
+    /// closes. The event alone then crosses the byte cap of the transport (`sebt3/lymaille#41`).
+    async fn respond_with_one_event(stream: &mut TcpStream, answer: &Value) {
+        let body = format!("data: {answer}\n\n");
+        let head = format!(
+            "HTTP/1.1 200 X\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+            body.len()
+        );
+        let _written = stream.write_all(format!("{head}{body}").as_bytes()).await;
+        let _closed = stream.shutdown().await;
+    }
+
     async fn serve_connection(mut stream: TcpStream, mode: Mode, seen: Arc<Mutex<Vec<Seen>>>) {
         let Some((http_method, headers, body)) = read_request(&mut stream).await else {
             return;
@@ -653,14 +772,22 @@ mod tests {
                 respond(&mut stream, 200, &[], &answer.to_string()).await;
                 return;
             }
-            Mode::Normal | Mode::Hang(_) | Mode::BadInitialize | Mode::Notify | Mode::Flood => {}
+            Mode::Normal
+            | Mode::Hang(_)
+            | Mode::BadInitialize
+            | Mode::Notify
+            | Mode::Flood
+            | Mode::BigList
+            | Mode::BigCall
+            | Mode::Pages(_)
+            | Mode::SseBig => {}
         }
         let Some(id) = message.get("id").cloned() else {
             respond(&mut stream, 202, &[], "").await;
             return;
         };
         let mut answer = json!({"jsonrpc": "2.0", "id": id});
-        match rpc_answer(&method, &message) {
+        match rpc_answer(mode, &method, &message) {
             Ok(result) => answer["result"] = result,
             Err(error) => answer["error"] = error,
         }
@@ -671,6 +798,13 @@ mod tests {
             respond_with_notifications(&mut stream, &answer, matches!(mode, Mode::Flood)).await;
             return;
         }
+        if matches!(mode, Mode::SseBig)
+            && method == "tools/list"
+            && message.pointer("/params/cursor").is_none()
+        {
+            respond_with_one_event(&mut stream, &answer).await;
+            return;
+        }
         respond(&mut stream, 200, &[], &answer.to_string()).await;
     }
 
@@ -678,35 +812,79 @@ mod tests {
         json!({"type": "text", "text": text})
     }
 
+    /// A text far beyond 4 KiB, for the oversized answers of the fake server (`sebt3/lymaille#41`).
+    fn big_text() -> String {
+        "PAD".repeat(3000)
+    }
+
+    /// One tool per page for `Mode::Pages`: the cursor `page-k` names the page it follows (`sebt3/lymaille#41`).
+    fn tools_page(count: usize, message: &Value) -> Value {
+        let page: usize = message
+            .pointer("/params/cursor")
+            .and_then(Value::as_str)
+            .and_then(|cursor| cursor.strip_prefix("page-"))
+            .and_then(|digits| digits.parse().ok())
+            .unwrap_or(1);
+        let tool = json!({
+            "name": format!("tool-{page}"),
+            "description": "One tool of the page.",
+            "inputSchema": {"type": "object"}
+        });
+        let next_cursor = (page < count).then(|| format!("page-{}", page.saturating_add(1)));
+        json!({"tools": [tool], "nextCursor": next_cursor})
+    }
+
     /// The JSON-RPC result (or error) of the fake server for a method.
-    fn rpc_answer(method: &str, message: &Value) -> Result<Value, Value> {
+    fn rpc_answer(mode: Mode, method: &str, message: &Value) -> Result<Value, Value> {
         match method {
             "initialize" => Ok(json!({
                 "protocolVersion": "2025-11-25",
                 "capabilities": {"tools": {}},
                 "serverInfo": {"name": "fake", "version": "0.0.0"}
             })),
-            "tools/list" => {
-                if message.pointer("/params/cursor").is_none() {
-                    Ok(json!({"tools": [{
-                        "name": "echo",
-                        "description": "Echoes its input.",
-                        "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}}
-                    }], "nextCursor": "page-2"}))
-                } else {
-                    Ok(json!({"tools": [{
-                        "name": "boom",
-                        "description": "Always fails.",
-                        "inputSchema": {"type": "object"}
-                    }]}))
+            "tools/list" => match mode {
+                // A single tool whose description alone goes beyond 4 KiB (`sebt3/lymaille#41`); `Mode::SseBig`
+                // delivers the same answer as one oversized SSE event.
+                Mode::BigList | Mode::SseBig => Ok(json!({"tools": [{
+                    "name": "huge",
+                    "description": big_text(),
+                    "inputSchema": {"type": "object"}
+                }]})),
+                // One tool per page (`sebt3/lymaille#41`).
+                Mode::Pages(count) => Ok(tools_page(count, message)),
+                Mode::Normal
+                | Mode::Status(..)
+                | Mode::Hang(_)
+                | Mode::Drop
+                | Mode::BadInitialize
+                | Mode::EmptyAnswer
+                | Mode::NotJson
+                | Mode::Notify
+                | Mode::Flood
+                | Mode::BigCall => {
+                    if message.pointer("/params/cursor").is_none() {
+                        Ok(json!({"tools": [{
+                            "name": "echo",
+                            "description": "Echoes its input.",
+                            "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}}
+                        }], "nextCursor": "page-2"}))
+                    } else {
+                        Ok(json!({"tools": [{
+                            "name": "boom",
+                            "description": "Always fails.",
+                            "inputSchema": {"type": "object"}
+                        }]}))
+                    }
                 }
-            }
+            },
             "tools/call" => {
                 let name = message
                     .pointer("/params/name")
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 match name {
+                    // The text alone goes beyond 4 KiB (`sebt3/lymaille#41`).
+                    "big" if matches!(mode, Mode::BigCall) => Ok(json!({"content": [text(&big_text())]})),
                     "echo" => {
                         let msg = message
                             .pointer("/params/arguments/msg")
@@ -1221,6 +1399,147 @@ mod tests {
         assert!(!text.contains("s3cr3t"), "the URL secret shows: {text}");
         assert!(!text.contains("host"), "the URL shows: {text}");
         assert!(text.contains("McpClientConfig"), "the type is named: {text}");
+    }
+
+    // Scenario: une réponse plus grosse que le plafond d'octets est refusée (sebt3/lymaille#41)
+    #[tokio::test]
+    async fn a_list_answer_beyond_the_byte_cap_is_limit_exceeded() {
+        let server = FakeServer::start(Mode::BigList).await;
+        let config = McpClientConfig::new(&server.url_with_secret()).with_max_response_bytes(4096);
+        let connector = RmcpConnector::new(config, anonymous());
+        let error = connector
+            .list_tools()
+            .await
+            .expect_err("an answer beyond the byte cap must be refused");
+        assert!(
+            matches!(&error, McpError::LimitExceeded(text) if text.contains("max_response_bytes")),
+            "the error must be LimitExceeded and name the cap, got {error:?}"
+        );
+        let shown = error.to_string();
+        for secret in ["s3cr3t", "127.0.0.1", "PAD"] {
+            assert!(
+                !shown.contains(secret),
+                "the error must not show `{secret}` nor the URL nor the answer: {shown}"
+            );
+        }
+    }
+
+    // Scenario: un appel de tool à réponse trop grosse est refusé de même (sebt3/lymaille#41)
+    #[tokio::test]
+    async fn a_tool_answer_beyond_the_byte_cap_is_limit_exceeded() {
+        let server = FakeServer::start(Mode::BigCall).await;
+        let config = McpClientConfig::new(&server.url()).with_max_response_bytes(4096);
+        let connector = RmcpConnector::new(config, anonymous());
+        let error = connector
+            .call_tool("big", &json!({}))
+            .await
+            .expect_err("a tool answer beyond the byte cap must be refused");
+        assert!(
+            matches!(&error, McpError::LimitExceeded(text) if text.contains("max_response_bytes")),
+            "the error must be LimitExceeded and name the cap, got {error:?}"
+        );
+        let shown = error.to_string();
+        for secret in ["127.0.0.1", "PAD"] {
+            assert!(
+                !shown.contains(secret),
+                "the error must not show `{secret}` nor the URL nor the answer: {shown}"
+            );
+        }
+    }
+
+    // Scenario: trop d'outils (sebt3/lymaille#41)
+    #[tokio::test]
+    async fn more_tools_than_the_cap_is_limit_exceeded() {
+        let server = FakeServer::start(Mode::Pages(3)).await;
+        let config = McpClientConfig::new(&server.url()).with_max_tools(2);
+        let connector = RmcpConnector::new(config, anonymous());
+        let error = connector
+            .list_tools()
+            .await
+            .expect_err("three tools beyond a cap of two must be refused");
+        assert!(
+            matches!(&error, McpError::LimitExceeded(text) if text.contains("max_tools")),
+            "the error must be LimitExceeded and name the cap, got {error:?}"
+        );
+        // With a cap of three tools, the same listing succeeds.
+        let within = McpClientConfig::new(&server.url()).with_max_tools(3);
+        let tools = RmcpConnector::new(within, anonymous())
+            .list_tools()
+            .await
+            .expect("a listing within the cap of tools succeeds");
+        assert_eq!(tools.len(), 3, "the three tools are rendered");
+    }
+
+    // Scenario: trop de pages (sebt3/lymaille#41)
+    #[tokio::test]
+    async fn more_pages_than_the_cap_is_limit_exceeded() {
+        let server = FakeServer::start(Mode::Pages(3)).await;
+        let config = McpClientConfig::new(&server.url()).with_max_pages(2);
+        let connector = RmcpConnector::new(config, anonymous());
+        let error = connector
+            .list_tools()
+            .await
+            .expect_err("three pages beyond a cap of two must be refused");
+        assert!(
+            matches!(&error, McpError::LimitExceeded(text) if text.contains("max_pages")),
+            "the error must be LimitExceeded and name the cap, got {error:?}"
+        );
+        // With a cap of three pages, the same listing renders the three tools.
+        let within = McpClientConfig::new(&server.url()).with_max_pages(3);
+        let tools = RmcpConnector::new(within, anonymous())
+            .list_tools()
+            .await
+            .expect("a listing within the cap of pages succeeds");
+        assert_eq!(tools.len(), 3, "the three tools of the three pages are rendered");
+    }
+
+    // Scenario: les plafonds par défaut laissent passer un serveur ordinaire (sebt3/lymaille#41)
+    // Les scénarios « listage des tools » et « appel réussi » sont rejoués inchangés par leurs propres tests ;
+    // celui-ci épingle les plafonds par défaut qui les laissent passer.
+    #[test]
+    fn the_default_caps_let_an_ordinary_server_through() {
+        let shown = format!("{:?}", McpClientConfig::new("http://host/mcp"));
+        assert!(
+            shown.contains("max_response_bytes: 1048576"),
+            "the 1 MiB cap must show: {shown}"
+        );
+        assert!(shown.contains("max_tools: 500"), "the 500 cap must show: {shown}");
+        assert!(shown.contains("max_pages: 20"), "the 20 cap must show: {shown}");
+    }
+
+    // Scenario: un événement SSE plus gros que le plafond d'octets n'est pas lu (sebt3/lymaille#41)
+    // Known limit of `rmcp` (Raises): the transport refuses the oversized event, so the memory stays bounded, but
+    // `rmcp` swallows the error in an internal task and the caller only sees a silent `TransportClosed`: the error
+    // is `Unreachable`, with neither the URL nor the content of the event. With the default cap the same server
+    // is read normally. This test must kill the mutant that removes the wiring of `max_sse_event_size`: without
+    // it the event is read and the listing succeeds.
+    #[tokio::test]
+    async fn an_oversized_sse_event_is_not_read() {
+        let server = FakeServer::start(Mode::SseBig).await;
+        let config = McpClientConfig::new(&server.url_with_secret()).with_max_response_bytes(4096);
+        let connector = RmcpConnector::new(config, anonymous());
+        let outcome = timeout(Duration::from_secs(10), connector.list_tools())
+            .await
+            .expect("the connector gives up in time");
+        let error = outcome.expect_err("the transport refuses the oversized event");
+        assert!(
+            matches!(&error, McpError::Unreachable(_)),
+            "a known `rmcp` limit leaves only an Unreachable, got {error:?}"
+        );
+        assert_no_secret(&error);
+        let shown = error.to_string();
+        for forbidden in ["127.0.0.1", "PAD", "huge"] {
+            assert!(
+                !shown.contains(forbidden),
+                "the error must not show `{forbidden}` nor the URL nor the event: {shown}"
+            );
+        }
+        // With the default cap, the same server is read normally.
+        let tools = connector_for(&server)
+            .list_tools()
+            .await
+            .expect("with the default cap the same server lists its tools");
+        assert_eq!(tools.len(), 1, "the single tool of the event is read");
     }
 
     #[tokio::test]

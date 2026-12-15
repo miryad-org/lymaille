@@ -14,10 +14,14 @@ References:
 
 Exposes:
   @McpClientConfig
+  @McpClientConfig::with_max_response_bytes
+  @McpClientConfig::with_max_tools
+  @McpClientConfig::with_max_pages
   @RmcpConnector
 
 Accepts:
   @McpClientConfig::new: l'URL du serveur ; @McpClientConfig::with_request_timeout: une durée (défaut 30 s) ; @McpClientConfig::with_connect_timeout: une durée (défaut 10 s).
+  @McpClientConfig::with_max_response_bytes (`sebt3/lymaille#41`) : un nombre d'octets (défaut 1 MiB) ; @McpClientConfig::with_max_tools : un nombre d'outils (défaut 500) ; @McpClientConfig::with_max_pages : un nombre de pages de listage (défaut 20). Une valeur 0 est acceptée telle quelle (tout dépassement échoue).
   @RmcpConnector::new: un @McpClientConfig et un @McpAuth partagé ; ne se connecte pas (la connexion est paresseuse, au premier listage ou appel).
 
 Returns:
@@ -26,6 +30,8 @@ Returns:
 
 Raises:
   @McpError::Unreachable: échec de connexion ou de transport (résolution, TLS, délai de connexion ou de requête dépassé, flux coupé, HTTP 5xx, session expirée non récupérable).
+  @McpError::LimitExceeded (`sebt3/lymaille#41`) : une réponse dépasse `max_response_bytes` (le transport `rmcp` refuse alors la réponse : `max_json_response_size` et `max_sse_event_size` reçoivent ce plafond), le listage dépasse `max_tools` outils ou `max_pages` pages ; jamais de troncature silencieuse. Le texte nomme le plafond franchi (nom et valeur), ni l'URL ni le contenu.
+  Limite connue de `rmcp` (décision du développeur principal du 2026-12-15, vérifiée sur 3.11.0 et 3.14.0) : seul le corps JSON trop gros (`ResponseBodyTooLarge`) donne `LimitExceeded`. Un événement SSE (`text/event-stream`) plus gros que le plafond est bien refusé par le transport (la mémoire est bornée : `max_sse_event_size` reçoit `max_response_bytes`), mais `rmcp` avale l'erreur dans une tâche interne et ne rend à l'appelant qu'un `TransportClosed` muet : le résultat est @McpError::Unreachable (« the request did not complete »), indiscernable d'une coupure de flux. Typer ce cas en `LimitExceeded` classerait à tort toute coupure ; il est laissé tel quel jusqu'à ce que `rmcp` expose l'erreur.
   @McpError::Failed: le serveur répond mais refuse ou échoue (`isError` du résultat, tool inconnu, HTTP 401 ou 403, réponse illisible) ; le texte est celui du serveur sans en-tête ni jeton.
   Un échec de @McpAuth::headers (./mcp_auth.sdd) est rendu tel quel (@McpError::Failed ou Unreachable selon l'hôte).
 
@@ -102,6 +108,36 @@ Scenario: aucune connexion à la construction
   When @RmcpConnector::new est appelé
   Then il réussit sans connexion
 
+Scenario: une réponse plus grosse que le plafond d'octets est refusée
+  Given un faux serveur dont la réponse à `tools/list` pèse plus que `with_max_response_bytes(4096)`
+  When list_tools est appelé
+  Then l'erreur est LimitExceeded, son texte nomme `max_response_bytes` et ne contient ni l'URL ni le contenu de la réponse
+
+Scenario: un appel de tool à réponse trop grosse est refusé de même
+  Given un faux serveur dont le tool `big` rend un texte plus gros que le plafond d'octets
+  When call_tool est appelé pour `big`
+  Then l'erreur est LimitExceeded
+
+Scenario: trop d'outils
+  Given un faux serveur qui expose trois outils et un connecteur configuré avec `with_max_tools(2)`
+  When list_tools est appelé
+  Then l'erreur est LimitExceeded et nomme `max_tools` ; avec `with_max_tools(3)` le listage réussit
+
+Scenario: trop de pages
+  Given un faux serveur qui pagine ses outils à raison d'un par page (trois pages) et un connecteur configuré avec `with_max_pages(2)`
+  When list_tools est appelé
+  Then l'erreur est LimitExceeded et nomme `max_pages` ; avec `with_max_pages(3)` les trois outils sont rendus
+
+Scenario: les plafonds par défaut laissent passer un serveur ordinaire
+  Given les scénarios « listage des tools » et « appel réussi » sans réglage des plafonds
+  When ils sont rejoués
+  Then ils passent inchangés
+
+Scenario: un événement SSE plus gros que le plafond d'octets n'est pas lu
+  Given un faux serveur qui répond en `text/event-stream` à `tools/list` par un événement plus gros que `with_max_response_bytes(4096)`
+  When list_tools est appelé
+  Then l'erreur est Unreachable (limite connue de `rmcp`, voir Raises), ne contient ni l'URL ni le contenu de l'événement ; avec le plafond par défaut le même serveur est lu normalement
+
 Tasks:
   [x] #1 Instruire et épingler `rmcp` (cargo add, version exacte à jour, vérification `cargo tree -e features -p rmcp` : ni `schemars`, ni `server`, ni processus ; `cargo tree -d` ; `cargo deny check` avec `ISC`), puis tests et implémentation. Le faux serveur des tests est un serveur HTTP minimal écrit sur `tokio::net::TcpListener` (JSON-RPC `initialize`, `notifications/initialized`, `tools/list`, `tools/call` ; réponses `application/json`), car aucune dépendance de serveur HTTP n'est admise.
       Validé le 2026-10-30 (validator, mutations manuelles ; durcissement après relevés : URL et corps jamais rendus, textes d'erreur de `rmcp` remplacés par des textes fixes, branches mortes supprimées) sous `scripts/check` complet.
@@ -114,3 +150,7 @@ Tasks:
   [x] #6 Tests des deux comportements promis et non exécutés (Décision du 2026-11-01 (accord du développeur principal), relevé de validation du lot Q4) : la saturation du canal (au-delà de 256 notifications en attente, les nouvelles sont perdues sans bloquer ni paniquer) et le repli du nom du serveur sur `unknown` sans `serverInfo`. Clôt #5.
   [x] #7 `sebt3/lymaille#32` : `RmcpConnector::try_next_notification` — `try_recv` sur le canal borné, `None` sans attendre quand le canal est vide (rien n'est perdu de plus que la règle des 256 déjà posée) ; mêmes règles de contenu que #5 ; test : une notification reçue du faux serveur est rendue par try_next_notification sans runtime, le canal vidé rend None.
     Validé 2026-12-06 : code et test `try_next_notification_drains_the_channel_without_waiting` en place et verts (`scripts/check full`).
+  [x] #8 `sebt3/lymaille#41` (après ./mcp.sdd #8) : réglages `with_max_response_bytes` (1 MiB), `with_max_tools` (500), `with_max_pages` (20) sur @McpClientConfig (`Debug` : ils s'y montrent, ce ne sont pas des secrets) ; les deux plafonds d'octets du transport `rmcp` (`max_sse_event_size`, `max_json_response_size` de `StreamableHttpClientTransportConfig`, `rmcp` 3.11) reçoivent `max_response_bytes` ; l'erreur `ResponseBodyTooLarge` de `rmcp` (par type s'il est nommable, sinon par texte, comme les autres classifications du fichier) devient `LimitExceeded` ; `list_all_tools` est remplacé par une boucle de pages à curseur qui s'arrête en `LimitExceeded` au-delà de `max_pages` pages ou `max_tools` outils. Le faux serveur des tests sait déjà paginer (`params/cursor`) ; il lui faut des réponses volumineuses.
+      Validé le 2026-12-15 (validator : mutations tuées sur plafonds d'outils, de pages, valeurs par défaut, transport JSON ; `SKIP=deny scripts/check` vert ; le trou SSE relevé est traité par #9 et la limite de `rmcp` documentée dans Raises).
+  [x] #9 `sebt3/lymaille#41`, après validation (après #8) : le Scenario SSE ci-dessus, test seul, sans changer le code de production : il doit tuer le mutant « retrait du branchement de `max_sse_event_size` » (survivant à la validation : avec la ligne retirée l'événement est lu). Le faux serveur sait répondre en `text/event-stream` (`respond_with_notifications`). La mention « rmcp 3.8.0 » du commentaire de `classify_text` est déjà corrigée en 3.11.0.
+      Validé le 2026-12-15 (validator PASS ; mutations manuelles tuées ; `SKIP=deny scripts/check` vert, 1674 tests).
