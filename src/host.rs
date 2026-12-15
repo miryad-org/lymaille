@@ -61,6 +61,10 @@ type DelegateMount = Box<dyn FnOnce(CancelHandle) -> Module>;
 /// The gate searching the context types of `check_context`: `None` keeps the incompatibility to the role gaps.
 type ContextGate = Box<dyn Fn(&str) -> Option<ContextType> + Send + Sync>;
 
+/// The host function building the [`MemoryScopes`] of a session at every mount, from the toolset context and the
+/// session identifier (`sebt3/lymaille#29`).
+type MemoryScopeProvider = Box<dyn Fn(&ToolsetContext, &SessionId) -> MemoryScopes + Send + Sync>;
+
 /// What the turn reserves for the rendered prompt when the host gives no budget.
 const DEFAULT_PROMPT_TOKENS: u64 = 1_000;
 
@@ -189,6 +193,7 @@ struct Parts<P, S> {
     turn_lock: Option<Arc<dyn TurnLock>>,
     gate: Option<ContextGate>,
     memory: BTreeMap<MemoryLevel, MemoryMount>,
+    memory_scopes: Option<MemoryScopeProvider>,
     delegate: Option<DelegateMount>,
     collector: Option<Arc<ResultCollector>>,
     builder: Option<Registration>,
@@ -260,6 +265,7 @@ impl<P: InferenceProvider + Clone, S: SessionStore>
                     turn_lock: None,
                     gate: None,
                     memory: BTreeMap::new(),
+                    memory_scopes: None,
                     delegate: None,
                     collector: None,
                     builder: None,
@@ -453,7 +459,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// Convention of the roles: the `user` level reads the role `user` of the [`ToolsetContext`] as its scope reference,
     /// the `shared` level the role `shared`. A level whose role is unbound, or bound to a blank reference, is unequipped:
     /// without a store, or without its role, the mount is refused when that module is in the table and not withdrawn
-    /// ([`ToolsetsError::Unequipped`]). The `session` level needs no role: its scope is the session itself.
+    /// ([`ToolsetsError::Unequipped`]). The `session` level needs no role: its scope is the session itself. Given
+    /// [`SessionHost::with_memory_scopes`], the host function supplies the scopes and the roles are not read
+    /// (`sebt3/lymaille#29`).
     #[must_use]
     pub fn with_memory_store<M: MemoryStore + 'static>(self, level: MemoryLevel, store: Arc<M>) -> Self {
         self.with_parts(move |parts| {
@@ -465,6 +473,26 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
             };
             let _previous = parts.memory.insert(level, Box::new(mount));
         });
+        self
+    }
+
+    /// Gives the memory scopes of the session (`sebt3/lymaille#29`): the function is called at every session mount,
+    /// with the [`ToolsetContext`] and the session identifier, and its [`MemoryScopes`] replaces the convention of
+    /// the roles for the three levels. With it, the equipment check no longer looks at the `user` and `shared` roles
+    /// of the context for `memory_user` and `memory_shared`: only the store is missing
+    /// ([`SessionHost::with_memory_store`]). Without it, the convention of the roles stands: the `user` level reads
+    /// the role `user` of the [`ToolsetContext`] as its scope reference, the `shared` level the role `shared`, and a
+    /// level whose role is unbound, or bound to a blank reference, is unequipped ([`ToolsetsError::Unequipped`]).
+    /// Under the `embedder` feature, the function can give a semantic index per level with
+    /// [`MemoryScopes::with_index`]: there is no other entry point for the index. The façade never checks the
+    /// references the host puts in its scopes: the memory module already refuses any call on a scope without a
+    /// reference (`../modules/memory_module.sdd`).
+    #[must_use]
+    pub fn with_memory_scopes<F>(self, scopes: F) -> Self
+    where
+        F: Fn(&ToolsetContext, &SessionId) -> MemoryScopes + Send + Sync + 'static,
+    {
+        self.with_parts(move |parts| parts.memory_scopes = Some(Box::new(scopes)));
         self
     }
 
@@ -538,7 +566,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// Returns [`ToolsetsError::Unequipped`] when a module of the table has neither equipment nor a withdrawal, naming
     /// every such module in the order of the table; this check comes first. A Memory level counts as unequipped when its
     /// store is missing, and also when its role in the context is unbound or bound to a blank reference: `user` for
-    /// `memory_user`, `shared` for `memory_shared` (see [`SessionHost::with_memory_store`]). Returns [`ToolsetsError::Incompatible`]
+    /// `memory_user`, `shared` for `memory_shared` (see [`SessionHost::with_memory_store`]) — unless
+    /// [`SessionHost::with_memory_scopes`] supplies the scopes, then only the store counts. Returns
+    /// [`ToolsetsError::Incompatible`]
     /// when the context does not satisfy the requirements of the selected toolsets — role gaps, and context type gaps
     /// when the lookup gate was given. In both cases nothing is mounted nor registered. The other mount failures come
     /// back in the [`ToolsetsError`] variant of the failing brick. A toolset that fails its assembly is set aside and
@@ -890,17 +920,20 @@ fn unequipped<P, S>(parts: &Parts<P, S>, state: &SessionState, common: &Common) 
 /// Whether the host gave the equipment a module of the table needs; `todo` and `session` need none. The equipment of
 /// `watch` is the event trio of the host: without `with_events`, the module is unequipped unless it is withdrawn
 /// (`agent-sessions/delegation#FR-16`). A `user` or `shared` Memory level also needs its role bound to a non-blank
-/// reference in the context (`agent-sessions/session#DEC-2`).
+/// reference in the context (`agent-sessions/session#DEC-2`), unless the host gives its own scopes with
+/// [`SessionHost::with_memory_scopes`]: then only the store counts (`sebt3/lymaille#29`).
 fn equipped<P, S>(parts: &Parts<P, S>, module: &NativeModule, common: &Common) -> bool {
     match module {
         NativeModule::Todo | NativeModule::Session => true,
         NativeModule::Watch => common.events.is_some(),
         NativeModule::MemorySession => parts.memory.contains_key(&MemoryLevel::Session),
         NativeModule::MemoryShared => {
-            parts.memory.contains_key(&MemoryLevel::Shared) && role_bound(&parts.context, "shared")
+            parts.memory.contains_key(&MemoryLevel::Shared)
+                && (parts.memory_scopes.is_some() || role_bound(&parts.context, "shared"))
         }
         NativeModule::MemoryUser(_) => {
-            parts.memory.contains_key(&MemoryLevel::User) && role_bound(&parts.context, "user")
+            parts.memory.contains_key(&MemoryLevel::User)
+                && (parts.memory_scopes.is_some() || role_bound(&parts.context, "user"))
         }
         NativeModule::Delegate => parts.delegate.is_some(),
         NativeModule::Result => parts.collector.is_some(),
@@ -1029,7 +1062,9 @@ fn turn_config<P, S>(parts: &mut Parts<P, S>, limits: &ScratchpadLimits) -> Turn
     config
 }
 
-/// The scopes of the session Memory levels: built on the user and shared role references of the context.
+/// The scopes of the session Memory levels: built on the user and shared role references of the context, the default
+/// convention; the function of [`SessionHost::with_memory_scopes`] replaces it when the host gives one
+/// (`sebt3/lymaille#29`).
 fn scopes_for(context: &ToolsetContext, id: &SessionId) -> MemoryScopes {
     let references = context.role_references();
     let reference = |role: &str| {
@@ -1061,7 +1096,10 @@ fn mount_memory<P, S>(
     let Some(factory) = parts.memory.remove(&level) else {
         return builder;
     };
-    let scopes = scopes_for(&parts.context, state.id());
+    let scopes = match &parts.memory_scopes {
+        Some(provide) => provide(&parts.context, state.id()),
+        None => scopes_for(&parts.context, state.id()),
+    };
     register_module(builder, memory_module_name(level), factory(scopes, access))
 }
 
@@ -1225,8 +1263,8 @@ mod tests {
     };
     use crate::host::SessionHost;
     use crate::modules::{
-        InMemoryMemoryStore, McpNotification, Memory, MemoryLevel, MemoryScope, MemoryStore as _,
-        ScriptedConnector,
+        InMemoryMemoryStore, McpNotification, Memory, MemoryLevel, MemoryScope, MemoryScopes,
+        MemoryStore as _, ScriptedConnector,
     };
     use crate::runtime::{RHAI_PAD_TOOL, restore_session};
     use crate::scratchpad::{Capabilities, Presentation, ScratchpadEngine, ScratchpadLimits};
@@ -2473,6 +2511,187 @@ mod tests {
             names(&bob_listed),
             Vec::<String>::new(),
             "bob's session does not see alice's Memory"
+        );
+    }
+
+    // --- Scenario: un hôte qui fournit ses portées cloisonne sans rôle `user` -----------------------------------------
+
+    /// A host that gives its own scopes mounts without any `user` nor `shared` role bound, and the scopes it gives
+    /// partition the store: the Memory of the reference the function gives is read by that reference's sessions only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_that_gives_its_scopes_partitions_without_a_user_role() {
+        let users = Arc::new(InMemoryMemoryStore::new());
+        let kept = Memory::new("k", "t", "c").expect("a valid memory");
+        users
+            .put(&MemoryScope::user("alice"), &kept)
+            .await
+            .expect("the store takes alice's memory");
+
+        let alice = memory_host(
+            context_for_roles(None, None),
+            Arc::clone(&users),
+            Arc::new(RecordingSink::new()),
+            Arc::new(ScriptedProvider::new(vec![
+                run_script("c1", LIST_USER_MEMORY_SCRIPT),
+                say("done"),
+            ])),
+        )
+        .with_memory_store(MemoryLevel::Shared, Arc::new(InMemoryMemoryStore::new()))
+        .with_memory_scopes(|_context, session| MemoryScopes::new("alice", "team", session));
+        let mut alice_runner = alice
+            .runner(state_for("t-scopes-alice", AgentKind::Work, None))
+            .expect("the mount succeeds with the host scopes, without any role bound");
+        let alice_output = run(&mut alice_runner, "go").await;
+        assert_eq!(alice_output.response(), "done", "alice's turn completes");
+        let (_, alice_listed) = tool_results(&alice_runner)
+            .into_iter()
+            .next()
+            .expect("a script result");
+        assert_eq!(
+            names(&alice_listed),
+            ["k"],
+            "alice's session reads the Memory of the scope her host gives"
+        );
+
+        let bob = memory_host(
+            context_for_roles(None, None),
+            Arc::clone(&users),
+            Arc::new(RecordingSink::new()),
+            Arc::new(ScriptedProvider::new(vec![
+                run_script("c1", LIST_USER_MEMORY_SCRIPT),
+                say("done"),
+            ])),
+        )
+        .with_memory_store(MemoryLevel::Shared, Arc::new(InMemoryMemoryStore::new()))
+        .with_memory_scopes(|_context, session| MemoryScopes::new("bob", "team", session));
+        let mut bob_runner = bob
+            .runner(state_for("t-scopes-bob", AgentKind::Work, None))
+            .expect("the mount succeeds with another scope provider");
+        let bob_output = run(&mut bob_runner, "go").await;
+        assert_eq!(bob_output.response(), "done", "bob's turn completes");
+        let (_, bob_listed) = tool_results(&bob_runner)
+            .into_iter()
+            .next()
+            .expect("a script result");
+        assert_eq!(
+            names(&bob_listed),
+            Vec::<String>::new(),
+            "bob's session does not read alice's Memory"
+        );
+    }
+
+    // --- Scenario: un niveau monté avec un index répond à `search` ------------------------------------------------
+
+    /// The script that searches the user level and renders the identifiers of the hits.
+    #[cfg(feature = "embedder")]
+    const SEARCH_USER_MEMORY_SCRIPT: &str =
+        "fmt_text(fmt_pluck(memory_user::search(\"plage soleil\", 3), \"id\"))";
+
+    /// The index of `rig` a host builds over the Memories of one scope: their embedding texts, embedded by the test
+    /// embedder and held under the memory identifiers.
+    #[cfg(feature = "embedder")]
+    async fn memory_index(memories: &[Memory]) -> crate::modules::SemanticIndex {
+        use std::num::NonZeroUsize;
+
+        use rig_core::embeddings::Embedding;
+        use rig_core::vector_store::in_memory_store::InMemoryVectorStore;
+
+        use crate::agents::{Embedder as _, EmbedderModel, TestEmbedder};
+        use crate::modules::{SemanticIndex, memory_embedding_text};
+
+        let test_embedder = Arc::new(TestEmbedder::new(
+            NonZeroUsize::new(64).expect("a test size is not zero"),
+            NonZeroUsize::new(100).expect("a test size is not zero"),
+        ));
+        let texts: Vec<String> = memories.iter().map(memory_embedding_text).collect();
+        let embedded = test_embedder
+            .embed(&texts)
+            .await
+            .expect("the test embedder does not fail");
+        let store =
+            InMemoryVectorStore::from_documents_with_ids(memories.iter().zip(&texts).zip(embedded).map(
+                |((memory, text), one)| {
+                    let embedding = Embedding {
+                        document: text.clone(),
+                        vec: one.into_vector(),
+                    };
+                    ((memory.id().to_owned()), text.clone(), vec![embedding])
+                },
+            ));
+        SemanticIndex::from_rig(store.index(EmbedderModel::new(test_embedder)))
+    }
+
+    /// A level mounted with an index answers its `search`: the scopes function poses the index of the test embedder on
+    /// the user level, and the turn's search renders the hit of the store, without an index error. Without an index
+    /// posed, the explicit error of 0.4.0 is kept: the search names the level and says no index is provided.
+    #[cfg(feature = "embedder")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_mounted_level_with_an_index_answers_search() {
+        let kept = Memory::new("k", "Plage", "plage soleil").expect("a valid memory");
+        let users = Arc::new(InMemoryMemoryStore::new());
+        users
+            .put(&MemoryScope::user("alice"), &kept)
+            .await
+            .expect("the store takes alice's memory");
+        let index = memory_index(&[kept]).await;
+
+        let indexed = memory_host(
+            context_for_roles(None, None),
+            Arc::clone(&users),
+            Arc::new(RecordingSink::new()),
+            Arc::new(ScriptedProvider::new(vec![
+                run_script("c1", SEARCH_USER_MEMORY_SCRIPT),
+                say("done"),
+            ])),
+        )
+        .with_memory_store(MemoryLevel::Shared, Arc::new(InMemoryMemoryStore::new()))
+        .with_memory_scopes(move |_context, session| {
+            MemoryScopes::new("alice", "team", session).with_index(MemoryLevel::User, index.clone())
+        });
+        let mut indexed_runner = indexed
+            .runner(state_for("t-search-indexed", AgentKind::Work, None))
+            .expect("the mount succeeds with the index in the scopes");
+        assert_eq!(
+            run(&mut indexed_runner, "go").await.response(),
+            "done",
+            "the indexed turn completes"
+        );
+        let (_, searched) = tool_results(&indexed_runner)
+            .into_iter()
+            .next()
+            .expect("a script result");
+        assert_eq!(
+            names(&searched),
+            ["k"],
+            "the search answers without an index error, got {searched}"
+        );
+
+        let plain = memory_host(
+            context_for_roles(None, None),
+            Arc::clone(&users),
+            Arc::new(RecordingSink::new()),
+            Arc::new(ScriptedProvider::new(vec![
+                run_script("c1", SEARCH_USER_MEMORY_SCRIPT),
+                say("done"),
+            ])),
+        )
+        .with_memory_store(MemoryLevel::Shared, Arc::new(InMemoryMemoryStore::new()))
+        .with_memory_scopes(|_context, session| MemoryScopes::new("alice", "team", session));
+        let mut plain_runner = plain
+            .runner(state_for("t-search-plain", AgentKind::Work, None))
+            .expect("the mount succeeds without an index");
+        assert_eq!(
+            run(&mut plain_runner, "go").await.response(),
+            "done",
+            "the turn without an index completes"
+        );
+        let (_, refused) = tool_results(&plain_runner)
+            .into_iter()
+            .next()
+            .expect("a script result");
+        assert!(
+            refused.contains("no semantic index is provided for memory level `user`"),
+            "the explicit error of 0.4.0 is kept, got {refused}"
         );
     }
 

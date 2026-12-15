@@ -67,6 +67,7 @@ Exposes:
   @SessionHost::with_toolset_builder
   @SessionHost::with_config_stores
   @SessionHost::with_memory_store
+  @SessionHost::with_memory_scopes
   @SessionHost::without_module
   @TickReport
   @TurnLaunch
@@ -86,6 +87,7 @@ Accepts:
     `M: MemoryStore`, le trait n'est pas dyn-sûr) — un module de la table dont l'équipement n'est pas fourni et qui n'est pas
     retiré fait échouer le montage (`Returns`).
   @SessionHost::with_watch (ajout 0.7.0, chaînable, optionnel) : les @WatchSettings du module `watch` ; sans lui, les réglages par défaut. L'équipement du module `watch` est @SessionHost::with_events (@WatcherSet et @TimerSource), pas ce chaîné.
+  @SessionHost::with_memory_scopes (ajout 0.8.0, `sebt3/lymaille#29`, décision du développeur principal du 2026-12-15 : ajout non cassant, @SessionHost::with_memory_store reste inchangé ; chaînable, optionnel) : une fonction `Fn(&ToolsetContext, &SessionId) -> MemoryScopes`, `Send + Sync + 'static`, appelée à chaque montage de session ; son résultat remplace la convention des rôles `user` et `shared` pour les trois niveaux. Sous la feature `embedder`, la fonction peut poser un `SemanticIndex` par niveau avec `MemoryScopes::with_index` : il n'y a pas d'autre point d'entrée d'index.
   @SessionHost::without_module : le nom d'un module natif de la table (`NativeModule::name`, par exemple `memory_user`, `delegate`,
     `inspect`) que l'hôte choisit de ne pas monter. Chaînable, cumulatif. Un nom absent de la table de la nature montée est un no-op
     (même règle que les chaînés d'équipement hors table) ; un module à la fois équipé et retiré n'est pas monté, le retrait prime.
@@ -110,6 +112,7 @@ Raises:
 
 Must:
   Le montage est complet par construction (`agent-sessions/session#FR-20`, `AC-18`) : la requête annonce @rhai_pad_definition (../runtime/definition.sdd) et @skill_definition ; @SkillTool est enregistré par @TurnRunner::with_native_tool ; @session_context_registration est enregistré dans le moteur ; le prompt du @SegmentContext est le texte rendu par @render_prompt (../toolsets/template.sdd), jamais le gabarit brut ; le profil du segment est le @ResolvedProfile fourni.
+  Portées de mémoire explicites (`sebt3/lymaille#29`) : avec @SessionHost::with_memory_scopes, les @MemoryScopes viennent de la fonction de l'hôte, et le contrôle d'équipement ne regarde plus les rôles `user` et `shared` du contexte pour `memory_user` et `memory_shared` : seul le store manque. Sans elle, la convention des rôles et son refus (`Unequipped`) restent tels quels. La façade ne vérifie pas la référence que l'hôte met dans ses portées : le module de mémoire refuse déjà tout appel sur une portée sans référence (../modules/memory_module.sdd).
   Les modules présentés au moteur sont exactement ceux que @native_modules (../modules/native.sdd) donne à la nature de la session, aux côtés de la @Presentation des toolsets que @assemble produit pour ceux que @select_toolsets a retenus ; la façade n'en ajoute ni n'en retire aucun (`agent-sessions/modules#FR-4`). Seule exception : un module que l'hôte retire par @SessionHost::without_module n'est pas monté. Un module de la table dont l'équipement côté hôte n'est pas fourni (liste dans `Accepts` : launcher et registre pour `delegate`, @SessionHost::with_events pour `watch`, collecteur pour `result`, stores pour `toolset_builder`, `contexts`, `sessions`, `inspect`, store pour un niveau de mémoire) et qui n'est pas retiré fait échouer le montage en @ToolsetsError::Unequipped (`DSD session#DEC-2`) : l'absence d'un module n'est jamais une dégradation silencieuse ; le @MemoryScopes des niveaux transmis à ../modules/memory_module.sdd est bâti sur les stores fournis, avec pour références celles des rôles `user` et `shared` du @ToolsetContext (`ToolsetContext::role_references`). Un niveau `memory_user` ou `memory_shared` de la table, équipé et non retiré, dont le rôle correspondant n'est pas lié (ou l'est à une référence blanche) compte comme non équipé : @ToolsetsError::Unequipped le nomme (lymaille 0.5.1, `DSD session#DEC-2` amendée) — une portée vide fusionnerait la mémoire de tous les utilisateurs.
   Un toolset qu'@assemble met en échec (`failures()`, skill au nom réservé `rhai-pad` compris) est écarté seul (`DSD session#DEC-2`, `sebt3/lymaille#24`) : il n'est ni présenté au moteur, ni porteur de skills pour @SkillTool, ni nommé dans le @SessionMeta : la façade rend au prompt et à @SkillTool la métadonnée reçue passée par @SessionMeta::with_presentation, avec les seuls toolsets présentés et leurs skills (../toolsets/template.sdd) ; pour chacun, dans l'ordre de `failures()`, un @EventKind::ToolsetOmitted portant le nom du toolset et le message de l'erreur (../session/event.sdd ; @ToolsetsError ne porte ni valeur de paramètre ni secret, ../toolsets/error.sdd) est émis sur le @EventSink fourni, une fois le montage réussi, juste avant que le runner soit rendu : un montage qui échoue n'émet rien. Les toolsets présentés sont ceux que la @Presentation d'@assemble nomme, chacun pris à sa première occurrence dans la sélection (deux toolsets fournis sous un même nom : seul le premier est présenté, cité et décrit). Les skills que @SkillTool reçoit sont ceux des toolsets présentés, jamais ceux des toolsets retenus par @select_toolsets mais écartés.
   Sans @CompactionStrategy fournie, la compaction est la stratégie par défaut avec @ProviderSummarizer branché sur le fournisseur et le profil déjà donnés ; une stratégie fournie est utilisée telle quelle. Un hôte qui ne branche rien n'échoue plus sur les sessions longues sans l'avoir demandé (`sebt3/lymaille#28`).
@@ -215,6 +218,21 @@ Scenario: la pompe MCP alimente le concentrateur pendant tick
   When @SessionHost::tick est appelé
   Then la notification a été versée au concentrateur et le watcher s'est déclenché, sans aucune attente ni runtime asynchrone
 
+Scenario: un hôte qui fournit ses portées cloisonne sans rôle `user`
+  Given une session `Work` équipée de tous ses stores, dont le @ToolsetContext ne lie ni `user` ni `shared`, et @SessionHost::with_memory_scopes qui rend `MemoryScopes::new("alice", "team", session)` pour la session d'`alice`
+  When @SessionHost::runner est demandé, avec une Memory de niveau `user` posée dans le store sous la portée d'`alice` (le module `memory_user` de la nature `Work` est en lecture seule : un tour n'y écrit pas)
+  Then le montage réussit (pas d'`Unequipped`), et une session dont la fonction rend `MemoryScopes::new("bob", "team", session)` ne lit pas cette Memory
+
+Scenario: la convention des rôles reste le défaut
+  Given la même session sans @SessionHost::with_memory_scopes et sans rôle `user`
+  When @SessionHost::runner est demandé
+  Then l'erreur est @ToolsetsError::Unequipped et nomme `memory_user` (scénario existant « un niveau de mémoire sans rôle lié refuse le montage », inchangé)
+
+Scenario: un niveau monté avec un index répond à `search`
+  Given, sous la feature `embedder`, une fonction de portées qui pose un `SemanticIndex` (embedder de test) sur le niveau `user`, et une Memory écrite à ce niveau
+  When un tour appelle `memory_user::search`
+  Then la recherche répond sans erreur d'index ; sans index posé, l'erreur explicite de 0.4.0 est conservée
+
 Tasks:
   [x] #1 Lot 0.5.0 (`agent-sessions/session#FR-20`, `AC-18`, `sebt3/lymaille#28`) : relecture du contrat par le développeur principal (nouvelle surface publique, module `host`), puis déclaration de ./host.rs dans ./lib.rs (./lib.sdd #3), tests des Scenarios ci-dessus vus échouer, implémentation. L'issue n'est pas attendue pour la 0.5.0 de miryad-core : cette tâche ne bloque pas les autres tranches du lot.
       Le contrat a été amendé le 2026-12-02 sur décision du développeur principal, après STOP de l'exécutant (les entrées initiales ne permettaient de monter ni les toolsets ni la mémoire, et le `Must not` de la délégation contredisait AC-18 pour Work) : @SessionHost::new prend la liste des @Toolset et le @ToolsetContext (le résolu en dérive), le @SessionStore est une entrée obligatoire ; la chaîne d'équipement couvre tout ce que la table des trois natures exige (launcher et registre, collecteur, stores Config, stores de mémoire par niveau en générique — @MemoryStore n'est pas dyn-sûr) et un module dont l'équipement manque n'est monté ni en silence ; la porte @ContextType étend @Incompatible au-delà des rôles.
@@ -231,3 +249,7 @@ Tasks:
     Confirmé le 2026-12-06 : atomicité de `restore_delegation` sur les deux collections (testée) et montage unique par façade (un second `runner` rend `InvalidToolset`, testé et documenté). Le développeur principal a demandé de finaliser le lot depuis le dépôt `miryad-core` ; les deux décisions ont été confirmées à ce titre par l'assistant, après validation indépendante (rapport du 2026-12-06 : `scripts/check full` vert, sémantique relue point par point).
   [x] #7 `agent-sessions/delegation#FR-16` à `FR-18` (0.7.0) : montage de `watch` (équipement `with_events`, réglages `with_watch`, preuve @MainAgent) et récolte avant sauvegarde. Après ./delegation/watch.sdd #1, ./modules/native.sdd #15 et ./runtime/turn.sdd. Tests des deux Scenarios d'abord ; les tests existants de sessions `Work` suivent (équipement ou retrait explicite).
       Validé le 2026-12-08 (validator : production conforme, FAIL sur le test de la table complète, corrigé puis vérifié par l'orchestrateur ; `scripts/check` complet vert, 1650 tests, couverture 96,80 %). `AC-12` vérifié de bout en bout par sonde.
+  [x] #8 `sebt3/lymaille#29`, part 1 (portées explicites) : @SessionHost::with_memory_scopes (champ de `Parts`, lu par `mount_memory` à la place de `scopes_for` quand il est posé ; `unequipped` ne teste plus `role_bound` pour les niveaux `user` et `shared` dans ce cas). Rustdoc anglais sur le setter, avec la convention des rôles et le fait que l'index passe par `MemoryScopes::with_index`. Tests des deux premiers Scenario d'abord, vus échouer.
+      Validé le 2026-12-15 (validator PASS ; mutations manuelles tuées ; `SKIP=deny scripts/check` vert, 1674 tests).
+  [x] #9 `sebt3/lymaille#29`, part 2 (après #8, sous `--features embedder`) : le test du troisième Scenario. Il peut passer d'emblée si `MemoryScopes::with_index` suffit : c'est attendu et à signaler, non à corriger ; le seul code à écrire est alors celui du test. Lancer `scripts/check` avec la feature, comme le fait le script.
+      Validé le 2026-12-15 (validator PASS ; mutations manuelles tuées ; `SKIP=deny scripts/check` vert, 1674 tests).
