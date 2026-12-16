@@ -41,21 +41,21 @@ pub struct McpClientConfig {
     url: String,
     request_timeout: Duration,
     connect_timeout: Duration,
-    /// Maximum bytes of an answer of the server (`sebt3/lymaille#41`).
+    /// Maximum bytes of an answer of the server (`miryad-org/lymaille#41`).
     max_response_bytes: usize,
-    /// Maximum tools of a listing (`sebt3/lymaille#41`).
+    /// Maximum tools of a listing (`miryad-org/lymaille#41`).
     max_tools: usize,
-    /// Maximum pages of a listing (`sebt3/lymaille#41`).
+    /// Maximum pages of a listing (`miryad-org/lymaille#41`).
     max_pages: usize,
 }
 
-/// The default byte cap of an answer: 1 MiB (`sebt3/lymaille#41`).
+/// The default byte cap of an answer: 1 MiB (`miryad-org/lymaille#41`).
 const DEFAULT_MAX_RESPONSE_BYTES: usize = 1_048_576;
 
-/// The default cap of a listing: 500 tools (`sebt3/lymaille#41`).
+/// The default cap of a listing: 500 tools (`miryad-org/lymaille#41`).
 const DEFAULT_MAX_TOOLS: usize = 500;
 
-/// The default cap of a listing: 20 pages (`sebt3/lymaille#41`).
+/// The default cap of a listing: 20 pages (`miryad-org/lymaille#41`).
 const DEFAULT_MAX_PAGES: usize = 20;
 
 impl McpClientConfig {
@@ -88,7 +88,7 @@ impl McpClientConfig {
     }
 
     /// Sets the maximum bytes of an answer of the server. A value of 0 is accepted as is: every answer then crosses
-    /// the cap (`sebt3/lymaille#41`).
+    /// the cap (`miryad-org/lymaille#41`).
     #[must_use]
     pub const fn with_max_response_bytes(mut self, bytes: usize) -> Self {
         self.max_response_bytes = bytes;
@@ -96,7 +96,7 @@ impl McpClientConfig {
     }
 
     /// Sets the maximum tools of a listing. A value of 0 is accepted as is: any tool then crosses the cap
-    /// (`sebt3/lymaille#41`).
+    /// (`miryad-org/lymaille#41`).
     #[must_use]
     pub const fn with_max_tools(mut self, tools: usize) -> Self {
         self.max_tools = tools;
@@ -104,7 +104,7 @@ impl McpClientConfig {
     }
 
     /// Sets the maximum pages of a listing. A value of 0 is accepted as is: any page then crosses the cap
-    /// (`sebt3/lymaille#41`).
+    /// (`miryad-org/lymaille#41`).
     #[must_use]
     pub const fn with_max_pages(mut self, pages: usize) -> Self {
         self.max_pages = pages;
@@ -259,7 +259,7 @@ impl<A: McpAuth> RmcpConnector<A> {
             transport_config = transport_config.auth_header(token);
         }
         // The byte cap of the connector is the byte cap of the transport: `rmcp` then refuses an answer beyond it
-        // instead of reading it (`sebt3/lymaille#41`).
+        // instead of reading it (`miryad-org/lymaille#41`).
         transport_config.max_sse_event_size = self.config.max_response_bytes;
         transport_config.max_json_response_size = self.config.max_response_bytes;
         let transport = StreamableHttpClientTransport::from_config(transport_config);
@@ -291,7 +291,7 @@ impl<A: McpAuth> RmcpConnector<A> {
     }
 
     /// Follows the cursor of `tools/list` page by page, stopping at the caps of the configuration
-    /// (`sebt3/lymaille#41`): a listing beyond `max_pages` pages or beyond `max_tools` tools fails with
+    /// (`miryad-org/lymaille#41`): a listing beyond `max_pages` pages or beyond `max_tools` tools fails with
     /// `LimitExceeded`; nothing is silently truncated.
     async fn list_all_pages(&self, peer: &Peer<RoleClient>) -> Result<Vec<Tool>, McpError> {
         let mut tools: Vec<Tool> = Vec::new();
@@ -396,7 +396,7 @@ fn digits_after(text: &str, marker: &str) -> Option<String> {
 fn classify_text(text: &str) -> McpError {
     // `StreamableHttpError::ResponseBodyTooLarge` (rmcp 3.11) is `StreamableHttpError<reqwest::Error>`: not nameable
     // without depending on `reqwest`, so its text is read. It names the cap the transport received, which is
-    // `max_response_bytes` of the configuration (`sebt3/lymaille#41`).
+    // `max_response_bytes` of the configuration (`miryad-org/lymaille#41`).
     if let Some(size) = digits_after(text, "HTTP response body exceeded the maximum size of ") {
         return McpError::LimitExceeded(format!(
             "the answer of the server went beyond max_response_bytes ({size} bytes)"
@@ -554,13 +554,13 @@ mod tests {
         Notify,
         /// Like `Notify`, but sends 300 numbered notifications before the result.
         Flood,
-        /// Answers `tools/list` with a single tool whose description is far beyond 4 KiB (`sebt3/lymaille#41`).
+        /// Answers `tools/list` with a single tool whose description is far beyond 4 KiB (`miryad-org/lymaille#41`).
         BigList,
-        /// Answers the tool `big` with a text far beyond 4 KiB (`sebt3/lymaille#41`).
+        /// Answers the tool `big` with a text far beyond 4 KiB (`miryad-org/lymaille#41`).
         BigCall,
-        /// Answers `tools/list` with one tool per page and `count` pages in all (`sebt3/lymaille#41`).
+        /// Answers `tools/list` with one tool per page and `count` pages in all (`miryad-org/lymaille#41`).
         Pages(usize),
-        /// Answers `tools/list` with a single SSE event holding an answer far beyond 4 KiB (`sebt3/lymaille#41`).
+        /// Answers `tools/list` with a single SSE event holding an answer far beyond 4 KiB (`miryad-org/lymaille#41`).
         SseBig,
     }
 
@@ -718,7 +718,7 @@ mod tests {
     }
 
     /// Writes an event stream answer holding a single event: the JSON-RPC answer itself, however large it is, then
-    /// closes. The event alone then crosses the byte cap of the transport (`sebt3/lymaille#41`).
+    /// closes. The event alone then crosses the byte cap of the transport (`miryad-org/lymaille#41`).
     async fn respond_with_one_event(stream: &mut TcpStream, answer: &Value) {
         let body = format!("data: {answer}\n\n");
         let head = format!(
@@ -812,12 +812,12 @@ mod tests {
         json!({"type": "text", "text": text})
     }
 
-    /// A text far beyond 4 KiB, for the oversized answers of the fake server (`sebt3/lymaille#41`).
+    /// A text far beyond 4 KiB, for the oversized answers of the fake server (`miryad-org/lymaille#41`).
     fn big_text() -> String {
         "PAD".repeat(3000)
     }
 
-    /// One tool per page for `Mode::Pages`: the cursor `page-k` names the page it follows (`sebt3/lymaille#41`).
+    /// One tool per page for `Mode::Pages`: the cursor `page-k` names the page it follows (`miryad-org/lymaille#41`).
     fn tools_page(count: usize, message: &Value) -> Value {
         let page: usize = message
             .pointer("/params/cursor")
@@ -843,14 +843,14 @@ mod tests {
                 "serverInfo": {"name": "fake", "version": "0.0.0"}
             })),
             "tools/list" => match mode {
-                // A single tool whose description alone goes beyond 4 KiB (`sebt3/lymaille#41`); `Mode::SseBig`
+                // A single tool whose description alone goes beyond 4 KiB (`miryad-org/lymaille#41`); `Mode::SseBig`
                 // delivers the same answer as one oversized SSE event.
                 Mode::BigList | Mode::SseBig => Ok(json!({"tools": [{
                     "name": "huge",
                     "description": big_text(),
                     "inputSchema": {"type": "object"}
                 }]})),
-                // One tool per page (`sebt3/lymaille#41`).
+                // One tool per page (`miryad-org/lymaille#41`).
                 Mode::Pages(count) => Ok(tools_page(count, message)),
                 Mode::Normal
                 | Mode::Status(..)
@@ -883,7 +883,7 @@ mod tests {
                     .and_then(Value::as_str)
                     .unwrap_or("");
                 match name {
-                    // The text alone goes beyond 4 KiB (`sebt3/lymaille#41`).
+                    // The text alone goes beyond 4 KiB (`miryad-org/lymaille#41`).
                     "big" if matches!(mode, Mode::BigCall) => Ok(json!({"content": [text(&big_text())]})),
                     "echo" => {
                         let msg = message
@@ -1401,7 +1401,7 @@ mod tests {
         assert!(text.contains("McpClientConfig"), "the type is named: {text}");
     }
 
-    // Scenario: une réponse plus grosse que le plafond d'octets est refusée (sebt3/lymaille#41)
+    // Scenario: une réponse plus grosse que le plafond d'octets est refusée (miryad-org/lymaille#41)
     #[tokio::test]
     async fn a_list_answer_beyond_the_byte_cap_is_limit_exceeded() {
         let server = FakeServer::start(Mode::BigList).await;
@@ -1424,7 +1424,7 @@ mod tests {
         }
     }
 
-    // Scenario: un appel de tool à réponse trop grosse est refusé de même (sebt3/lymaille#41)
+    // Scenario: un appel de tool à réponse trop grosse est refusé de même (miryad-org/lymaille#41)
     #[tokio::test]
     async fn a_tool_answer_beyond_the_byte_cap_is_limit_exceeded() {
         let server = FakeServer::start(Mode::BigCall).await;
@@ -1447,7 +1447,7 @@ mod tests {
         }
     }
 
-    // Scenario: trop d'outils (sebt3/lymaille#41)
+    // Scenario: trop d'outils (miryad-org/lymaille#41)
     #[tokio::test]
     async fn more_tools_than_the_cap_is_limit_exceeded() {
         let server = FakeServer::start(Mode::Pages(3)).await;
@@ -1470,7 +1470,7 @@ mod tests {
         assert_eq!(tools.len(), 3, "the three tools are rendered");
     }
 
-    // Scenario: trop de pages (sebt3/lymaille#41)
+    // Scenario: trop de pages (miryad-org/lymaille#41)
     #[tokio::test]
     async fn more_pages_than_the_cap_is_limit_exceeded() {
         let server = FakeServer::start(Mode::Pages(3)).await;
@@ -1493,7 +1493,7 @@ mod tests {
         assert_eq!(tools.len(), 3, "the three tools of the three pages are rendered");
     }
 
-    // Scenario: les plafonds par défaut laissent passer un serveur ordinaire (sebt3/lymaille#41)
+    // Scenario: les plafonds par défaut laissent passer un serveur ordinaire (miryad-org/lymaille#41)
     // Les scénarios « listage des tools » et « appel réussi » sont rejoués inchangés par leurs propres tests ;
     // celui-ci épingle les plafonds par défaut qui les laissent passer.
     #[test]
@@ -1507,7 +1507,7 @@ mod tests {
         assert!(shown.contains("max_pages: 20"), "the 20 cap must show: {shown}");
     }
 
-    // Scenario: un événement SSE plus gros que le plafond d'octets n'est pas lu (sebt3/lymaille#41)
+    // Scenario: un événement SSE plus gros que le plafond d'octets n'est pas lu (miryad-org/lymaille#41)
     // Known limit of `rmcp` (Raises): the transport refuses the oversized event, so the memory stays bounded, but
     // `rmcp` swallows the error in an internal task and the caller only sees a silent `TransportClosed`: the error
     // is `Unreachable`, with neither the URL nor the content of the event. With the default cap the same server

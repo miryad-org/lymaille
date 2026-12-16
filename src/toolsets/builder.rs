@@ -1277,7 +1277,7 @@ mod tests {
         );
     }
 
-    // Scenario: un drapeau optionnel absent vaut faux (builder.sdd #6, sebt3/lymaille#19)
+    // Scenario: un drapeau optionnel absent vaut faux (builder.sdd #6, miryad-org/lymaille#19)
     #[tokio::test(flavor = "multi_thread")]
     async fn an_absent_optional_flag_is_false() {
         let host = Host::default();

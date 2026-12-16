@@ -172,7 +172,7 @@ impl Watcher {
 ///
 /// Shareable: behind an [`Arc`](std::sync::Arc), the set is mutated and evaluated from several threads — every
 /// accessor goes through one internal lock, like [`TimerSource`](super::TimerSource)
-/// (`watcher.sdd`, `sebt3/lymaille#32`).
+/// (`watcher.sdd`, `miryad-org/lymaille#32`).
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct WatcherSet {

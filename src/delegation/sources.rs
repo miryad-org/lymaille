@@ -445,7 +445,7 @@ impl TimerSource {
     ///
     /// Infallible: a poisoned lock is stepped over with [`PoisonError::into_inner`], like
     /// [`WatcherSet::to_values`](super::WatcherSet::to_values) — the content is a sound list of timers, so a panic
-    /// elsewhere must not hide it (`sources.sdd`, `sebt3/lymaille#32`).
+    /// elsewhere must not hide it (`sources.sdd`, `miryad-org/lymaille#32`).
     #[must_use]
     pub fn to_values(&self) -> Vec<serde_json::Value> {
         let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);

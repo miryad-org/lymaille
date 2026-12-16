@@ -44,7 +44,7 @@ const CUT_MESSAGE: &str = "the response was cut by the output limit before any t
 const EMPTY_MESSAGE: &str = "the response was empty (no text and no tool call), even after a reminder";
 
 /// Fixed text of the user message that corrects an empty response (`agent-sessions/session#FR-16`,
-/// `sebt3/lymaille#1`). It carries no session data and is never masked.
+/// `miryad-org/lymaille#1`). It carries no session data and is never masked.
 const EMPTY_REMINDER: &str = "Your previous response was empty: it had no text and no tool call. A tool call written inside your reasoning is not executed. Reply with your answer in text, or make the tool call you intended.";
 
 /// Result given to the model for a tool call that did not run because the turn was cancelled.
@@ -601,7 +601,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     /// Builds the runner of a session. A state without segment gets its `Start` segment, with `context`. On a restored
     /// state, a `context` that differs from the last persisted segment (equality of [`SegmentContext`]) opens a `Restore`
     /// segment, marked in the history, before the first request; an identical context adds nothing
-    /// (`agent-sessions/session#FR-11`, `sebt3/lymaille#23`).
+    /// (`agent-sessions/session#FR-11`, `miryad-org/lymaille#23`).
     #[must_use]
     #[expect(
         clippy::too_many_arguments,
@@ -4946,7 +4946,7 @@ mod tests {
         );
     }
 
-    // Test complémentaire de turn.sdd #13 (`sebt3/lymaille#23`) : la comparaison du contexte fourni porte sur le
+    // Test complémentaire de turn.sdd #13 (`miryad-org/lymaille#23`) : la comparaison du contexte fourni porte sur le
     // DERNIER segment persisté, non sur le premier. Face « même contexte n'ajoute rien » quand le dernier segment
     // porte ce contexte alors que le premier en porte un autre (le mutant first() ouvre un Restore à tort).
     #[tokio::test]
@@ -5011,7 +5011,7 @@ mod tests {
         );
     }
 
-    // Test complémentaire de turn.sdd #13 (`sebt3/lymaille#23`) : relancer un runner avec le même contexte sur un
+    // Test complémentaire de turn.sdd #13 (`miryad-org/lymaille#23`) : relancer un runner avec le même contexte sur un
     // état dont le dernier segment est déjà un Restore n'ouvre pas un second Restore (le mutant first() compare au
     // segment Start et rouvrirait une frontière à chaque runner).
     #[tokio::test]

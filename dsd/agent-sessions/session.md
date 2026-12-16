@@ -73,14 +73,14 @@ non-interruption sur le temps.
   définitions plus récentes (FR-10) ne remplace pas ce qui a été envoyé auparavant. Un nouveau segment de restauration n'est
   ouvert que lorsque le contexte apporté diffère du dernier segment persisté ; à contexte identique rien n'est ajouté.
     - **Source:** user instruction, 2026-10-24 ; agent-sessions#DEC-12 ; contenu confirmé, user instruction, 2026-10-27 ; ouverture
-      du segment seulement sur contexte différent, `sebt3/lymaille#23`, user instruction, 2026-12-01
+      du segment seulement sur contexte différent, `miryad-org/lymaille#23`, user instruction, 2026-12-01
     - **Verified by:** `AC-7`, `AC-16`
 
 - **FR-12 - MUST:** L'historique persisté garde chaque message tel que le modèle l'a reçu ou produit : sorties de `rhai_pad`
   après plafonnement et troncature, sorties de `skill`, raisonnement avec son émetteur, appels d'outils. Les frontières de segment
   (compaction, restauration) y sont marquées ; seule une compaction borne l'historique envoyé au modèle, une frontière de
   restauration est une marque qui ne masque rien.
-    - **Source:** user instruction, 2026-10-24 ; agent-sessions#DEC-12 ; règle de coupe, `sebt3/lymaille#23`, user instruction, 2026-12-01
+    - **Source:** user instruction, 2026-10-24 ; agent-sessions#DEC-12 ; règle de coupe, `miryad-org/lymaille#23`, user instruction, 2026-12-01
     - **Verified by:** `AC-7`, `AC-16`
 
 - **FR-13 - MUST:** Chaque tour et chaque run enregistre des signaux de qualité exploitables après coup : issue (résultat
@@ -113,7 +113,7 @@ non-interruption sur le temps.
   produit jusque-là (complet pour une réponse vide, partiel pour une réponse coupée) est conservé dans l'historique avec son
   émetteur, marqué comme écarté (vide ou tronqué) et masqué des secrets ; il n'est jamais renvoyé au modèle et se lit à
   l'audit et au diagnostic (FR-12).
-    - **Source:** `sebt3/lymaille#1` (famille Qwen3.x : l'appel d'outil écrit dans le bloc de raisonnement, réponse vide
+    - **Source:** `miryad-org/lymaille#1` (famille Qwen3.x : l'appel d'outil écrit dans le bloc de raisonnement, réponse vide
       jugée valide, 1 occurrence sur 25 exécutions) et `#2` (raisonnements de 40 000 caractères coupés par la limite de
       sortie, échec impossible à diagnostiquer), 2026-11-03 ; relance unique puis échec, user instruction, 2026-11-03
     - **Verified by:** `AC-11`, `AC-12`
@@ -127,7 +127,7 @@ non-interruption sur le temps.
   émis avant `TurnEnded`, et l'état du tour n'est pas sauvegardé : une autre réplique peut déjà tenir la session, et la reprise
   est celle de la dernière sauvegarde, comme après un arrêt brutal du processus. Le renouvellement et l'expiration du bail
   relèvent de l'hôte.
-    - **Source:** `sebt3/lymaille#12` (miryad-core#81) ; forme du trait (acquisition asynchrone et non bloquante) et perte de
+    - **Source:** `miryad-org/lymaille#12` (miryad-core#81) ; forme du trait (acquisition asynchrone et non bloquante) et perte de
       bail (signal, tour annulé, pas de sauvegarde), user instruction, 2026-11-13 ; agent-sessions#DEC-14
     - **Verified by:** `AC-13`, `AC-14`
 
@@ -135,14 +135,14 @@ non-interruption sur le temps.
   (`scratchpad` FR-15) et la position (ligne, colonne) que Rhai a fournie, en plus du texte masqué. Les deux sont facultatifs : un
   script réussi, ou une erreur sans position, ne les pose pas, et un événement écrit avant ce changement se relit sans eux. Un hôte
   qui indexe les erreurs de script n'a plus à les reconstituer.
-    - **Source:** `sebt3/lymaille#14` point 1, 2026-11-17
+    - **Source:** `miryad-org/lymaille#14` point 1, 2026-11-17
     - **Verified by:** `AC-15`
 
 - **FR-19 - MUST:** Chaque message ajouté à l'historique persisté porte l'instant de son ajout, pris à l'horloge injectée
   (`agent-sessions#NFR-1`), persisté avec la session et lisible par l'hôte. C'est un champ optionnel : une session sauvegardée avant
   ce changement reste lisible et ses messages ne portent pas d'instant. L'horodatage n'entre ni dans la requête envoyée au modèle
   ni dans l'estimation de tokens.
-    - **Source:** `sebt3/lymaille#26`, 2026-12-01
+    - **Source:** `miryad-org/lymaille#26`, 2026-12-01
     - **Verified by:** `AC-17`
 
 - **FR-20 - MUST:** La librairie fournit une façade de montage de session complète, construite à partir de ce que seul l'hôte
@@ -152,7 +152,7 @@ non-interruption sur le temps.
   la main ; la façade ne cite au modèle aucun élément qu'elle ne monte pas. Un module de la table que l'hôte n'équipe pas est un
   échec de montage, sauf retrait déclaré par l'hôte ; un toolset qui échoue à l'assemblage est écarté seul et signalé, la session se
   monte avec les autres (`DEC-2`).
-    - **Source:** `sebt3/lymaille#28`, 2026-12-01 ; amendée le 2026-12-02 (revue avant tag 0.5.0, `DEC-2`)
+    - **Source:** `miryad-org/lymaille#28`, 2026-12-01 ; amendée le 2026-12-02 (revue avant tag 0.5.0, `DEC-2`)
     - **Verified by:** `AC-18`, `AC-19`
 
 ## Décisions
@@ -171,9 +171,9 @@ non-interruption sur le temps.
 
 - **DEC-2 - Façade : l'oubli échoue, le défaut d'un toolset n'échoue pas**
     - **Context:** revue de la 0.5.0 avant tag (2026-12-02). La première livraison de la façade laissait un module de la table
-      non équipé simplement absent du moteur : c'est le symptôme même de `sebt3/lymaille#28` (agents sans mémoire sans
+      non équipé simplement absent du moteur : c'est le symptôme même de `miryad-org/lymaille#28` (agents sans mémoire sans
       qu'aucune erreur ne le dise). À l'inverse, elle faisait échouer tout le montage au premier toolset en échec d'assemblage :
-      un seul toolset hérité (skill `rhai-pad` désérialisé, `sebt3/lymaille#24`) rendait la session inutilisable, contre la règle
+      un seul toolset hérité (skill `rhai-pad` désérialisé, `miryad-org/lymaille#24`) rendait la session inutilisable, contre la règle
       d'@assemble qui écarte le fautif seul.
     - **Decision:** (1) un module de la table de la nature dont l'équipement n'est pas fourni est une erreur de montage qui le
       nomme ; l'hôte qui s'en passe volontairement le déclare par un retrait explicite. (2) un toolset en échec d'assemblage est
@@ -186,7 +186,7 @@ non-interruption sur le temps.
       des rôles de même nom du contexte et rendait une référence vide quand le rôle n'était pas lié : tous les utilisateurs d'un
       tel hôte partageaient une même mémoire. Un niveau de mémoire sans référence compte désormais comme non équipé, et le module
       de mémoire refuse tout appel sur une portée `user` ou `shared` sans référence, pour un hôte qui compose à la main aussi.
-      La 0.5.0 est retirée (`yank`). Les portées explicites et l'index par niveau restent à `sebt3/lymaille#29` (0.6).
+      La 0.5.0 est retirée (`yank`). Les portées explicites et l'index par niveau restent à `miryad-org/lymaille#29` (0.6).
 
 ## Extension réservée : export de données d'entraînement
 

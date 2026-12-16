@@ -12,13 +12,13 @@ ou dans la Solution concernée.
 
 Avancement de la réalisation au 2026-11-01 : les sept Solutions ont leurs specs `.sdd`, implémentées et validées (`session`, `context-window`, `scratchpad`, `agents`, `toolsets`, `modules`, `delegation`, plus la boucle de tour dans `src/runtime/` ; voir la section « Réalisation SpecDD » de chacune). Les pièces d'assemblage qui manquaient au 2026-10-31 sont livrées : la restauration de session de bout en bout (`src/runtime/restore.rs`, lot S1), l'adaptateur `rig` (`src/agents/rig.rs`, feature Cargo `rig`, lots R0 à R3), le manifeste de projet (`src/agents/manifest.rs`, lot M1), le prompt de résumé par défaut (`src/context/strategy.rs`, lot P3) et l'essai de bout en bout du rejeu du raisonnement, clos par la décision du 2026-11-01 dans `context-window`. Le module de création de toolsets (`toolsets` FR-8) reste à l'hôte (décision du 2026-10-31) ; la librairie en tient la règle d'accord et le nom réservé. La version 0.1.0 est publiée.
 
-Lot 0.2.0 (2026-11-03) : cinq issues des hôtes (vanyline, miryad-core, `sebt3/lymaille#1` à `#5`) sont traduites en exigences : la réponse vide n'est plus un tour valide et le raisonnement d'une réponse écartée est conservé (`session` FR-16), l'erreur d'un appel de fonction MCP au mauvais type d'argument montre la syntaxe attendue (`modules` FR-12, `scratchpad` FR-14), les identifiants de ContextType acceptent `_` et les majuscules (`toolsets` FR-20), le niveau intermédiaire des fournisseurs, profils et ToolsetContext s'appelle `Shared` et non plus `Project` (rupture d'API, d'où la 0.2.0), et le contexte de travail, non l'agent, est le point de départ d'une session (BO-3, BR-9, `agents` FR-5). Les Solutions concernées portent le détail. Deux décisions du 2026-11-04 complètent le lot : le ContextType porte, en option, l'agent principal par défaut et la nature de session (`toolsets` FR-21), et la Memory suit le niveau `Shared` (`modules` FR-2, FR-4, sans alias).
+Lot 0.2.0 (2026-11-03) : cinq issues des hôtes (vanyline, miryad-core, `miryad-org/lymaille#1` à `#5`) sont traduites en exigences : la réponse vide n'est plus un tour valide et le raisonnement d'une réponse écartée est conservé (`session` FR-16), l'erreur d'un appel de fonction MCP au mauvais type d'argument montre la syntaxe attendue (`modules` FR-12, `scratchpad` FR-14), les identifiants de ContextType acceptent `_` et les majuscules (`toolsets` FR-20), le niveau intermédiaire des fournisseurs, profils et ToolsetContext s'appelle `Shared` et non plus `Project` (rupture d'API, d'où la 0.2.0), et le contexte de travail, non l'agent, est le point de départ d'une session (BO-3, BR-9, `agents` FR-5). Les Solutions concernées portent le détail. Deux décisions du 2026-11-04 complètent le lot : le ContextType porte, en option, l'agent principal par défaut et la nature de session (`toolsets` FR-21), et la Memory suit le niveau `Shared` (`modules` FR-2, FR-4, sans alias).
 
-Avancement au 2026-11-04 : le lot 0.2.0 est livré. Les cinq issues `sebt3/lymaille#1` à `#5` sont réalisées par des specs `.sdd` implémentées et validées : réponse vide et raisonnement conservé (`session`, `context-window`), ligne d'usage des fonctions MCP (`modules`, `scratchpad`), identifiants de ContextType (`toolsets` FR-20), niveau `Shared` des fournisseurs, profils, ToolsetContext et de la Memory (rupture d'API, sans alias), et ContextType qui porte l'agent par défaut et la nature de session avec l'aide `resolve_start` (`toolsets` FR-21). Reste, hors blocage : la version 0.2.0 du crate à publier, et une question ouverte non bloquante sur le nom d'agent à espace de bord (`toolsets`, Questions ouvertes).
+Avancement au 2026-11-04 : le lot 0.2.0 est livré. Les cinq issues `miryad-org/lymaille#1` à `#5` sont réalisées par des specs `.sdd` implémentées et validées : réponse vide et raisonnement conservé (`session`, `context-window`), ligne d'usage des fonctions MCP (`modules`, `scratchpad`), identifiants de ContextType (`toolsets` FR-20), niveau `Shared` des fournisseurs, profils, ToolsetContext et de la Memory (rupture d'API, sans alias), et ContextType qui porte l'agent par défaut et la nature de session avec l'aide `resolve_start` (`toolsets` FR-21). Reste, hors blocage : la version 0.2.0 du crate à publier, et une question ouverte non bloquante sur le nom d'agent à espace de bord (`toolsets`, Questions ouvertes).
 
-Lot 0.3.0 (2026-11-13) : trois issues d'un hôte (miryad-core, `sebt3/lymaille#10` à `#12`) sont traduites en exigences : le profil de modèle d'une définition d'agent devient facultatif (`agents` FR-9), les types de définition dérivent TypeScript derrière une feature optionnelle (`NFR-4`, `agents` FR-10, `toolsets` FR-22), et la porte de tour devient remplaçable par l'hôte pour étendre l'exclusion d'un tour par session à plusieurs processus (`DEC-14`, `session` FR-17). Les specs portent les tâches correspondantes ; rien n'est encore implémenté.
+Lot 0.3.0 (2026-11-13) : trois issues d'un hôte (miryad-core, `miryad-org/lymaille#10` à `#12`) sont traduites en exigences : le profil de modèle d'une définition d'agent devient facultatif (`agents` FR-9), les types de définition dérivent TypeScript derrière une feature optionnelle (`NFR-4`, `agents` FR-10, `toolsets` FR-22), et la porte de tour devient remplaçable par l'hôte pour étendre l'exclusion d'un tour par session à plusieurs processus (`DEC-14`, `session` FR-17). Les specs portent les tâches correspondantes ; rien n'est encore implémenté.
 
-Lot 0.3.2 (2026-11-20, réalisé dans la version 0.4.0 sur décision du 2026-11-22) : un hôte (miryad-core, `sebt3/lymaille#18`) a besoin du port d'embedding de texte, et le développeur principal étend le besoin à la recherche sémantique des skills et des Memory (l'« extension réservée : connaissance » de `modules` devient exigence). Le trait `Embedder` et son client `rig` sont décrits dans `agents` FR-12 à FR-14, la recherche sémantique dans `modules` FR-14 à FR-16, la décision d'appui sur `rig` dans `DEC-15` et la feature Cargo `embedder` dans `NFR-5`. Les suites du lot 0.3.1 (`sebt3/lymaille#19`) sont de simples tâches de spec. Avancement au 2026-11-22 : réalisé et validé dans 0.4.0 (`agents/embedder.sdd` #1 à #5, `modules/semantic.sdd` #1 à #5, `toolsets/native.sdd` #6) : `Embedder` et son client `rig`, troncature signée, `EmbedderModel`, recherche sémantique des Memory (fonction Rhai `search`) et des skills (tool `skill`), le tout derrière la feature `embedder`.
+Lot 0.3.2 (2026-11-20, réalisé dans la version 0.4.0 sur décision du 2026-11-22) : un hôte (miryad-core, `miryad-org/lymaille#18`) a besoin du port d'embedding de texte, et le développeur principal étend le besoin à la recherche sémantique des skills et des Memory (l'« extension réservée : connaissance » de `modules` devient exigence). Le trait `Embedder` et son client `rig` sont décrits dans `agents` FR-12 à FR-14, la recherche sémantique dans `modules` FR-14 à FR-16, la décision d'appui sur `rig` dans `DEC-15` et la feature Cargo `embedder` dans `NFR-5`. Les suites du lot 0.3.1 (`miryad-org/lymaille#19`) sont de simples tâches de spec. Avancement au 2026-11-22 : réalisé et validé dans 0.4.0 (`agents/embedder.sdd` #1 à #5, `modules/semantic.sdd` #1 à #5, `toolsets/native.sdd` #6) : `Embedder` et son client `rig`, troncature signée, `EmbedderModel`, recherche sémantique des Memory (fonction Rhai `search`) et des skills (tool `skill`), le tout derrière la feature `embedder`.
 
 ## Objectif et problème
 
@@ -41,7 +41,7 @@ réutilise d'un environnement cible à l'autre.
   s'ouvre), pas sur le choix d'un agent : comme on choisit un répertoire dans un outil de développement, non une
   personnalité. L'agent principal découle de ce contexte, et les limites de la session sont posées avant son début par ce
   contexte, non par une approbation en cours de session.
-    - **Source:** user instruction, 2026-10-24 ; reformulé, `sebt3/lymaille#4` et `#5`, 2026-11-03 (hôtes vanyline et
+    - **Source:** user instruction, 2026-10-24 ; reformulé, `miryad-org/lymaille#4` et `#5`, 2026-11-03 (hôtes vanyline et
       miryad-core) : le texte d'origine disait que l'utilisateur choisit l'agent et l'environnement au démarrage
 
 - **BO-4:** Une session longue reste exploitable : son état de travail survit à la compaction et à la reprise, et un
@@ -120,7 +120,7 @@ Le mot « contexte » n'apparaît jamais seul dans les documents de ce domaine :
 - **Niveau (Level) :** utilisateur, intermédiaire ou session. Les trois cohabitent. Le niveau intermédiaire se nomme
   *partagé* (`Shared`) pour les fournisseurs, les profils de modèle, les ContextType et les ToolsetContext : il est partagé
   par un ensemble d'utilisateurs de l'hôte, et le mot « projet » y prêtait à confusion avec la notion de projet de
-  l'application hôte (`sebt3/lymaille#5`). Il en va de même pour la Memory (`MemoryLevel::Shared`, module `memory_shared`), sans alias de l'ancien nom :
+  l'application hôte (`miryad-org/lymaille#5`). Il en va de même pour la Memory (`MemoryLevel::Shared`, module `memory_shared`), sans alias de l'ancien nom :
   aucun hôte n'étant encore livré, la rupture ne coûte rien (décision du développeur principal, 2026-11-04).
 - **Memory :** article rattaché à un niveau, avec un identifiant, un titre (ce que la liste affiche) et un corps. Clé :
   niveau et identifiant. Remplace les notions de « fait » et de « connaissance » évoquées au départ.
@@ -186,7 +186,7 @@ Le mot « contexte » n'apparaît jamais seul dans les documents de ce domaine :
   l'agent et le ToolsetContext qu'on lui désigne et en vérifie la compatibilité (`agent-sessions/toolsets#FR-4`) ; la
   librairie résout le nom d'agent que porte le type contre le catalogue (`agent-sessions/toolsets#FR-21`), et l'hôte décide seul quand le
   type n'en porte pas.
-    - **Source:** `sebt3/lymaille#4` et `#5`, 2026-11-03 (hôtes vanyline et miryad-core) ; BO-3 ; champs du ContextType, user
+    - **Source:** `miryad-org/lymaille#4` et `#5`, 2026-11-03 (hôtes vanyline et miryad-core) ; BO-3 ; champs du ContextType, user
       instruction, 2026-11-04
     - **Verified by:** `agent-sessions/agents#AC-1`, `agent-sessions/toolsets#AC-16`
 
@@ -231,7 +231,7 @@ Le mot « contexte » n'apparaît jamais seul dans les documents de ce domaine :
   session. La librairie le garantit au sein d'un processus ; entre processus, l'exclusion est celle d'une porte de tour que
   l'hôte fournit (`DEC-14`).
     - **Source:** user instruction, 2026-10-24 (« si on fait de l'async, les store doivent être sous mutex ») ; extension entre
-      processus : `sebt3/lymaille#12`, 2026-11-13
+      processus : `miryad-org/lymaille#12`, 2026-11-13
 
 - **NFR-3 - MUST:** Le code passe sans exception injustifiée le harnais de qualité, point d'entrée `scripts/check` : formatage,
   clippy avec les groupes `all`, `pedantic`, `nursery` et `cargo` et une sélection de lints `restriction`, tous en `deny`,
@@ -245,13 +245,13 @@ Le mot « contexte » n'apparaît jamais seul dans les documents de ce domaine :
   sans les réécrire : une feature Cargo optionnelle, hors des features par défaut, fait dériver TypeScript aux types de
   définition (agents, fournisseurs, profils, toolsets, types de contexte, contextes de toolset) sans changer leur
   sérialisation. Sans la feature, la dépendance n'est pas dans le graphe de la crate.
-    - **Source:** `sebt3/lymaille#10` (consommateur : miryad-core#72), 2026-11-13
+    - **Source:** `miryad-org/lymaille#10` (consommateur : miryad-core#72), 2026-11-13
     - **Verified by:** `agent-sessions/agents#AC-4`, `agent-sessions/toolsets#AC-17`
 
 - **NFR-5 - MUST:** L'embedding et la recherche sémantique sont une capacité optionnelle derrière la feature Cargo `embedder`, hors
   des features par défaut : un hôte sans modèle d'embedding ne paie rien (ni code, ni dépendance, ni fonction Rhai) et rien ne casse.
   La feature suppose `rig` (`DEC-15`) et ne retire aucune feature par défaut existante.
-    - **Source:** `sebt3/lymaille#18` (« feature gating »), 2026-11-20
+    - **Source:** `miryad-org/lymaille#18` (« feature gating »), 2026-11-20
     - **Verified by:** `agent-sessions/agents#AC-8`
 
 - **NFR-6 - MUST:** Les capacités brutes de `vynil-core` que le scratchpad peut offrir aux toolsets se projettent en features Cargo de `lymaille`
@@ -314,7 +314,7 @@ Le mot « contexte » n'apparaît jamais seul dans les documents de ce domaine :
   processus (NFR-2) et ne détecte aucun conflit entre processus ; elle ne détecte pas davantage les écritures concurrentes du
   stockage (`session`, DEC-1). L'agent Matrix y satisfait par l'unicité que Matrix fournit et que miryad-core implémente ;
   vanyline doit traiter ce point de son côté.
-    - **Source:** user instruction, 2026-10-24 ; porte partagée : `sebt3/lymaille#12`, 2026-11-13
+    - **Source:** user instruction, 2026-10-24 ; porte partagée : `miryad-org/lymaille#12`, 2026-11-13
 
 - **CON-8:** La librairie est publiée sous licence BSD-3-Clause, comme `vynil-core`.
     - **Source:** user instruction, 2026-10-24
@@ -457,7 +457,7 @@ et `toolsets` ; `context-window` opère sur l'historique de `session`. Aucune d�
     - **Source:** user instruction, 2026-10-26
 
 - **DEC-14 - Exclusion de tour remplaçable par l'hôte**
-    - **Context:** un hôte veut plusieurs répliques de son application (`sebt3/lymaille#12`, miryad-core#81). L'exclusion
+    - **Context:** un hôte veut plusieurs répliques de son application (`miryad-org/lymaille#12`, miryad-core#81). L'exclusion
       d'un tour par session de la librairie ne vaut que dans un processus : deux répliques peuvent ouvrir deux tours
       simultanés sur la même session, et le dernier `save` l'emporte (`session` DEC-1).
     - **Decision:** la porte de tour est un trait que l'hôte peut remplacer. L'implémentation en mémoire reste le défaut et
@@ -472,10 +472,10 @@ et `toolsets` ; `context-window` opère sur l'historique de `session`. Aucune d�
     - **Consequences:** `NFR-2` et `CON-7` s'étendent entre processus quand l'hôte fournit la porte ; l'appel d'ouverture de tour
       devient asynchrone pour la porte remplaçable ; la perte d'un bail pendant un tour se signale par un événement, l'issue du
       tour étant `Cancelled`. La détection des écritures concurrentes du stockage reste hors de la librairie (`session`, DEC-1).
-    - **Source:** `sebt3/lymaille#12`, 2026-11-13 ; forme du trait et comportement à la perte du bail : user instruction, 2026-11-13
+    - **Source:** `miryad-org/lymaille#12`, 2026-11-13 ; forme du trait et comportement à la perte du bail : user instruction, 2026-11-13
 
 - **DEC-15 - Embedding et recherche sémantique : `rig` autant que possible, garde-fous de lymaille, index chez l'hôte**
-    - **Context:** `sebt3/lymaille#18` demande un port d'embedding ; le développeur principal veut en outre la recherche sémantique des
+    - **Context:** `miryad-org/lymaille#18` demande un port d'embedding ; le développeur principal veut en outre la recherche sémantique des
       skills et des Memory (2026-11-20) et préfère le tooling de `rig` à un code maison. Mesuré (`spikes/rig-embed-probe`, rig-core
       0.43.0, faux serveur) : `rig` sait parler à `POST <base>/embeddings` (OpenAI-compatible) et expose `id()` du modèle ; il couple
       les vecteurs aux entrées par la position et ignore le champ `index` de la réponse ; il n'impose aucune taille de lot sur un
@@ -491,7 +491,7 @@ et `toolsets` ; `context-window` opère sur l'historique de `session`. Aucune d�
       donnée vectorielle n'est stockée par la librairie (`CON-1`) : la persistance des vecteurs, leur réindexation à chaque changement et le
       rattachement du `model_id` aux vecteurs persistés sont à l'hôte, qui invalide son index quand le `model_id` change.
 
-      **Amendé le 2026-12-01 (`sebt3/lymaille#25`, user instruction):** le point (3) ne s'appuie plus sur `VectorStoreIndex` de `rig`
+      **Amendé le 2026-12-01 (`miryad-org/lymaille#25`, user instruction):** le point (3) ne s'appuie plus sur `VectorStoreIndex` de `rig`
       comme contrat de l'hôte : la recherche s'adresse à un port propre à lymaille (`modules` FR-16 amendée), objet dynamique réduit à
       ce que la librairie consomme ; l'index de `rig` devient un adaptateur de ce port parmi d'autres et garde les garde-fous de
       l'`Embedder`. Les points (1), (2) et (4) sont inchangés. L'alternative « trait d'index propre », écartée faute de besoin, est
@@ -505,7 +505,7 @@ et `toolsets` ; `context-window` opère sur l'historique de `session`. Aucune d�
       recherche est le port propre à lymaille (`modules` FR-16 amendée), l'index de `rig` épinglé (comme `CON-2` et `CON-9`) n'en étant
       qu'un adaptateur ; lymaille ne déclare aucune localité (local ou externe) de
       modèle, voir la décision du 2026-11-20 des Open Issues.
-    - **Source:** `sebt3/lymaille#18` ; user instruction, 2026-11-20 (recherche sémantique des skills et Memory, appui sur `rig`)
+    - **Source:** `miryad-org/lymaille#18` ; user instruction, 2026-11-20 (recherche sémantique des skills et Memory, appui sur `rig`)
 
 - **DEC-16 - Deux couches : capacités brutes et toolsets de présentation ; le droit vit dans le contexte**
     - **Context:** la première réalisation traitait les modules (groupe hôte de `vynil-core`, modules fournis) comme une liste de
@@ -607,17 +607,17 @@ et `toolsets` ; `context-window` opère sur l'historique de `session`. Aucune d�
     - **Source:** user instruction, 2026-10-31
 
 - **Décidé:** le contexte de travail, non l'agent, sélectionne la session (BO-3, BR-9).
-    - **Source:** user instruction, 2026-11-03 (`sebt3/lymaille#4`, `#5`)
+    - **Source:** user instruction, 2026-11-03 (`miryad-org/lymaille#4`, `#5`)
 
 - **Décidé:** le `ContextType` porte, en option, le nom de l'agent principal par défaut et la nature de session (travail ou configuration), pour que
   deux hôtes ne réécrivent pas le même lien. Ajout facultatif, sans rupture ni effet sur la version du type, livré dans la 0.2.0 (`toolsets` FR-21). La crate résout le nom contre le
   catalogue d'agents (`resolve_start`) ; l'hôte décide seul quand le type ne porte rien.
-    - **Source:** `sebt3/lymaille#5` point 3 ; user instruction, 2026-11-04 (tranche le TBD du 2026-11-03)
+    - **Source:** `miryad-org/lymaille#5` point 3 ; user instruction, 2026-11-04 (tranche le TBD du 2026-11-03)
 
 - **Décidé:** le niveau intermédiaire de la Memory se nomme `Shared` comme celui des fournisseurs et des ToolsetContext : `MemoryLevel::Shared`, module
   `memory_shared`, texte `shared` dans les erreurs et les événements. Pas d'alias de l'ancien nom `memory_project` : aucun hôte n'est encore livré
   (`modules` FR-2, FR-4, `AC-2`). Tranche le TBD du 2026-11-03, qui excluait la Memory de la 0.2.0.
-    - **Source:** `sebt3/lymaille#5` point 2 ; user instruction, 2026-11-04
+    - **Source:** `miryad-org/lymaille#5` point 2 ; user instruction, 2026-11-04
 
 - **Décidé:** la librairie n'est publiée (0.1, fin de `publish = false`) que lorsque ce DSD est complet : aucun cas d'usage n'est
   livré partiellement, hors idées non finalisées.
@@ -630,12 +630,12 @@ et `toolsets` ; `context-window` opère sur l'historique de `session`. Aucune d�
   `spikes/lint-harness`) est livré. `cargo-mutants` reste installé sur la machine de développement ; `scripts/mutants` est l'alternative cadrée par le harnais.
 
 - **Décidé 2026-11-18:** contrat du détecteur de secrets par défaut (`CON-3`, `toolsets` FR-3), option (b) : détection à toute position sur frontière de mot, `sk-` et `Bearer` suivis d'un jeton plausible (≥ 16 caractères) ; `sk-` en début de texte garde la règle d'origine sans minimum (asymétrie connue et assumée). Frontières non figées, sans hôte demandeur : préfixe collé à une lettre non-ASCII, tabulation après `Bearer`. Le détecteur est une barrière de sécurité : aucune extension sans décision. Contrat dans `src/secret.sdd`, tâches #3 et #4.
-    - **Source:** `sebt3/lymaille#16`, 2026-11-17
+    - **Source:** `miryad-org/lymaille#16`, 2026-11-17
 
 - **Décidé 2026-11-20:** lymaille ne porte aucune notion de localité ou de sensibilité des modèles (local ou externe), ni pour l'embedding ni pour
   l'inférence : le client ne peut pas la connaître (le smart-proxy de l'écosystème mêle modèles internes et externes), et la confidentialité
   est le choix de l'utilisateur final, qui configure des modèles locaux s'il la veut. Ce n'est pas un contrat de code. La section « Sensibilité » de
-  `sebt3/lymaille#18` est écartée ; `miryad-core#96` n'attend donc rien de lymaille à ce sujet.
+  `miryad-org/lymaille#18` est écartée ; `miryad-core#96` n'attend donc rien de lymaille à ce sujet.
     - **Source:** user instruction, 2026-11-20
 
 ## Références

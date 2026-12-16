@@ -6,7 +6,7 @@
 //! session at once: the native modules of the table beside the presented toolsets, `session_context()`, the rendered
 //! system prompt, the segment tool definitions, the `skill` tool and the compaction strategy, so that forgetting one
 //! brick is a visible mount failure and never a silent degradation (`agent-sessions/session#FR-20`,
-//! `sebt3/lymaille#28`). The bricks stay public for a host that composes by hand (`./toolsets/toolsets.sdd`,
+//! `miryad-org/lymaille#28`). The bricks stay public for a host that composes by hand (`./toolsets/toolsets.sdd`,
 //! `./runtime/runtime.sdd`).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,7 +62,7 @@ type DelegateMount = Box<dyn FnOnce(CancelHandle) -> Module>;
 type ContextGate = Box<dyn Fn(&str) -> Option<ContextType> + Send + Sync>;
 
 /// The host function building the [`MemoryScopes`] of a session at every mount, from the toolset context and the
-/// session identifier (`sebt3/lymaille#29`).
+/// session identifier (`miryad-org/lymaille#29`).
 type MemoryScopeProvider = Box<dyn Fn(&ToolsetContext, &SessionId) -> MemoryScopes + Send + Sync>;
 
 /// What the turn reserves for the rendered prompt when the host gives no budget.
@@ -74,7 +74,7 @@ const DEFAULT_PROMPT_TOKENS: u64 = 1_000;
 /// defaulting at construction to [`DefaultStrategy`] over [`ProviderSummarizer`] of the same provider, and `S` the
 /// session store.
 ///
-/// The façade is borrowed by [`SessionHost::runner`] and [`SessionHost::restore_runner`] (`sebt3/lymaille#32`): it
+/// The façade is borrowed by [`SessionHost::runner`] and [`SessionHost::restore_runner`] (`miryad-org/lymaille#32`): it
 /// survives the mount, keeps advancing with [`SessionHost::tick`] and answering [`SessionHost::restore_delegation`]
 /// between the turns of the runner it mounted. It mounts one runner: the mount consumes the parts only a runner can
 /// hold (the store, the provider, the strategy, the registrations); mount a new façade for another session.
@@ -89,11 +89,11 @@ struct Mountable<P, C, S> {
     strategy: C,
 }
 
-/// The mountable slot of a façade: taken at mount, empty afterwards (`sebt3/lymaille#32`).
+/// The mountable slot of a façade: taken at mount, empty afterwards (`miryad-org/lymaille#32`).
 type MountSlot<P, C, S> = Option<Mountable<P, C, S>>;
 
 /// The parts the façade keeps across the mount: the delegation handles of `with_events` and `with_mcp_pump`, the
-/// limiter held since `with_delegate`, and the inbox the façade installs in the runner (`sebt3/lymaille#32`).
+/// limiter held since `with_delegate`, and the inbox the façade installs in the runner (`miryad-org/lymaille#32`).
 struct Common {
     events: Option<Events>,
     limiter: Option<Arc<InferenceLimiter>>,
@@ -380,7 +380,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// Mounts the `delegate` module over the registry of the host: the launcher lives in the registry
     /// (`./delegation/run.sdd`). Without it, the mount is refused unless the module is withdrawn.
     ///
-    /// Since `sebt3/lymaille#32` the [`InferenceLimiter`] is built here and held by the façade: the same limiter is
+    /// Since `miryad-org/lymaille#32` the [`InferenceLimiter`] is built here and held by the façade: the same limiter is
     /// mounted into the session and advanced by every [`SessionHost::tick`].
     #[must_use]
     pub fn with_delegate<L: SubagentLauncher>(mut self, registry: Arc<RunRegistry<L>>) -> Self {
@@ -461,7 +461,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     /// without a store, or without its role, the mount is refused when that module is in the table and not withdrawn
     /// ([`ToolsetsError::Unequipped`]). The `session` level needs no role: its scope is the session itself. Given
     /// [`SessionHost::with_memory_scopes`], the host function supplies the scopes and the roles are not read
-    /// (`sebt3/lymaille#29`).
+    /// (`miryad-org/lymaille#29`).
     #[must_use]
     pub fn with_memory_store<M: MemoryStore + 'static>(self, level: MemoryLevel, store: Arc<M>) -> Self {
         self.with_parts(move |parts| {
@@ -476,7 +476,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
         self
     }
 
-    /// Gives the memory scopes of the session (`sebt3/lymaille#29`): the function is called at every session mount,
+    /// Gives the memory scopes of the session (`miryad-org/lymaille#29`): the function is called at every session mount,
     /// with the [`ToolsetContext`] and the session identifier, and its [`MemoryScopes`] replaces the convention of
     /// the roles for the three levels. With it, the equipment check no longer looks at the `user` and `shared` roles
     /// of the context for `memory_user` and `memory_shared`: only the store is missing
@@ -517,7 +517,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
         self
     }
 
-    /// Equips the façade for delegation (`sebt3/lymaille#32`): the event hub, the watcher set and the timer source,
+    /// Equips the façade for delegation (`miryad-org/lymaille#32`): the event hub, the watcher set and the timer source,
     /// each shared — the host keeps its own handles to add and withdraw watchers and timers. Chainable, optional:
     /// without it the façade touches none of the three and behaves as before #32.
     ///
@@ -542,7 +542,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
         self
     }
 
-    /// Equips the MCP pump of `tick` (`sebt3/lymaille#32`): the shared connectors of the MCP clients the host mounts.
+    /// Equips the MCP pump of `tick` (`miryad-org/lymaille#32`): the shared connectors of the MCP clients the host mounts.
     /// Every [`SessionHost::tick`] drains them without waiting by [`McpConnector::try_next_notification`] and notifies
     /// each of their events to the hub under the `mcp` source, at the instant of the tick. Generic because
     /// [`McpConnector`] is not dyn-compatible; chainable, and only useful with [`SessionHost::with_events`].
@@ -556,7 +556,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     }
 
     /// Mounts the session on the state the host built by [`SessionState::new`]: the runner is then ready for
-    /// [`TurnRunner::run_turn`]. The façade is borrowed and survives the mount (`sebt3/lymaille#32`): it goes on
+    /// [`TurnRunner::run_turn`]. The façade is borrowed and survives the mount (`miryad-org/lymaille#32`): it goes on
     /// answering [`SessionHost::tick`] and [`SessionHost::restore_delegation`] between the turns of that runner.
     /// When the façade is equipped by [`SessionHost::with_events`], the mount harvests the watchers and the timers
     /// into the state it gives the runner, so the end-of-turn save carries them.
@@ -600,7 +600,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
     }
 
     /// Advances the delegation of the session, synchronously, at the instant `now`
-    /// (`agent-sessions/delegation#FR-8`, `FR-10`, `FR-12`, `sebt3/lymaille#32`). In order: the limiter given by
+    /// (`agent-sessions/delegation#FR-8`, `FR-10`, `FR-12`, `miryad-org/lymaille#32`). In order: the limiter given by
     /// [`SessionHost::with_delegate`], the timers ([`TimerSource::tick`]), the MCP pump; then every event of
     /// [`EventHub::poll`] is evaluated by the equipped [`WatcherSet`]: an
     /// [`crate::WatcherAction::Inject`] notification is sent to the inbox the façade installs in every runner it
@@ -645,7 +645,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
         Ok(TickReport::new(launches, failures))
     }
 
-    /// Loads the delegation collections persisted with a restored session (`sebt3/lymaille#32`): all or nothing on
+    /// Loads the delegation collections persisted with a restored session (`miryad-org/lymaille#32`): all or nothing on
     /// both collections. The `watchers` of the state are first validated without touching the live set
     /// ([`WatcherSet::from_values`]), then the timers are replaced by its `timers` ([`TimerSource::restore_values`],
     /// which fires the missed deadlines at `now`), and only then the watcher set is replaced
@@ -675,7 +675,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> SessionHost<P
 }
 
 /// Builds the limiter of the `delegate` module and mounts the module over the registry into `parts`, answering the
-/// limiter the facade keeps for its ticks (`./delegation/run.sdd`, `sebt3/lymaille#32`). `None` on a definition that
+/// limiter the facade keeps for its ticks (`./delegation/run.sdd`, `miryad-org/lymaille#32`). `None` on a definition that
 /// is not a main agent, which mounts no delegate module.
 fn mount_delegate<P, S, L>(
     parts: &mut Parts<P, S>,
@@ -727,7 +727,7 @@ fn attach_once(events: &Events, attached: &AtomicBool) -> DelegationResult<()> {
 /// Nothing is mounted nor registered when any step fails; the omissions of the assembly are emitted, not failures.
 /// When the façade is equipped for delegation, the state is harvested from the watcher set and the timer source, the
 /// harvest repeats before every save through the pre-save hook of the runner, the timer source is attached to the hub
-/// once, and the façade's inbox is installed in the runner (`sebt3/lymaille#32`, `agent-sessions/delegation#AC-12`).
+/// once, and the façade's inbox is installed in the runner (`miryad-org/lymaille#32`, `agent-sessions/delegation#AC-12`).
 fn mount<P: InferenceProvider, C: CompactionStrategy, S: SessionStore>(
     mountable: Mountable<P, C, S>,
     common: &Common,
@@ -816,7 +816,7 @@ fn mount<P: InferenceProvider, C: CompactionStrategy, S: SessionStore>(
 }
 
 /// Installs the facade's inbox in the mounted runner, attaches its timer source once, and installs the harvest hook
-/// called before every save (`sebt3/lymaille#32`, `agent-sessions/delegation#AC-12`).
+/// called before every save (`miryad-org/lymaille#32`, `agent-sessions/delegation#AC-12`).
 fn seat_in_runner<P, C, S>(runner: &mut TurnRunner<P, C, S>, common: &Common) -> Result<(), ToolsetsError>
 where
     P: InferenceProvider,
@@ -841,7 +841,7 @@ where
 }
 
 /// Seats the delegation state into `state`: the watcher set and the timer source harvest themselves into it
-/// (`sebt3/lymaille#32`).
+/// (`miryad-org/lymaille#32`).
 fn harvest_into(common: &Common, state: &mut SessionState) {
     if let Some(events) = &common.events {
         state.set_watchers(events.watchers.to_values());
@@ -921,7 +921,7 @@ fn unequipped<P, S>(parts: &Parts<P, S>, state: &SessionState, common: &Common) 
 /// `watch` is the event trio of the host: without `with_events`, the module is unequipped unless it is withdrawn
 /// (`agent-sessions/delegation#FR-16`). A `user` or `shared` Memory level also needs its role bound to a non-blank
 /// reference in the context (`agent-sessions/session#DEC-2`), unless the host gives its own scopes with
-/// [`SessionHost::with_memory_scopes`]: then only the store counts (`sebt3/lymaille#29`).
+/// [`SessionHost::with_memory_scopes`]: then only the store counts (`miryad-org/lymaille#29`).
 fn equipped<P, S>(parts: &Parts<P, S>, module: &NativeModule, common: &Common) -> bool {
     match module {
         NativeModule::Todo | NativeModule::Session => true,
@@ -1064,7 +1064,7 @@ fn turn_config<P, S>(parts: &mut Parts<P, S>, limits: &ScratchpadLimits) -> Turn
 
 /// The scopes of the session Memory levels: built on the user and shared role references of the context, the default
 /// convention; the function of [`SessionHost::with_memory_scopes`] replaces it when the host gives one
-/// (`sebt3/lymaille#29`).
+/// (`miryad-org/lymaille#29`).
 fn scopes_for(context: &ToolsetContext, id: &SessionId) -> MemoryScopes {
     let references = context.role_references();
     let reference = |role: &str| {

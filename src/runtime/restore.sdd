@@ -38,7 +38,7 @@ Must:
   L'état n'est pas modifié ni réécrit : la sauvegarde reste celle de la fin du tour précédent. @restore_session n'ouvre aucun segment
     de restauration et n'ajoute aucune frontière : un @SegmentContext (../session/segment.sdd) n'est pas une de ses entrées ; le
     rafraîchissement du contexte courant et l'ouverture éventuelle du segment `Restore` ont lieu au premier @TurnRunner::new
-    reçu avec cet état (`agent-sessions/session#FR-11`, ./turn.sdd, `sebt3/lymaille#23`).
+    reçu avec cet état (`agent-sessions/session#FR-11`, ./turn.sdd, `miryad-org/lymaille#23`).
   Aucune E/S propre (tout par le @SessionStore), aucune horloge, aucune panique.
 
 Depends on:
@@ -73,5 +73,5 @@ Tasks:
   [x] #1 Tests puis implémentation (lot S1), variante `UnknownSession` dans ../session/error.sdd (domaine `session`), déclaration dans ./mod.rs et ré-export dans ../lib.rs.
   [x] #2 Scenario « une fonction dont une API a disparu » (lot S1, décision du 2026-10-31) : dépend de ../scratchpad/run.sdd #15 et de ../session/notice.sdd #P6.
   [x] #3 Test relevé à la validation de S1 (2026-10-31) : le Scenario « rien n'est modifié » est asserté (fait) ; le contrôle explicite de format de `restore_session`, inatteignable, est retiré avec son code (décision du 2026-10-31).
-  [x] #4 `sebt3/lymaille#23` (lot 0.5.0) : consignation de frontière, sans code ici — le rafraîchissement du contexte à la restauration et le segment `Restore` appartiennent à ./turn.sdd #13 ; vérifier à la validation de cette tâche qu'aucune implémentation ne s'est glissée dans ./restore.rs (le Scenario « rien n'est modifié » doit rester vert sans changement).
+  [x] #4 `miryad-org/lymaille#23` (lot 0.5.0) : consignation de frontière, sans code ici — le rafraîchissement du contexte à la restauration et le segment `Restore` appartiennent à ./turn.sdd #13 ; vérifier à la validation de cette tâche qu'aucune implémentation ne s'est glissée dans ./restore.rs (le Scenario « rien n'est modifié » doit rester vert sans changement).
       Validé le 2026-12-02 (validator, PASS) : ./restore.rs non touché, Scenario « rien n'est modifié » vert sans changement (compteur de sauvegarde à 0, JSON comparé avant/après).

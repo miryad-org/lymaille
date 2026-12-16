@@ -8,7 +8,7 @@ Owns:
   ./mcp.rs
 
 Can modify:
-  ./mcp_module.rs: le `match` exhaustif de `failure_of` et son test (tâche #8, `sebt3/lymaille#41`).
+  ./mcp_module.rs: le `match` exhaustif de `failure_of` et son test (tâche #8, `miryad-org/lymaille#41`).
 
 References:
   ../scratchpad/inspect.sdd
@@ -27,14 +27,14 @@ Exposes:
 Accepts:
   @McpTool::new: un nom, une description et un schéma d'entrée (@serde_json::Value).
   @McpLister::list_tools: aucun argument.
-  @McpConnector::call_tool: le nom MCP d'origine du tool et ses arguments (@serde_json::Value). @McpConnector::reconnect: aucun argument ; rétablit la connexion après une perte. @McpConnector::try_next_notification (ajout `sebt3/lymaille#32`) : aucun argument, synchrone ; rend `Option<McpNotification>` sans attendre — `None` quand aucune notification n'est en attente ; corps par défaut `None`. À distinguer de @McpConnector::next_notification qui attend.
+  @McpConnector::call_tool: le nom MCP d'origine du tool et ses arguments (@serde_json::Value). @McpConnector::reconnect: aucun argument ; rétablit la connexion après une perte. @McpConnector::try_next_notification (ajout `miryad-org/lymaille#32`) : aucun argument, synchrone ; rend `Option<McpNotification>` sans attendre — `None` quand aucune notification n'est en attente ; corps par défaut `None`. À distinguer de @McpConnector::next_notification qui attend.
   @ScriptedConnector::new: les tools que le faux serveur expose. @ScriptedConnector::with_result: le nom d'un tool et la valeur qu'il rend. @ScriptedConnector::fail_unreachable: un nombre d'appels consécutifs qui échouent par @McpError::Unreachable. @ScriptedConnector::fail_tool: le nom d'un tool qui rend @McpError::Failed. @ScriptedConnector::listing_unreachable: le listage échoue par @McpError::Unreachable.
 
 Returns:
   @McpLister::list_tools: les @McpTool du serveur. @McpConnector::call_tool: la valeur JSON rendue par le tool. @ScriptedConnector expose en lecture le nombre d'appels, le nombre de reconnexions et les arguments reçus par appel.
 
 Raises:
-  @McpError::LimitExceeded (ajout `sebt3/lymaille#41`, décision du développeur principal du 2026-12-15) : une réponse du serveur dépasse un plafond du connecteur (octets, outils, pages) ; le texte nomme le plafond franchi, jamais le contenu de la réponse ni l'URL. Ni reconnexion ni nouvelle tentative : le même serveur répondrait pareil. `McpError` est `#[non_exhaustive]` : l'ajout n'est pas une rupture.
+  @McpError::LimitExceeded (ajout `miryad-org/lymaille#41`, décision du développeur principal du 2026-12-15) : une réponse du serveur dépasse un plafond du connecteur (octets, outils, pages) ; le texte nomme le plafond franchi, jamais le contenu de la réponse ni l'URL. Ni reconnexion ni nouvelle tentative : le même serveur répondrait pareil. `McpError` est `#[non_exhaustive]` : l'ajout n'est pas une rupture.
   @McpError::Unreachable: le serveur ne répond plus ; l'appelant peut tenter de se reconnecter. @McpError::Failed: le serveur a répondu par une erreur (tool inconnu, erreur du tool, réponse illisible) ; l'appelant ne retente pas.
 
   @McpConnector::try_next_notification : rend `None` quand aucune notification n'est en attente, sinon la notification la plus ancienne ; ne bloque jamais, ne lève jamais.
@@ -46,7 +46,7 @@ Must:
   @McpError ne porte aucune valeur d'argument, aucune référence d'authentification ni aucun secret dans son texte ; le texte d'un @McpError::Failed est celui du serveur et est masqué par l'appelant avant d'atteindre le LLM (./mcp_module.sdd).
   Les types sont `#[non_exhaustive]`, `Debug`, `Send + Sync` ; @McpTool se sérialise.
   @ScriptedConnector n'effectue aucune E/S, est partageable entre threads, et consomme ses échecs programmés dans l'ordre.
-  @McpConnector::try_next_notification draine la même source que @McpConnector::next_notification et ne bloque jamais : chez @ScriptedConnector les deux méthodes tirent de la même file FIFO scriptée ; un connecteur qui ne fait rien de plus rend `None` (`sebt3/lymaille#32`).
+  @McpConnector::try_next_notification draine la même source que @McpConnector::next_notification et ne bloque jamais : chez @ScriptedConnector les deux méthodes tirent de la même file FIFO scriptée ; un connecteur qui ne fait rien de plus rend `None` (`miryad-org/lymaille#32`).
 
 Depends on:
   ./error.sdd
@@ -93,7 +93,7 @@ Tasks:
   [x] #1 Tests puis implémentation.
       Posé à l'implémentation : les constructeurs de @ScriptedConnector consomment `self` ; un tool est connu s'il figure dans `new` ; `fail_unreachable(n)` fixe le compteur ; chaque appel (tool inconnu compris) consomme d'abord le compteur et est compté par `calls()` ; `received()` ne contient que les appels arrivés au serveur ; `reconnect` ne consomme rien ; @McpError est propre au module (distinct de @ModulesError) ; @McpTool se sérialise avec les champs `name`, `description`, `input_schema`. Le Scenario « listage seul n'appelle pas » est vérifié par la signature (un test de compilation n'est pas requis : le validateur le constate à la lecture).
   [x] #5 Notifications du serveur (Décision du 2026-10-31 (accord du développeur principal), lot Q4, `agent-sessions/modules#FR-7`) : @McpNotification (nom du serveur, méthode, paramètres JSON masquables) et une méthode `next_notification()` de @McpConnector, asynchrone (`impl Future<Output = Option<McpNotification>> + Send`), de corps par défaut `None` (aucune notification : un connecteur existant compile inchangé) ; @ScriptedConnector gagne un moyen de scripter des notifications. L'hôte boucle sur `next_notification()` et appelle `EventHub::notify` de `delegation` avec la source `mcp` : `modules` ne dépend pas de `delegation`.
-  [x] #7 `sebt3/lymaille#32` (pour la pompe de la façade, qui est synchrone) : @McpConnector::try_next_notification, synchrone, sans attente, corps par défaut `None` ; @ScriptedConnector tire de la même file FIFO que `next_notification` ; test du Scenario « les notifications scriptées se drainent sans attente », vu échouer d'abord.
+  [x] #7 `miryad-org/lymaille#32` (pour la pompe de la façade, qui est synchrone) : @McpConnector::try_next_notification, synchrone, sans attente, corps par défaut `None` ; @ScriptedConnector tire de la même file FIFO que `next_notification` ; test du Scenario « les notifications scriptées se drainent sans attente », vu échouer d'abord.
       Validé le 2026-12-06 (validator, PASS ; scripts/check complet vert) : drain FIFO et None à la troisième, `next_notification` tari après le drain (poll explicite) ; mutant « override retiré » tué. Clause « corps par défaut rend None » couverte à l'exécution par un assert sur le connecteur `Silent` (complément du 2026-12-06).
-  [x] #8 `sebt3/lymaille#41` : variante `McpError::LimitExceeded(String)` dans ./mcp.rs (message `the MCP server answered beyond a limit: {0}`), avec son test d'affichage, et le seul `match` exhaustif de la crate sur `McpError` (`failure_of` de ./mcp_module.rs) : `LimitExceeded` y devient `CallFailure::Failed` (texte fixe, jamais retenté). Ne touche pas ./mcp_client.rs (tâche #8 de ./mcp_client.sdd).
+  [x] #8 `miryad-org/lymaille#41` : variante `McpError::LimitExceeded(String)` dans ./mcp.rs (message `the MCP server answered beyond a limit: {0}`), avec son test d'affichage, et le seul `match` exhaustif de la crate sur `McpError` (`failure_of` de ./mcp_module.rs) : `LimitExceeded` y devient `CallFailure::Failed` (texte fixe, jamais retenté). Ne touche pas ./mcp_client.rs (tâche #8 de ./mcp_client.sdd).
       Validé le 2026-12-15 (validator : mutations tuées sur plafonds d'outils, de pages, valeurs par défaut, transport JSON ; `SKIP=deny scripts/check` vert ; le trou SSE relevé est traité par #9 et la limite de `rmcp` documentée dans Raises).

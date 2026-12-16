@@ -20,7 +20,7 @@ use crate::scratchpad::{ScratchpadLimits, ScratchpadResult, limits_notice, trunc
 use crate::session::{CancelHandle, NativeTool, Redactor};
 
 /// Name of the built-in skill that teaches the `rhai_pad` tool: the one reserved skill name, refused by toolsets and by
-/// assembly (`agent-sessions/toolsets#FR-18`, `sebt3/lymaille#24`). It is the name [`builtin_rhai_pad_skill`] gives, from this
+/// assembly (`agent-sessions/toolsets#FR-18`, `miryad-org/lymaille#24`). It is the name [`builtin_rhai_pad_skill`] gives, from this
 /// single constant, so that the two cannot diverge.
 #[expect(
     clippy::pub_with_shorthand,
@@ -177,7 +177,7 @@ impl SkillTool {
     #[cfg(feature = "embedder")]
     #[expect(
         clippy::unused_async,
-        reason = "the signature of the typed search is fixed by ../toolsets/native.sdd (« les appels typés gardent leur signature »); the port of the index is synchronous since 0.5.0 (sebt3/lymaille#25), so nothing is awaited anymore"
+        reason = "the signature of the typed search is fixed by ../toolsets/native.sdd (« les appels typés gardent leur signature »); the port of the index is synchronous since 0.5.0 (miryad-org/lymaille#25), so nothing is awaited anymore"
     )]
     #[expect(
         clippy::unused_async_trait_impl,
@@ -718,7 +718,7 @@ mod tests {
         );
     }
 
-    // native.sdd #7 (agent-sessions/toolsets#FR-18, sebt3/lymaille#24, no Scenario of its own: the single-name `Must`): the
+    // native.sdd #7 (agent-sessions/toolsets#FR-18, miryad-org/lymaille#24, no Scenario of its own: the single-name `Must`): the
     // reserved name is one constant, the name of the built-in skill, so that the two cannot diverge.
     #[test]
     fn reserved_skill_name_is_the_builtin_skill_name() {

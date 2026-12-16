@@ -616,7 +616,7 @@ impl<L: SubagentLauncher> RunRegistry<L> {
         Ok(())
     }
 
-    /// Replaces the allowed list of the living registry (`sebt3/lymaille#33`): the same table as the first parameter of
+    /// Replaces the allowed list of the living registry (`miryad-org/lymaille#33`): the same table as the first parameter of
     /// [`RunRegistry::new`], the name of each allowed sub-agent mapped to its result schema and its number of
     /// corrections.
     ///
@@ -3258,7 +3258,7 @@ mod tests {
         }
     }
 
-    // --- live allowed list (sebt3/lymaille#33) --------------------------------------------------------------------
+    // --- live allowed list (miryad-org/lymaille#33) --------------------------------------------------------------------
 
     // Scenario: remplacer la liste autorisée garde runs, résultats et compteur
     #[tokio::test]

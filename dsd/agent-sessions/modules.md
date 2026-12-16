@@ -23,7 +23,7 @@ d'extension pour les modules fournis par l'hôte.
   passent par le même trait de stockage, le niveau session étant qualifié par l'identifiant de la session : l'état
   persisté de la session ne contient pas de Memory.
     - **Source:** user instruction, 2026-10-24 ; stockage unique, user instruction, 2026-10-25 ; niveau partagé (`Shared`) à la place de
-      projet, sans alias, `sebt3/lymaille#5` point 2, user instruction, 2026-11-04
+      projet, sans alias, `miryad-org/lymaille#5` point 2, user instruction, 2026-11-04
     - **Verified by:** `AC-2`
 
 - **FR-3 - MUST:** La liste des Memory ne rend que l'identifiant et le titre ; le corps se lit à la demande.
@@ -80,7 +80,7 @@ d'extension pour les modules fournis par l'hôte.
   construit d'après le schéma d'entrée du tool (`agent-sessions/scratchpad#FR-14`) : `read_file(#{ path: "…" })`, champs
   obligatoires d'abord avec une valeur d'exemple par type, champs facultatifs nommés à la suite. La ligne est bornée en taille
   et ne porte ni valeur par défaut ni énumération du schéma (`agent-sessions#CON-3`).
-    - **Source:** `sebt3/lymaille#3`, 2026-11-03
+    - **Source:** `miryad-org/lymaille#3`, 2026-11-03
     - **Verified by:** `AC-8`
 
 - **FR-13 - MUST:** Le trait d'authentification d'un connecteur MCP et les en-têtes qu'il rend se compilent sans la feature Cargo
@@ -88,7 +88,7 @@ d'extension pour les modules fournis par l'hôte.
   réel (`rmcp`, `http`). Le jeton d'un jeu d'en-têtes se lit par un accesseur en lecture seule, pour qu'un hôte vérifie ce que sa
   propre authentification rend ; le jeton ne se montre toujours ni dans `Debug`, ni dans une erreur, ni dans un événement
   (`agent-sessions#CON-3`).
-    - **Source:** `sebt3/lymaille#17` point 3 et `sebt3/lymaille#13` point 2, 2026-11-17
+    - **Source:** `miryad-org/lymaille#17` point 3 et `miryad-org/lymaille#13` point 2, 2026-11-17
     - **Verified by:** `AC-9`
 
 - **FR-14 - MUST:** Sous la feature `embedder` (`agent-sessions#NFR-5`), les Memory se cherchent par similarité sémantique. Chaque module
@@ -114,7 +114,7 @@ d'extension pour les modules fournis par l'hôte.
   la politique de troncature de `agents` FR-14, mais ne réindexe rien d'elle-même : à chaque changement d'une Memory ou d'un skill, l'hôte réindexe
   explicitement. Un port absent pour une portée donne une erreur Rhai explicite, pas un résultat vide.
     - **Source:** user instruction, 2026-11-20 ; amendé le 2026-12-01 : port propre à la place de `VectorStoreIndex` de `rig` comme
-      contrat de l'hôte, adaptateur `rig` conservé (`sebt3/lymaille#25`, `DEC-15` amendé)
+      contrat de l'hôte, adaptateur `rig` conservé (`miryad-org/lymaille#25`, `DEC-15` amendé)
     - **Verified by:** `AC-10`, `AC-11`, `AC-12`
 
 ## Questions ouvertes

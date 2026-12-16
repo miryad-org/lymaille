@@ -25,7 +25,7 @@ Must:
   Les définitions de tools conservent leur ordre.
   @SegmentContext se compare par valeur (@PartialEq) : deux contextes sont égaux quand le prompt rendu, les définitions dans leur
     ordre et l'@ModelSnapshot le sont ; la boucle de tour s'en sert pour décider si une restauration apporte un contexte nouveau
-    (`agent-sessions/session#FR-11`, `sebt3/lymaille#23`).
+    (`agent-sessions/session#FR-11`, `miryad-org/lymaille#23`).
   Le contexte ne contient que du texte rendu et des définitions : aucune valeur de secret (`agent-sessions#CON-3`).
   Se sérialise et se désérialise à l'identique.
 
@@ -50,5 +50,5 @@ Tasks:
   [x] #5 Renommer @ModelProfile en @ModelSnapshot (code et tests) : le type est un instantané du profil résolu tel qu'il a été envoyé, et le nom @ModelProfile appartient à `agents` (../agents/profile.sdd).
   [x] #2 Le « mode de rejeu du raisonnement » de @ModelSnapshot devient le type @ReplayMode (Décision du 2026-10-31 (accord du développeur principal), lot Q3) : @ReplayMode est déplacé dans le domaine `session` (mêmes valeurs textuelles `none`, `intra_turn`, `all_turns` : aucune montée de format) et ré-exporté par `context`, ce qui évite le cycle `session`/`context`. Tests : un snapshot ancien relu depuis son texte, une valeur inconnue refusée à la relecture.
   [x] #3 `agent-sessions/session#FR-11` : contenu confirmé le 2026-10-27 par le développeur principal, ASSUMPTION levée dans le DSD.
-  [x] #6 `sebt3/lymaille#23` (lot 0.5.0) : @PartialEq sur @SegmentContext (test : deux contextes construits de façon égale sont égaux ; un prompt, un ordre de définitions ou un profil différent les rend inégaux), utilisé par ../runtime/turn.sdd #13.
+  [x] #6 `miryad-org/lymaille#23` (lot 0.5.0) : @PartialEq sur @SegmentContext (test : deux contextes construits de façon égale sont égaux ; un prompt, un ordre de définitions ou un profil différent les rend inégaux), utilisé par ../runtime/turn.sdd #13.
       Validé le 2026-12-02 (validator, PASS) : le derive était en place, le test le fige sur les trois inégalités ; scripts/check complet vert.

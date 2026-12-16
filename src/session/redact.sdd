@@ -34,7 +34,7 @@ Must:
   Le masquage est idempotent tant qu'aucun secret déclaré ne chevauche un bord du masque `*redacted secret*` (un secret qui commence par un suffixe du masque, ou finit par un préfixe du masque : cas simple, un secret qui commence ou finit par `*`) ; sinon le bord du masque peut se recombiner avec le texte voisin et un second passage masquer de nouveau, limite connue et assumée (aucun secret ne fuit pour autant : le masque ne révèle rien ; décision du 2026-11-01, précise celle du 2026-10-29).
   Le `Debug` de @Redactor ne montre jamais un secret, seulement leur nombre.
   @Redactor n'est ni sérialisable ni jamais cloné vers l'état persisté. Il est `Clone` pour le partage d'un même masqueur entre
-  consommateurs d'un montage (décision du développeur principal le 2026-12-02, `sebt3/lymaille#28`) : un clone porte les mêmes
+  consommateurs d'un montage (décision du développeur principal le 2026-12-02, `miryad-org/lymaille#28`) : un clone porte les mêmes
   secrets, masquer depuis l'un ou l'autre est identique ; l'ajout de secrets après clone ne se propage pas dans l'original.
   Un texte sans secret est rendu inchangé.
 
@@ -102,7 +102,7 @@ Scenario: un secret contenu dans la substitution est refusé
 
 Tasks:
   [x] #1 Tests puis implémentation.
-  [x] #7 `sebt3/lymaille#28` (lot 0.5.0, consommé par ../host.sdd #1) : @Redactor se dérive `Clone` (le struct n'est qu'une collection de secrets validés à l'ajout), test : un clone masque comme l'original et l'ajout après clone ne se propage ni dans l'original ni dans les clones antérieurs ; le Must ci-dessus précise que le clonage interdit est celui vers l'état persisté, pas @Clone.
+  [x] #7 `miryad-org/lymaille#28` (lot 0.5.0, consommé par ../host.sdd #1) : @Redactor se dérive `Clone` (le struct n'est qu'une collection de secrets validés à l'ajout), test : un clone masque comme l'original et l'ajout après clone ne se propage ni dans l'original ni dans les clones antérieurs ; le Must ci-dessus précise que le clonage interdit est celui vers l'état persisté, pas @Clone.
       Validé le 2026-12-02 (validator, PASS) : les deux tests nommés, non-propagation vérifiée dans les deux sens ; la rustdoc de @Redactor dit l'interdit (clonage vers l'état persisté). Numérotée #7 après coup : #4 était déjà posée plus bas.
   [x] #3 Rejeter à l'ajout les secrets qui commencent ou finissent par `*` pour rendre l'idempotence inconditionnelle ? Non fait : les secrets réels
       sont des jetons opaques ; à rouvrir si le cas se présente.

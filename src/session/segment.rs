@@ -225,7 +225,7 @@ mod tests {
         );
     }
 
-    // Tâche segment.sdd #6 (`sebt3/lymaille#23`, Must « @SegmentContext se compare par valeur ») : l'égalité porte sur
+    // Tâche segment.sdd #6 (`miryad-org/lymaille#23`, Must « @SegmentContext se compare par valeur ») : l'égalité porte sur
     // le prompt rendu, les définitions dans leur ordre et l'instantané de modèle ; la boucle de tour s'en sert pour
     // décider si une restauration apporte un contexte nouveau.
     #[test]
