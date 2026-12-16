@@ -2,7 +2,7 @@
 //! from `TimerSource::timers`, writes them as opaque JSON values into the session state, saves and reloads the state,
 //! then hands the values back to `TimerSource::restore`, which fires the timers whose trigger has passed. The state
 //! never interprets them; the firing behavior belongs to `delegation` and is only exercised here as the far end of
-//! the chain (`sebt3/lymaille#31`).
+//! the chain (`miryad-org/lymaille#31`).
 
 // The harness denies `unused_crate_dependencies`, which also checks the externs of this test crate: every direct
 // dependency is named here, the way `src/lib.rs` does for the library. Optional ones follow the same feature gates.

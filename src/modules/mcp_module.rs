@@ -490,7 +490,7 @@ impl<C: McpConnector> ToolCall<C> {
 }
 
 /// The failure of a call that is not an unreachable server. A crossed limit is a tool failure with the text of the
-/// connector, never retried (`sebt3/lymaille#41`).
+/// connector, never retried (`miryad-org/lymaille#41`).
 fn failure_of(error: McpError) -> CallFailure {
     match error {
         McpError::Failed(text) | McpError::Unreachable(text) | McpError::LimitExceeded(text) => {
@@ -1368,7 +1368,7 @@ mod tests {
         assert_eq!(calls_of(&sink)[0].status, "error");
     }
 
-    // Must (mcp_module.sdd, sebt3/lymaille#41): a LimitExceeded is rendered as a tool failure with the connector's text,
+    // Must (mcp_module.sdd, miryad-org/lymaille#41): a LimitExceeded is rendered as a tool failure with the connector's text,
     // never retried and never reconnected
     #[tokio::test(flavor = "multi_thread")]
     async fn limit_exceeded_is_a_tool_failure_never_retried() {

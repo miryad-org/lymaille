@@ -82,7 +82,7 @@ raison d'être de `agent-sessions#BO-4`.
   l'agent ou de l'hôte), sans tool, et rend le texte de la réponse. Un échec du fournisseur est une erreur du résumeur ; un
   résumé vide reste refusé par la stratégie. L'hôte n'a plus à réécrire ce même appel ; il garde la liberté d'implémenter son
   propre résumeur.
-    - **Source:** `sebt3/lymaille#17` point 2, 2026-11-17
+    - **Source:** `miryad-org/lymaille#17` point 2, 2026-11-17
     - **Verified by:** `AC-7`
 
 ## Questions ouvertes

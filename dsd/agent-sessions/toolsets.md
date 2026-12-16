@@ -135,7 +135,7 @@ uniquement) s'appliquent.
   résultats) lance la recherche sémantique des skills (`agent-sessions/modules#FR-15`) : nom, description et score, jamais le corps ; sans index fourni par
   l'hôte pour les skills, une erreur explicite (`agent-sessions/modules#FR-16`). Sans la feature, l'argument n'existe pas.
     - **Source:** user instruction, 2026-10-25 ; agent-sessions#DEC-1 ; user instruction, 2026-11-22 (recherche sémantique par le tool `skill`) ;
-      nom du skill intégré réservé, `sebt3/lymaille#24`, 2026-12-01
+      nom du skill intégré réservé, `miryad-org/lymaille#24`, 2026-12-01
     - **Verified by:** `AC-11`, `AC-21`, `agent-sessions/modules#AC-11`
 
 - **FR-19 - MUST:** Un agent de configuration reçoit trois familles de modules, que sa nature de session lui donne (`agent-sessions#BR-2`, `DEC-16`) :
@@ -152,7 +152,7 @@ uniquement) s'appliquent.
   (`[A-Za-z0-9_-]+`), majuscules comprises : un hôte y porte un préfixe réservé de son catalogue (`G_cluster`) que l'identifiant
   soit lisible comme variable Rhai (`_`) ou non (`-`). Les noms qui ne diffèrent que par la casse sont deux types distincts.
   Aucun mécanisme d'espace de noms n'est ajouté : le préfixe est une convention de l'hôte.
-    - **Source:** `sebt3/lymaille#5` point 1 (hôte miryad-core : le `-` est exclu des identifiants Rhai, le `_` y est valide),
+    - **Source:** `miryad-org/lymaille#5` point 1 (hôte miryad-core : le `-` est exclu des identifiants Rhai, le `_` y est valide),
       2026-11-03 ; absence d'espace de noms, user instruction, 2026-11-03
     - **Verified by:** `AC-15`
 
@@ -163,14 +163,14 @@ uniquement) s'appliquent.
   (`agent-sessions/agents#FR-5`) ; quand le type ne porte pas d'agent, elle ne rend rien et l'hôte décide seul. Ils ne sont pas hérités par inclusion (le type qui
   inclut un autre garde les siens) et ne comptent pas dans la version du type : en changer n'est ni mineur ni majeur
   (`bump_since` ne regarde que les champs et les rôles).
-    - **Source:** `sebt3/lymaille#4` et `#5` point 3, user instruction, 2026-11-04
+    - **Source:** `miryad-org/lymaille#4` et `#5` point 3, user instruction, 2026-11-04
     - **Verified by:** `AC-16`
 
 - **FR-22 - SHOULD:** Sous la feature Cargo optionnelle `ts-rs` (hors des features par défaut), les types de définition de ce
   domaine dérivent `TS` : le toolset (avec ses skills, exigences de type, paramètres et rôles déclarés), le ContextType (avec ses
   rôles) et le ToolsetContext (avec ses niveaux). La sérialisation serde ne change pas ; la déclaration TypeScript d'un type
   correspond à sa forme serde. La librairie n'écrit aucun fichier : l'hôte appelle l'export de `ts-rs`.
-    - **Source:** `sebt3/lymaille#10`, 2026-11-13 ; `agent-sessions#NFR-4`
+    - **Source:** `miryad-org/lymaille#10`, 2026-11-13 ; `agent-sessions#NFR-4`
     - **Verified by:** `AC-17`
 
 - **FR-23 - SHOULD:** Un hôte lit, sans passer par la sérialisation, le nom d'un type de contexte et celui d'un contexte, la
@@ -179,13 +179,13 @@ uniquement) s'appliquent.
   ToolsetContext, que l'hôte doit pouvoir résoudre sans dépendre de la forme sérialisée. Ces accès sont en lecture seule, sans changement de
   sérialisation ; le niveau d'un brouillon est facultatif (un stockage qui ne le distingue pas ne le pose pas) ; les références de
   rôle ne sortent jamais vers ce qui atteint le modèle.
-    - **Source:** `sebt3/lymaille#13` points 1, 4 et 5, 2026-11-17 ; liaisons de rôles, `sebt3/lymaille#27`, 2026-12-01
+    - **Source:** `miryad-org/lymaille#13` points 1, 4 et 5, 2026-11-17 ; liaisons de rôles, `miryad-org/lymaille#27`, 2026-12-01
     - **Verified by:** `AC-18`, `AC-22`
 
 - **FR-24 - SHOULD:** Un skill se rend en texte `SKILL.md` (frontmatter puis corps) de façon symétrique à sa lecture (FR-7) :
   relire le texte rendu d'un skill sans document annexe rend un skill identique. Les documents annexes ne font pas partie du texte :
   ils vivent à côté de lui.
-    - **Source:** `sebt3/lymaille#13` point 3, 2026-11-17
+    - **Source:** `miryad-org/lymaille#13` point 3, 2026-11-17
     - **Verified by:** `AC-19`
 
 - **FR-25 - MUST:** La liste de toolsets du ToolsetContext fixe ce que voit l'agent principal de la session : tous ses toolsets, sans autre liste

@@ -41,7 +41,7 @@ fournit l'abstraction des fournisseurs.
   librairie l'agent et le ToolsetContext ; l'utilisateur ne choisit pas d'agent, et la librairie ne demande aucune approbation en
   cours de session pour élargir ce que le contexte a fixé avant son début. Le type du contexte peut porter le nom de l'agent par
   défaut et la nature de session (`agent-sessions/toolsets#FR-21`) ; la librairie résout ce nom contre le catalogue et refuse un agent inconnu, un sous-agent ou une nature contradictoire (`FR-21` de `toolsets`) ; l'hôte décide seul quand le type ne porte rien.
-    - **Source:** agent-sessions#BO-3 ; reformulé, `sebt3/lymaille#4` et `#5`, 2026-11-03 : le texte d'origine disait que
+    - **Source:** agent-sessions#BO-3 ; reformulé, `miryad-org/lymaille#4` et `#5`, 2026-11-03 : le texte d'origine disait que
       l'utilisateur choisit un agent principal au démarrage
     - **Verified by:** `AC-1`
 
@@ -71,7 +71,7 @@ et ce que l'agent consomme.
   définition qui porte un profil se comporte comme avant, et son empreinte est celle qu'elle avait. Un nom de profil présent mais
   vide ou blanc reste refusé. La résolution d'un agent sans profil est l'affaire de l'hôte à l'ouverture de session : il fournit le
   profil par défaut, ou une erreur qui nomme la cause ; la librairie n'appelle jamais la résolution d'un profil avec un nom vide.
-    - **Source:** `sebt3/lymaille#11` (miryad-core#75 : agents par défaut qui suivent un profil par défaut modifiable sans réécrire
+    - **Source:** `miryad-org/lymaille#11` (miryad-core#75 : agents par défaut qui suivent un profil par défaut modifiable sans réécrire
       chaque agent), 2026-11-13 ; forme (`new` sans profil et `with_profile`, champ omis), user instruction, 2026-11-13
     - **Verified by:** `AC-3`
 
@@ -79,13 +79,13 @@ et ce que l'agent consomme.
   domaine dérivent `TS` : la définition d'agent et les types qu'elle sérialise, le profil de modèle et le fournisseur. La
   sérialisation serde ne change pas ; la déclaration TypeScript d'un type correspond à sa forme serde. La librairie n'écrit aucun
   fichier : l'hôte appelle l'export de `ts-rs` (`T::export_all_to`).
-    - **Source:** `sebt3/lymaille#10`, 2026-11-13 ; pas de fonction d'export fournie, user instruction, 2026-11-13 ;
+    - **Source:** `miryad-org/lymaille#10`, 2026-11-13 ; pas de fonction d'export fournie, user instruction, 2026-11-13 ;
       `agent-sessions#NFR-4`
     - **Verified by:** `AC-4`
 
 - **FR-11 - MUST:** Un fournisseur d'inférence partagé par `Arc` est lui-même un fournisseur d'inférence : l'hôte partage un même
   fournisseur entre la boucle de tour et un résumeur (`context-window` FR-11) sans écrire d'enveloppe.
-    - **Source:** `sebt3/lymaille#17` point 1, 2026-11-17
+    - **Source:** `miryad-org/lymaille#17` point 1, 2026-11-17
     - **Verified by:** `AC-5`
 
 - **FR-12 - MUST:** La librairie définit le port d'embedding de texte, le trait `Embedder` (feature `embedder`, `agent-sessions#NFR-5`), au
@@ -94,21 +94,21 @@ et ce que l'agent consomme.
   Un vecteur persisté se stocke avec le `model_id` qui l'a produit (changer de modèle invalide l'index) : c'est le contrat avec les
   stockages de l'hôte. Les échecs sont typés : service indisponible, entrée trop longue, réponse mal formée, dimension inattendue,
   nombre de vecteurs erroné. Aucune de ces erreurs ne montre l'adresse du serveur, la clé ni le texte embedé (`agent-sessions#CON-3`).
-    - **Source:** `sebt3/lymaille#18`, 2026-11-20 ; la localité du modèle n'est pas portée (`agent-sessions#DEC-15`, Open Issues du 2026-11-20)
+    - **Source:** `miryad-org/lymaille#18`, 2026-11-20 ; la localité du modèle n'est pas portée (`agent-sessions#DEC-15`, Open Issues du 2026-11-20)
     - **Verified by:** `AC-6`, `AC-7`
 
 - **FR-13 - MUST:** Le client d'embedding de production réutilise la définition de fournisseur (`FR-6`) et le profil de modèle (`FR-7`),
   sans configuration parallèle : l'adresse et l'authentification sont celles du fournisseur, un profil désigne le modèle d'embedding et
   porte sa dimension attendue et la taille maximale d'un lot. Le profil d'un modèle d'embedding ne porte ni taille de contexte de
   discussion ni paramètre d'échantillonnage. L'implémentation s'appuie sur le client d'embedding de `rig` (`agent-sessions#DEC-15`).
-    - **Source:** `sebt3/lymaille#18`, 2026-11-20 ; user instruction, 2026-11-20 (`rig` autant que possible)
+    - **Source:** `miryad-org/lymaille#18`, 2026-11-20 ; user instruction, 2026-11-20 (`rig` autant que possible)
     - **Verified by:** `AC-6`
 
 - **FR-14 - MUST:** Un lot plus grand que la taille maximale du profil est découpé de façon transparente, l'ordre des vecteurs suivant
   celui des entrées. Une entrée plus longue que ce que le modèle accepte suit une politique de troncature explicite et documentée, jamais
   silencieuse : la troncature se signale à l'appelant par un indicateur `truncated` rendu avec chaque vecteur (décision du 2026-11-22 : une Memory longue reste indexable, et l'hôte sait laquelle l'a été ; la limite se compte en caractères, comme l'indice de tokenisation de `FR-7`). Une implémentation de test déterministe,
   sans réseau, rend un vecteur dérivé du texte : mêmes entrées, mêmes vecteurs ; entrées différentes, vecteurs différents.
-    - **Source:** `sebt3/lymaille#18`, 2026-11-20
+    - **Source:** `miryad-org/lymaille#18`, 2026-11-20
     - **Verified by:** `AC-6`, `AC-7`
 
 ## Questions ouvertes

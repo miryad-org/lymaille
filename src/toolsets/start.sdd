@@ -2,7 +2,7 @@ Spec: start
 
 Purpose:
   Résolution du point de départ d'une session depuis le type de son contexte de travail : l'agent principal par défaut et la nature de session que le ContextType porte, vérifiés contre le catalogue d'agents, pour que deux hôtes n'écrivent pas le même lien
-    (`agent-sessions/toolsets#FR-21`, `AC-16`, `agent-sessions#BR-9`, `agent-sessions/agents#FR-5`, `sebt3/lymaille#5` point 3).
+    (`agent-sessions/toolsets#FR-21`, `AC-16`, `agent-sessions#BR-9`, `agent-sessions/agents#FR-5`, `miryad-org/lymaille#5` point 3).
 
 Owns:
   ./start.rs

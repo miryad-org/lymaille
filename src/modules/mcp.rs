@@ -21,7 +21,7 @@ pub enum McpError {
     Failed(String),
     /// The server answered beyond one of the limits of the connector (bytes, tools, pages). The text names the crossed
     /// limit, never the content of the answer nor the URL. The caller neither reconnects nor retries: the same server
-    /// would answer the same (`sebt3/lymaille#41`).
+    /// would answer the same (`miryad-org/lymaille#41`).
     #[error("the MCP server answered beyond a limit: {0}")]
     LimitExceeded(String),
 }
@@ -159,7 +159,7 @@ pub trait McpConnector: McpLister {
     /// Takes the next notification the server sent on its own, without waiting: `None` when none is pending, the oldest
     /// one otherwise. Never blocks and never fails. It drains the same source as [`Self::next_notification`]; the
     /// default body returns `None` at once, so a connector that does not support notifications compiles unchanged
-    /// (`sebt3/lymaille#32`).
+    /// (`miryad-org/lymaille#32`).
     fn try_next_notification(&self) -> Option<McpNotification> {
         None
     }
@@ -558,7 +558,7 @@ mod tests {
             McpError::Failed("unknown tool".to_owned()).to_string(),
             "the MCP server failed: unknown tool"
         );
-        // Scenario (mcp.sdd #8, sebt3/lymaille#41): display of the crossed limit
+        // Scenario (mcp.sdd #8, miryad-org/lymaille#41): display of the crossed limit
         assert_eq!(
             McpError::LimitExceeded("the 1 MiB answer limit".to_owned()).to_string(),
             "the MCP server answered beyond a limit: the 1 MiB answer limit"

@@ -535,7 +535,7 @@ mod end_to_end {
     }
 
     /// `agent-sessions#CON-3` on the new port path: no error, no `Debug` and no event carries the
-    /// query (nor a body). Task `sebt3/lymaille#25` #7.
+    /// query (nor a body). Task `miryad-org/lymaille#25` #7.
     #[test]
     fn no_error_debug_or_event_carries_the_query_through_the_port_path() {
         let store = Arc::new(InMemoryMemoryStore::new());

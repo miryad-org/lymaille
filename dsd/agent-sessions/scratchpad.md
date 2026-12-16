@@ -83,7 +83,7 @@ et closures. `agent-sessions#CON-2` place le moteur dans `vynil-core`.
   les modèles qui connaissent mal Rhai se trompent à écrire : une chaîne brute qui contient `"#` s'écrit `##"…"##` (le `r#"…"#`
   de Rust n'existe pas en Rhai), une chaîne entre accents graves ne peut pas contenir d'accent grave, et toute fonction d'un
   module MCP prend une seule table `#{ … }` (FR-14).
-    - **Source:** agent-sessions#CON-4 ; trois règles ajoutées, `sebt3/lymaille#3` (« Related »), 2026-11-03 : appliquées dans
+    - **Source:** agent-sessions#CON-4 ; trois règles ajoutées, `miryad-org/lymaille#3` (« Related »), 2026-11-03 : appliquées dans
       les exécutions des hôtes, elles ont ramené les erreurs de script de 14 à 0 et les appels de 60 à 9-10
     - **Verified by:** `AC-6`, `AC-14`
 
@@ -108,7 +108,7 @@ et closures. `agent-sessions#CON-2` place le moteur dans `vynil-core`.
   construite d'après le schéma d'entrée du tool (`read_file(#{ path: "…" })`), les champs obligatoires d'abord. Toute fonction de
   module peut déclarer cette ligne d'usage dans sa documentation ; l'introspection la lit (`agent-sessions#FR-2`) et ne la
   montre qu'avec les éléments de la session (`agent-sessions#BR-2`).
-    - **Source:** `sebt3/lymaille#3`, 2026-11-03 : « function not found … Closest candidates: read_file(arguments: Map) » ne
+    - **Source:** `miryad-org/lymaille#3`, 2026-11-03 : « function not found … Closest candidates: read_file(arguments: Map) » ne
       montre pas la syntaxe `#{…}` ; Qwen3.6 et Qwen3.8-flash en ont dérivé dès le premier appel (60 appels et 14 erreurs
       de script pour une tâche de 9-10 appels)
     - **Verified by:** `AC-14`
@@ -116,14 +116,14 @@ et closures. `agent-sessions#CON-2` place le moteur dans `vynil-core`.
 - **FR-15 - MUST:** Un run qui échoue rend à l'appelant la classe de l'erreur et, quand Rhai la fournit, sa position (ligne et colonne),
   pour toute classe d'erreur d'exécution : variable introuvable comme erreur levée par le script ou par une fonction native.
   L'appelant n'a plus à relire le texte rendu au LLM pour retrouver la position.
-    - **Source:** `sebt3/lymaille#14` point 2, 2026-11-17 ; à vérifier d'abord par un test (le classement de `from_rhai` porte déjà la
+    - **Source:** `miryad-org/lymaille#14` point 2, 2026-11-17 ; à vérifier d'abord par un test (le classement de `from_rhai` porte déjà la
       position : la perte se situe peut-être dans le transport vers l'appelant, et non dans le classement)
     - **Verified by:** `AC-15`
 
 - **FR-16 - SHOULD:** Un hôte qui exécute un script hors session (commande batch) pose, pour ce run seulement, des constantes
   Rhai en lecture seule : leurs valeurs ne figurent ni dans le texte du script, ni dans son enregistrement d'audit, ni dans l'instantané
   du pad ; elles ne décalent aucune position d'erreur ; le script ne peut pas les réaffecter.
-    - **Source:** `sebt3/lymaille#15`, 2026-11-17
+    - **Source:** `miryad-org/lymaille#15`, 2026-11-17
     - **Verified by:** `AC-16`
 
 ## Décisions

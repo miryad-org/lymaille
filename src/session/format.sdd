@@ -50,7 +50,7 @@ Scenario: majeure différente refusée
   Then les deux échouent avec IncompatibleFormat en nommant les deux versions
 
 Tasks:
-  [x] #4 `sebt3/lymaille#26` (lot 0.5.0, `agent-sessions/session#FR-19`) : @FormatVersion::CURRENT passe à 1.2 ; tests — un état 1.1 sans horodatage est accepté et ses messages restent sans instant, un état 1.2 horodaté fait l'aller-retour ; aligner les tests qui supposent « 1.1 courante » (./state.rs, littéral de version, périmètre déjà couvert par `Can modify`).
+  [x] #4 `miryad-org/lymaille#26` (lot 0.5.0, `agent-sessions/session#FR-19`) : @FormatVersion::CURRENT passe à 1.2 ; tests — un état 1.1 sans horodatage est accepté et ses messages restent sans instant, un état 1.2 horodaté fait l'aller-retour ; aligner les tests qui supposent « 1.1 courante » (./state.rs, littéral de version, périmètre déjà couvert par `Can modify`).
       Validé le 2026-12-01 (validator, PASS à la relecture de consignation ; scripts/check complet vert).
   [x] #3 @FormatVersion::CURRENT passe à 1.1 (lot 0.2-A1, `agent-sessions/session#FR-16`) : un test qui lit un état en 1.0 sous la version courante (accepté) et un état en 1.1 portant un message écarté qui revient égal ; les tests qui supposent « 1.0 courante » sont mis à jour.
       Validé le 2026-11-04 (validator, mutants sans survivant ; le Scenario rattaché de ./state.sdd a été aligné sur 1.1 et un `Can modify` limité au littéral de test a régularisé ./state.rs).
