@@ -9,6 +9,13 @@
 #[cfg(feature = "ts-rs")]
 use ts_rs as _;
 
+// Keep the optional dependency named under its feature: `kube` only builds the diagnostic client
+// that the host would provide, in the tests under the `diag` feature, while
+// `unused_crate_dependencies` (denied by the harness) would otherwise reject it as soon as the
+// feature is on.
+#[cfg(feature = "diag")]
+use kube as _;
+
 mod agents;
 mod clock;
 mod context;

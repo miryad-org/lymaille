@@ -19,6 +19,8 @@ use yaml_serde as _;
 use futures_core as _;
 #[cfg(feature = "mcp-http")]
 use http as _;
+#[cfg(feature = "diag")]
+use kube as _;
 #[cfg(feature = "rig")]
 use rig_core as _;
 #[cfg(feature = "mcp-http")]

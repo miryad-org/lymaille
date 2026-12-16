@@ -1,6 +1,6 @@
 [package]
 name = "lymaille"
-version = "0.7.1"
+version = "0.7.2"
 edition = "2024"
 rust-version = "1.95.0"
 description = "Library to run an LLM as a durable work agent: persistent sessions, a Rhai scratchpad, lazily discovered toolsets."
@@ -191,6 +191,7 @@ oci = ["vynil-core/oci"]
 feeds = ["vynil-core/feeds"]
 prometheus = ["vynil-core/prometheus"]
 loki = ["vynil-core/loki"]
+diag = ["vynil-core/diag", "dep:kube"]
 # Internal features, not `vynil-core` relays: the crate's own transports and adapters.
 # Real MCP connector over streamable HTTP (`src/modules/mcp_client.sdd`). The host installs its own rustls provider.
 mcp-http = ["dep:rmcp", "dep:http"]
@@ -209,6 +210,7 @@ base64 = "0.23.1"
 handlebars = "6.4.4"
 http = { version = "1.5.0", optional = true }
 jsonschema = { version = "0.61.1", default-features = false }
+kube = { version = "4.2.1", default-features = false, features = ["client"], optional = true }
 rhai = { version = "1.27.0", default-features = false, features = ["std", "sync", "serde", "internals", "metadata"] }
 rig-core = { version = "=0.43.0", default-features = false, features = ["reqwest"], optional = true }
 futures-core = { version = "=0.3.34", optional = true }
@@ -219,7 +221,7 @@ thiserror = "2.0.21"
 ts-rs = { version = "12.0.1", optional = true, default-features = false, features = ["serde-compat", "serde-json-impl"] }
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "macros"] }
 tokio-util = "0.7.20"
-vynil-core = { version = "0.10.0", default-features = false, features = ["rhai", "rt", "metadata"] }
+vynil-core = { version = "0.10.3", default-features = false, features = ["rhai", "rt", "metadata"] }
 yaml_serde = { version = "0.10.7", default-features = false }
 
 [dev-dependencies]

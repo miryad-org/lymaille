@@ -19,7 +19,7 @@ live: an agent definition carries no module list, and a subagent can only restri
   function of each Memory module) and of skills (`query` argument of the `skill` tool). The host builds and maintains
   the indexes behind the `SemanticSearch` port; the library stores no vector and never reindexes by itself.
 - `ts-rs` (off by default): TypeScript derivation of the definition types. The library writes no TypeScript file.
-- `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki` (all off by
+- `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki`, `diag` (all off by
   default): relays of the `vynil-core` features of the same name, compiled into `Capabilities`.
 
 ## Breaking changes in 0.7.0
