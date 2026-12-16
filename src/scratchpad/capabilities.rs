@@ -1,5 +1,6 @@
 //! Registry of raw capabilities: the Rhai modules of `vynil-core` that the Cargo features of this crate
-//! compile, plus the ones the host adds (its own modules, MCP modules, the Prometheus and Loki clients).
+//! compile, plus the ones the host adds (its own modules, MCP modules, the Prometheus, Loki and
+//! vynil diagnostic clients).
 //! Raw capabilities are dependencies of toolsets only: they are never presented to the productive LLM.
 
 use std::collections::BTreeMap;
@@ -19,8 +20,9 @@ impl Capabilities {
     /// Pre-filled register: the `host` module (always), plus one module under each compiled feature of
     /// `lymaille` that owns its module (`password`, `crypto`, `http`, `oci`, `feeds`). A feature that is
     /// not compiled adds neither a module nor a name. The `fs` and `shell` features enrich `host` itself,
-    /// they add no name. `prometheus` and `loki` enter only through [`Capabilities::with_prometheus`] and
-    /// [`Capabilities::with_loki`], because their modules need a host-configured client.
+    /// they add no name. `prometheus`, `loki` and `diag` enter only through
+    /// [`Capabilities::with_prometheus`], [`Capabilities::with_loki`] and [`Capabilities::with_diag`],
+    /// because their modules need a host-configured client.
     #[must_use]
     pub fn compiled() -> Self {
         let mut registry = Self {
@@ -80,6 +82,21 @@ impl Capabilities {
         self
     }
 
+    /// Registers the `diag` module over `client`, a [`vynil_core::diag::DiagClient`] the host
+    /// has built and configured, identity included. One instance per type: a second call
+    /// replaces the first, without error. It also replaces a module named `diag` that
+    /// [`Capabilities::with_module`] added before this call, without error. The order of the
+    /// calls matters: a `with_module("diag", ..)` made after this call is refused, since the
+    /// name is then taken. Registering asks no runtime and performs no I/O: the module does
+    /// nothing until a script calls it.
+    #[cfg(feature = "diag")]
+    #[must_use]
+    pub fn with_diag(mut self, client: vynil_core::diag::DiagClient) -> Self {
+        let module = vynil_core::diag::diag_module(client);
+        self.insert("diag", module);
+        self
+    }
+
     /// The modules, in alphabetical order of their name.
     pub fn modules(&self) -> impl Iterator<Item = (&str, &Shared<Module>)> {
         self.modules.iter().map(|(name, module)| (name.as_str(), module))
@@ -127,7 +144,7 @@ mod tests {
 
     /// Whether the module registers a function of that name, checked on the generated signatures
     /// without ever calling it.
-    #[cfg(all(feature = "fs", feature = "shell"))]
+    #[cfg(any(all(feature = "fs", feature = "shell"), feature = "diag"))]
     fn module_has_function(module: &Shared<Module>, name: &str) -> bool {
         let prefix = format!("{name}(");
         module
@@ -146,6 +163,17 @@ mod tests {
             ..Default::default()
         };
         QueryClient::new(config).expect("a valid host configuration")
+    }
+
+    /// A host-style [`vynil_core::diag::DiagClient`]: `bearer_client` over a `kube::Config` of an
+    /// `http://` URL, the identity the host would provide. No network, no request: the client
+    /// only builds its configuration. `bearer_client` needs a tokio runtime current, hence
+    /// `#[tokio::test]` at the call sites.
+    #[cfg(feature = "diag")]
+    fn diag_client(url: &str, token: &str) -> vynil_core::diag::DiagClient {
+        let config = kube::Config::new(url.parse().expect("a valid http URI"));
+        let client = vynil_core::diag::bearer_client(&config, token).expect("a host-built diagnostic client");
+        vynil_core::diag::DiagClient::new(client, vynil_core::diag::DiagConfig::default())
     }
 
     // Scenario : sans feature optionnelle, seul `host` est présent
@@ -363,6 +391,60 @@ mod tests {
             .with_loki(query_client("https://loki.example", "token-l"));
         assert!(registry.get("prometheus").is_some(), "prometheus module");
         assert!(registry.get("loki").is_some(), "loki module");
+    }
+
+    // Scenario : diag, une instance fournie par l'hôte
+    #[cfg(feature = "diag")]
+    #[tokio::test]
+    async fn diag_one_instance_replaced_by_the_last_client() {
+        let compiled = Capabilities::compiled();
+        assert!(
+            compiled.get("diag").is_none(),
+            "`diag` is absent from `compiled`: it enters only through `with_diag`"
+        );
+        let registry = compiled.with_diag(diag_client("http://diag-first.example", "token-first"));
+        assert_eq!(
+            registry.modules().filter(|(name, _)| *name == "diag").count(),
+            1,
+            "one diag module after the first call"
+        );
+        let before = registry.clone();
+        let after = registry.with_diag(diag_client("http://diag-second.example", "token-second"));
+        assert_eq!(
+            after.modules().filter(|(name, _)| *name == "diag").count(),
+            1,
+            "still one after the second call, which does not error"
+        );
+        assert_ne!(
+            Shared::as_ptr(before.get("diag").expect("diag before")),
+            Shared::as_ptr(after.get("diag").expect("diag after")),
+            "the kept module is the one of the second client"
+        );
+        let diag = after.get("diag").expect("the diag module");
+        assert!(
+            module_has_function(diag, "get_item"),
+            "the module exposes get_item, read from the signatures without calling it"
+        );
+    }
+
+    // Scenario : diag, ordre avec un module de l'hôte
+    #[cfg(feature = "diag")]
+    #[tokio::test]
+    async fn diag_replaces_a_host_module_and_refuses_a_later_addition() {
+        let host_diag = Shared::new(Module::new());
+        let registry = Capabilities::compiled()
+            .with_module("diag", Shared::clone(&host_diag))
+            .expect("a fresh name");
+        let after = registry.with_diag(diag_client("http://diag.example", "token"));
+        assert_ne!(
+            Shared::as_ptr(after.get("diag").expect("diag after with_diag")),
+            Shared::as_ptr(&host_diag),
+            "the diagnostic module replaced the host one"
+        );
+        assert!(
+            after.with_module("diag", Shared::new(Module::new())).is_none(),
+            "a with_module under the same name after with_diag is refused"
+        );
     }
 
     // Scenario : le Debug ne montre que les noms

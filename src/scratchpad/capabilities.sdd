@@ -2,7 +2,7 @@ Spec: capabilities
 
 Purpose:
   Registre des capacités brutes : les modules Rhai de `vynil-core` que les features Cargo de `lymaille` compilent, plus ceux que l'hôte y ajoute (modules MCP,
-    modules propres, clients Prometheus et Loki). C'est la seule porte des capacités brutes vers les toolsets : elles ne sont que des dépendances de toolsets
+    modules propres, clients Prometheus, Loki et de diagnostic vynil). C'est la seule porte des capacités brutes vers les toolsets : elles ne sont que des dépendances de toolsets
     de présentation et ne sont jamais présentées au LLM productif (`agent-sessions#BR-2`, `agent-sessions#DEC-16`, `agent-sessions#NFR-6`,
     `agent-sessions/toolsets#FR-2`).
 
@@ -19,6 +19,7 @@ References:
 Depends on:
   rhai
   vynil-core
+  kube (dépendance optionnelle de la feature `diag`, pour les tests seuls : construire le client qu'un hôte fournirait)
 
 Exposes:
   @Capabilities
@@ -26,6 +27,7 @@ Exposes:
   @Capabilities::with_module
   @Capabilities::with_prometheus
   @Capabilities::with_loki
+  @Capabilities::with_diag
   @Capabilities::modules
   @Capabilities::get
 
@@ -34,6 +36,8 @@ Accepts:
   @Capabilities::with_module: un nom (identifiant Rhai valide, mêmes règles que @PresentedModule::new) et un module Rhai partagé ; l'hôte y injecte ses modules propres et les modules MCP déjà générés (`agent-sessions/modules#FR-6`, `FR-8`) ; rend `None` si le nom est déjà pris, y compris par un module d'une feature compilée.
   @Capabilities::with_prometheus et @Capabilities::with_loki (features `prometheus` et `loki`) : un `vynil_core::query_client::QueryClient` que l'hôte a construit ; enregistrent le module `prometheus` (`vynil_core::prometheus::prometheus_module`) ou `loki` (`vynil_core::loki::loki_module`) ; une instance par type : un second appel remplace le premier, sans erreur. Ils remplacent aussi, sans erreur, un module du même nom ajouté avant par @Capabilities::with_module (le registre ne garde qu'un module par nom) : l'ordre des appels compte, et un `with_module` de même nom placé après est refusé (`None`), le nom étant pris. Aucun changement de comportement : c'est la documentation de l'existant (revue 0.4.0, point C1).
 
+  @Capabilities::with_diag (feature `diag`) : un `vynil_core::diag::DiagClient` que l'hôte a construit, identité comprise ; enregistre le module `diag` (`vynil_core::diag::diag_module`). Mêmes règles que @Capabilities::with_prometheus : une instance, le second appel remplace le premier sans erreur, remplace un module `diag` ajouté avant par @Capabilities::with_module, et un `with_module("diag", ..)` postérieur est refusé. La construction n'exige aucun runtime et ne fait aucune E/S.
+
 Returns:
   @Capabilities::modules: les modules, dans l'ordre alphabétique de leur nom (nom vers module Rhai partagé). @Capabilities::get: le module d'un nom, s'il existe.
 
@@ -41,7 +45,7 @@ Must:
   Les modules bruts ne sont jamais ajoutés à une @Presentation ni au moteur de session : ils ne servent qu'à la construction des modules de toolset (../toolsets/assemble.sdd) et au pad d'inspection (./inspect.sdd).
   Un module présent dans le registre est celui de `vynil-core` tel quel, sans surcharge ni ajout de fonction de `lymaille` : la documentation et les signatures du module sont celles de la feature `metadata` de `vynil-core`.
   Une feature non compilée est absente : `get("k8s")` rend rien sans la feature `k8s`, et aucun appel de `with_prometheus` n'existe sans la feature `prometheus`.
-  `Capabilities` ne porte aucun secret : le `QueryClient` est construit et configuré par l'hôte (URL, tenant, jeton) ; ni sa configuration ni son `Debug` ne sortent de la crate, et le `Debug` du registre ne montre que les noms.
+  `Capabilities` ne porte aucun secret : le `QueryClient` est construit et configuré par l'hôte (URL, tenant, jeton) ; ni sa configuration ni son `Debug` ne sortent de la crate, et le `Debug` du registre ne montre que les noms. Il en va de même du `DiagClient` : le jeton reste dans le client de l'hôte.
   Le registre est `Clone`, `Debug` (noms seulement) et `Send + Sync`, `#[non_exhaustive]`, construit par constructeur.
   Aucune E/S à la construction : ni connexion, ni lecture d'environnement ou de fichier ; les modules ne font rien tant qu'un script ne les appelle pas.
 
@@ -74,6 +78,16 @@ Scenario: Prometheus et Loki, une instance par type
   When le registre est lu
   Then un seul module `prometheus` est présent, celui du second client
 
+Scenario: diag, une instance fournie par l'hôte
+  Given une construction avec la feature `diag` et deux clients de diagnostic construits par l'hôte, sans réseau
+  When `with_diag` est appelé avec l'un puis avec l'autre
+  Then `diag` est absent de `compiled`, un seul module `diag` est présent, celui du second client, et il expose `get_item`
+
+Scenario: diag, ordre avec un module de l'hôte
+  Given un module de l'hôte ajouté sous le nom `diag`
+  When `with_diag` est appelé ensuite, puis `with_module` de nouveau sous le nom `diag`
+  Then le module de diagnostic a remplacé celui de l'hôte, et le dernier ajout rend `None`
+
 Scenario: le Debug ne montre que les noms
   Given un registre avec un client Prometheus configuré d'une URL et d'un jeton
   When il est formaté avec Debug
@@ -84,5 +98,7 @@ Tasks:
       Découpé le 2026-11-21 : `k8s` et `s3` ne sont pas des features de la crate (exclus par la mesure de ../../lymaille.sdd #21, décision en attente) — aucun gabarit `cfg` pour elles, `get("k8s")` et `get("s3")` rendent trivialement rien ; les gabarits seront ajoutés si le développeur principal ramène ces features. Les 10 features livrées sont : `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki`.
       Validé le 2026-11-21 (validator) : 6 Scenarios couverts, `SKIP=deny scripts/check` vert (1464 tests), `--no-default-features` vert, mutants propres après ajout de deux tests sur les identifiants avec `_` (2 survivants tués) ; `mod capabilities` + ré-export retenu (convention + `unreachable_pub`, texte de tâche lâche).
   [x] #2 Lot 0.4.0-C : les modules `http`, `k8s`, `oci` et `s3` ne font aucune connexion à la construction du registre ; vérifier par test que `Capabilities::compiled()` ne lit ni l'environnement du processus, ni le réseau, ni le système de fichiers (le harnais `disallowed-*` de ../../clippy.toml le fait déjà respecter ; ajouter un test sous `#[cfg(feature = "...")]` par feature).
+  [x] #5 Lot 0.7.2 (après ../../lymaille.sdd #30, même exécution) : les deux Scenarios `diag` en tests sous `#[cfg(feature = "diag")]`, vus échouer, puis @Capabilities::with_diag dans ./capabilities.rs sur le gabarit de `with_loki` (rustdoc comprise, ainsi que celle de `compiled`, qui nomme `diag` parmi les modules entrés par `with_*`). Les clients des tests se construisent par `vynil_core::diag::bearer_client` sur une `kube::Config::new` d'URL `http://`, sous `#[tokio::test]`, sans aucune requête ; la présence de `get_item` se lit dans les signatures du module, sans l'appeler.
+      Livré le 2026-12-16, validé (validator : `scripts/check` complet vert, 1685 tests ; les deux écarts de specs relevés, `Depends on` et ./src/lib.sdd #4, corrigés ensuite).
   [?] #4 À trancher par le développeur principal : `is_module_name` est dupliqué de ./presentation.rs (mêmes règles que @PresentedModule::new) — le dédupliquer vers un helper partagé ou l'assumer comme duplication délibérée pour éviter un couplage `capabilities` → `presentation` ?
   [?] #3 À trancher par le développeur principal : `semver` (module `vynil_core::semver::semver_module`, déjà dans `vynil-core`) n'est pas dans la liste de `agent-sessions#NFR-6` ; l'ajouter au registre comme module `semver` toujours présent (sans feature) ou l'ignorer ? Hypothèse de travail : ignorer, aucun hôte ne le demande (XP).

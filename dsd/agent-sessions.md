@@ -256,14 +256,17 @@ Le mot « contexte » n'apparaît jamais seul dans les documents de ce domaine :
 
 - **NFR-6 - MUST:** Les capacités brutes de `vynil-core` que le scratchpad peut offrir aux toolsets se projettent en features Cargo de `lymaille`
   qui relaient chacune la feature de même nom de `vynil-core` : `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`,
-  `feeds`, `prometheus` et `loki`. `k8s` et `s3` ne sont pas relayées en 0.4.0 : leurs graphes de dépendances cassent l'un la résolution
-  (`kube-client` → `serde-saphyr` contre le `smallvec` de `rhai`), l'autre `cargo deny` (`RUSTSEC-2026-0542` via `object_store`) ; la
-  capacité reste dans le vocabulaire et se réévalue quand l'amont se résout. Aucune n'est dans les features par défaut (un hôte ne doit pas avoir à passer en `no-default`
+  `feeds`, `prometheus`, `loki` et `diag`. `k8s` et `s3` ne sont pas relayées : le module `k8s` ne prend aucun client, seulement des
+  providers globaux au processus (une seule identité, un seul cluster, panique sans câblage) ; `s3` fait échouer `cargo deny`
+  (`RUSTSEC-2026-0542` via `object_store`). La capacité reste dans le vocabulaire et se réévalue quand l'amont le permet. Aucune n'est dans les features par défaut (un hôte ne doit pas avoir à passer en `no-default`
   pour s'en défaire), et les features par défaut existantes ne changent pas. Une feature compilée rend ses fonctions disponibles
   comme dépendances des toolsets (`toolsets` FR-2), jamais au LLM directement (BR-2) ; une feature non compilée n'ajoute ni code ni
   fonction. L'hôte choisit donc ses capacités par ses features, et peut en ajouter par ses propres modules (`modules` FR-8).
   `prometheus` et `loki` demandent un client configuré que seul l'hôte construit : une instance par type, que l'hôte fournit et que le moteur de construction des toolsets enregistre en module `prometheus` et `loki`.
-    - **Source:** user instruction, 2026-11-21 ; `k8s` et `s3` retirées de la version, user instruction, 2026-11-22
+  `diag` suit la même règle avec le client de diagnostic des instances vynil : l'hôte le construit, identité comprise, et il est
+  enregistré en module `diag`.
+    - **Source:** user instruction, 2026-11-21 ; `k8s` et `s3` retirées de la version, user instruction, 2026-11-22 ; `diag` ajoutée et `k8s` en attente
+      d'un module à client injecté, user instruction, 2026-12-16
     - **Verified by:** `agent-sessions/scratchpad#AC-10`, `agent-sessions/toolsets#AC-1`
 
 - **CON-1:** La librairie est pure : elle n'effectue aucune E/S de stockage persistant et définit des traits que l'hôte
