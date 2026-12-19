@@ -169,4 +169,4 @@ Specs dans `src/modules/`, implémentées (des tâches de durcissement restent l
 
 État au 2026-11-04 (lot 0.2.0) : livré, `FR-12` (ligne d'usage des fonctions MCP) et le niveau `Shared` de la Memory (`FR-2`, `FR-4`, `AC-2` : `MemoryLevel::Shared`, module `memory_shared`, sans alias).
 
-État au 2026-11-20 (lot 0.3.2) : l'« extension réservée : connaissance » devient `FR-14` à `FR-16` ; specs à écrire (`memory_search.sdd`, recherche des skills dans `src/toolsets/`). Rien n'est implémenté.
+État au 2026-12-19 : `FR-14` à `FR-16` sont réalisés derrière la feature `embedder` par `src/modules/semantic.sdd`, `src/modules/memory_module.sdd` et `src/toolsets/native.sdd`, avec l'adaptateur `rig` dans `src/agents/embedder.sdd`. Les tâches de durcissement restantes sont portées par ces specs.

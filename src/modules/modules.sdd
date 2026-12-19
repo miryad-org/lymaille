@@ -2,7 +2,7 @@ Spec: modules
 
 Purpose:
   Modules Rhai de travail d'une session : todo, Memory (un module par niveau), modules MCP (générés à partir des tools d'un serveur distant, en mode réel ou en mode coquille),
-    point d'extension pour les modules de l'hôte. Réalise `agent-sessions/modules` (./dsd/agent-sessions/modules.md).
+    point d'extension pour les modules de l'hôte. Réalise `agent-sessions/modules` (../../dsd/agent-sessions/modules.md).
 
 Structure:
   ./mod.rs: déclarations et ré-exports

@@ -2,7 +2,7 @@ Spec: session
 
 Purpose:
   Cycle de vie d'une session : état persisté, historique, stockage par trait, événements, annulation, étiquettes, signaux
-    de qualité. Réalise `agent-sessions/session` (./dsd/agent-sessions/session.md). Ce répertoire ne contient que des types et
+    de qualité. Réalise `agent-sessions/session` (../../dsd/agent-sessions/session.md). Ce répertoire ne contient que des types et
     des fonctions pures ou testables avec des doubles ; la boucle de tour (inférence, scratchpad) viendra avec les domaines
     qui la fournissent.
 

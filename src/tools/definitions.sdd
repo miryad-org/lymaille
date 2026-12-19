@@ -1,0 +1,53 @@
+Spec: definitions
+
+Purpose:
+  Ensemble ordonné des définitions de tools natifs envoyées au modèle selon la nature de session (`agent-sessions#FR-1`, `AC-6`, `AC-6bis`).
+
+Owns:
+  ./definitions.rs
+
+References:
+  ./tools.sdd
+  ../lib.sdd
+  ../runtime/definition.sdd
+  ../toolsets/native.sdd
+  ../scratchpad/inspect_tool.sdd
+  ../session/state.sdd
+
+Exposes:
+  @session_tool_definitions
+
+Accepts:
+  @session_tool_definitions: une @SessionKind.
+
+Returns:
+  @session_tool_definitions: la liste ordonnée des définitions de cette nature : @SessionKind::Work et @SessionKind::Sub reçoivent exactement `rhai_pad` puis `skill` ; @SessionKind::Config reçoit exactement `rhai_pad`, `skill` puis `rhai_prod_inspect`. Les définitions sont celles de @rhai_pad_definition, @skill_definition et @rhai_prod_inspect_definition, sans copie du texte.
+
+Must:
+  Le contexte initial ne contient aucune autre définition de tool (`agent-sessions#FR-1`).
+  Le résultat est constant par nature : deux appels rendent des valeurs égales. Aucune E/S, aucune panique (`agent-sessions#CON-1`).
+
+Depends on:
+  ../runtime/definition.sdd
+  ../toolsets/native.sdd
+  ../scratchpad/inspect_tool.sdd
+  ../session/state.sdd
+  serde_json
+
+Scenario: un agent de travail ou un sous-agent a deux tools
+  Given les natures @SessionKind::Work et @SessionKind::Sub
+  When @session_tool_definitions est appelé
+  Then chacune rend exactement `rhai_pad` puis `skill` (`agent-sessions#AC-6`)
+
+Scenario: un agent de configuration a trois tools
+  Given la nature @SessionKind::Config
+  When @session_tool_definitions est appelé
+  Then le résultat est exactement `rhai_pad`, `skill` puis `rhai_prod_inspect` (`agent-sessions#AC-6bis`)
+
+Scenario: le résultat est constant par nature
+  Given une @SessionKind
+  When @session_tool_definitions est appelé deux fois
+  Then les deux résultats sont égaux
+
+Done when:
+  Chaque Scenario a un test dans ./definitions.rs.

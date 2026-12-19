@@ -111,7 +111,7 @@ Tasks:
       Validé le 2026-10-29 (validator, mutations manuelles) sous `scripts/check` complet.
   [x] #1 Tests puis implémentation, après ../scratchpad/inspect.sdd #1 et ./store.sdd.
       Validé le 2026-10-29 (validator, mutations manuelles) sous `scripts/check` complet. `[?]` #2 et #3 restent des décisions d'hôte.
-  [x] #4 Un pad d'inspection ne rend pas l'avertissement « the functions of this script were not persisted » (il ne persiste jamais) : à corriger dans ../scratchpad/run.sdd/run.rs avant la validation de #1.
+  [x] #4 Un pad d'inspection ne rend pas l'avertissement « the functions of this script were not persisted » (il ne persiste jamais) : à corriger dans ../scratchpad/run.rs avant la validation de #1.
       Validé le 2026-10-29 (validator, 76 mutants, `scripts/check` complet vert).
   [x] #2 Décidé le 2026-10-30 par le développeur principal : `SessionIndex` est un trait d'hôte séparé de @SessionStore (qui ne sait que charger et enregistrer par identifiant) ; son filtre est une liste de critères optionnels, à figer au premier usage réel avec l'hôte.
   [x] #3 Fait le 2026-10-30 (lot T14, validator, mutations manuelles), décidé le 2026-10-30 par le développeur principal : le nom du module `sessions` est validé ; `inspect::open_context` et `inspect::open_session` émettent un @EventKind::TargetOpened (../session/event.sdd #9) daté par l'horloge injectée, une fois la cible posée (une ouverture refusée n'en émet pas). @config_registration reçoit pour cela un @EventSink partagé, une @Clock partagée et l'@SessionId de la session de configuration, regroupés avec le @Redactor dans une structure d'environnement (seuil de cinq arguments du harnais). La forme du résumé orienté échecs (`agent-sessions/toolsets#FR-19`) reste à poser.

@@ -163,7 +163,7 @@ Specs dans `src/agents/`, implémentées (des tâches de durcissement restent li
 - `catalog.sdd` : traits de stockage, stockage mémoire et cascade `Layered` par niveau (FR-5).
 - `inference.sdd` : trait du fournisseur d'inférence, classement des erreurs, streaming de fragments, fournisseur scripté, partage par `Arc` (FR-11).
 - `summarizer.sdd` : résumeur de production au-dessus d'un fournisseur d'inférence (`context-window` FR-11).
-- `embedder.sdd` (lot 0.4.0, à réaliser) : trait `Embedder`, erreurs typées, lots, troncature, implémentation de test, client de production sur `rig` et adaptateur vers le modèle d'un index de `rig` (FR-12 à FR-14, AC-6 à AC-8).
+- `embedder.sdd` (lot 0.4.0, livré) : trait `Embedder`, erreurs typées, lots, troncature, implémentation de test, client de production sur `rig` et adaptateur vers le modèle d'un index de `rig` (FR-12 à FR-14, AC-6 à AC-8).
 - `error.sdd` : erreur typée du module.
 
 État au 2026-11-01 : tout est livré. La **sérialisation frontmatter + corps** d'une définition (FR-3, `agents.sdd` #5, `definition.sdd` #18 et #19, `yaml_serde`) ; le **manifeste de projet** (FR-4, `agents.sdd` #3, `manifest.sdd`, lot M1) ; l'**adaptateur `rig`** (`rig.sdd`, lots R0 à R3, derrière la feature Cargo `rig`) : clients OpenAI compatibles, `list_models` et détection des modèles, décodage et rejeu du raisonnement. Le TBD de détection des modèles est levé par les mesures de `spikes/rig-probe` et `spikes/rig-e2e`.

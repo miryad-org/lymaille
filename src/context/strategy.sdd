@@ -118,4 +118,4 @@ Tasks:
   [x] #2 Le rôle du message de résumé (utilisateur) et son gabarit (préambule) sont posés ici ; le prompt de résumé par défaut (citation verbatim des demandes de l'utilisateur, surchargeable) est décidé le 2026-10-27, voir ./context.sdd.
       Validé le 2026-10-29 (accord du développeur principal : validation en bloc des choix posés, hors risques de sécurité).
   [x] #3 Décidé le 2026-10-27 : le résumeur reçoit du texte et non des messages structurés.
-  [x] #7 @DEFAULT_SUMMARY_PROMPT et @summary_prompt (lot P3, texte validé le 2026-10-31) : tests puis implémentation ; clôt ./context.sdd #3 (reste le TBD de l'essai de bout en bout du rejeu du raisonnement, qui dépend de l'adaptateur `rig`).
+  [x] #7 @DEFAULT_SUMMARY_PROMPT et @summary_prompt (lot P3, texte validé le 2026-10-31) : tests puis implémentation ; clôt ./context.sdd #3. Le TBD initial de l'essai de bout en bout du rejeu du raisonnement est clos par la décision du 2026-11-01 dans `agent-sessions/context-window#Questions ouvertes`.

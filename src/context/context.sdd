@@ -2,7 +2,7 @@ Spec: context
 
 Purpose:
   Fenêtre de contexte : calcul des seuils de compaction et de démarrage, suivi des tokens, mode de rejeu du raisonnement, traits de
-    résumeur et de stratégie avec la stratégie par défaut. Réalise `agent-sessions/context-window` (./dsd/agent-sessions/context-window.md).
+    résumeur et de stratégie avec la stratégie par défaut. Réalise `agent-sessions/context-window` (../../dsd/agent-sessions/context-window.md).
     Ne contient que de la logique pure et des traits : l'appel au modèle de résumé est celui du résumeur que l'hôte ou le domaine `agents` fournit.
 
 Structure:
@@ -34,5 +34,5 @@ Must:
 Tasks:
   [x] #1 Déclarer les sous-modules dans ./mod.rs au fil des specs enfants livrées.
   [x] #2 Intégration à la boucle de tour (décision de compacter avant chaque requête, refus d'un message trop gros) : dépend de la boucle de tour de `session` (#2 de ../session/session.sdd).
-  [x] #3 Prompt de résumé par défaut surchargeable, citant textuellement les demandes de l'utilisateur (décidé le 2026-10-27, contenu à rédiger avec le code) ; TBD du DSD : l'essai de bout en bout du rejeu du raisonnement.
-      Livré le 2026-10-31 (`DEFAULT_SUMMARY_PROMPT`, `summary_prompt`, ./strategy.sdd #7). L'essai de bout en bout du rejeu du raisonnement reste le TBD du DSD (`context-window`), il dépend de l'adaptateur `rig`.
+  [x] #3 Prompt de résumé par défaut surchargeable, citant textuellement les demandes de l'utilisateur (décidé le 2026-10-27, contenu à rédiger avec le code).
+      Livré le 2026-10-31 (`DEFAULT_SUMMARY_PROMPT`, `summary_prompt`, ./strategy.sdd #7). Le TBD initial de l'essai de bout en bout du rejeu du raisonnement est clos par la décision du 2026-11-01 consignée dans `agent-sessions/context-window#Questions ouvertes`.

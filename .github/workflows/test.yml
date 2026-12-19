@@ -40,6 +40,18 @@ jobs:
       - name: scripts/check
         run: scripts/check
 
+      # Feature faces scripts/check does not cover (lymaille.sdd#22): compilation without default features, in
+      # particular `embedder` without `rig`, with the integration tests compiled (test.sdd Scenario "embedder sans rig").
+      - name: cargo check (no default features)
+        run: cargo check --workspace --no-default-features
+
+      - name: cargo check (no default features, embedder, tests)
+        run: cargo check --workspace --no-default-features --features embedder --tests
+
+      # Mutation harness self-test (test.sdd Must, decision of 2026-12-19).
+      - name: scripts/mutants --self-test
+        run: scripts/mutants --self-test
+
   # Controls the `.sdd` specs with the official SpecDD tool. Pinned version: `lint` evolves with the tool (Node >= 22).
   specs:
     name: Specs (specdd lint)

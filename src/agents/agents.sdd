@@ -3,7 +3,7 @@ Spec: agents
 Purpose:
   Définitions d'agents, fournisseurs et profils de modèle (avec la surcharge de ce que le fournisseur détecte), catalogue stocké par trait, et
     trait du fournisseur d'inférence avec classement des erreurs et fournisseur scripté pour les tests. Réalise `agent-sessions/agents`
-    (./dsd/agent-sessions/agents.md) et la partie inférence de `agent-sessions#FR-6`, `agent-sessions#NFR-1`.
+    (../../dsd/agent-sessions/agents.md) et la partie inférence de `agent-sessions#FR-6`, `agent-sessions#NFR-1`.
 
 Structure:
   ./mod.rs: déclarations et ré-exports

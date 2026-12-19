@@ -27,7 +27,7 @@ use futures_core as _;
 use http as _;
 #[cfg(feature = "diag")]
 use kube as _;
-#[cfg(feature = "rig")]
+#[cfg(any(feature = "rig", feature = "embedder"))]
 use rig_core as _;
 #[cfg(feature = "mcp-http")]
 use rmcp as _;

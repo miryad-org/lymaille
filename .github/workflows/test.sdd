@@ -1,0 +1,38 @@
+Spec: test
+
+Purpose:
+  Workflow CI principal : harnais complet, matrice des features et autotest du harnais de mutation.
+
+Structure:
+  ./test.yml: workflow de tests, de specs et d'autotest des mutations
+
+Owns:
+  ./test.yml
+
+References:
+  ../../lymaille.sdd
+  ../../dsd/agent-sessions.md
+
+Must:
+  Le workflow exécute `scripts/check` sans `SKIP` sur push et pull request vers `main` (`agent-sessions#NFR-3`).
+  La matrice compile aussi sans features par défaut, notamment avec `embedder` sans `rig`, et compile les tests d'intégration (`lymaille.sdd#22`, `lymaille.sdd#26`, `agent-sessions/agents#AC-8`).
+  Le workflow exécute `scripts/mutants --self-test` (`agent-sessions#NFR-3`, décision du développeur principal, 2026-12-19).
+  `specdd lint` reste exécuté dans un job distinct.
+
+Must not:
+  Ajouter un déclencheur planifié ou nocturne : la validation de mutation reste dans le workflow CI principal.
+
+Tasks:
+  [x] #1 Adapter ./test.yml avec les commandes `cargo check --workspace --no-default-features` et `cargo check --workspace --no-default-features --features embedder --tests`, puis l'étape `scripts/mutants --self-test`, sans workflow nocturne.
+      Conserver `scripts/check` et `specdd lint` sans `SKIP`.
+      Validé le 2026-12-19 (implementer, puis claude-validate PASS) : les trois étapes sont présentes, les commandes locales et `scripts/check` complet sont verts, `scripts/mutants --self-test` passe. La validation GitHub Actions reste à confirmer lors du prochain push.
+
+Scenario: embedder sans rig
+  Given la feature `embedder` activée sans les features par défaut et sans `rig`
+  When les tests d'intégration sont compilés par le workflow
+  Then la compilation aboutit sans erreur `unused_crate_dependencies`
+
+Scenario: autotest des mutations
+  Given le workflow CI principal
+  When il s'exécute
+  Then `scripts/mutants --self-test` est exécuté et doit passer

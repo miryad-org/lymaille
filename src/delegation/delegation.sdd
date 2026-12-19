@@ -2,7 +2,7 @@ Spec: delegation
 
 Purpose:
   Délégation à des sous-agents autonomes (runs batch) et watchers : limite de requêtes simultanées vers un moteur d'inférence, sources d'événements (dont les minuteurs), watchers à prédicat Rhai isolé, résultat structuré validé avec corrections, registre des runs avec annulation propagée et reprise,
-    modules Rhai `delegate` et `watch` (agent principal) et `result` (sous-agent). Réalise `agent-sessions/delegation` (./dsd/agent-sessions/delegation.md).
+    modules Rhai `delegate` et `watch` (agent principal) et `result` (sous-agent). Réalise `agent-sessions/delegation` (../../dsd/agent-sessions/delegation.md).
 
 Structure:
   ./mod.rs: déclarations et ré-exports

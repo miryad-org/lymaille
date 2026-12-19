@@ -3,7 +3,7 @@ Spec: toolsets
 Purpose:
   Toolsets (module Rhai, skills, exigences sur le ToolsetContext), types de contexte, ToolsetContext, versions et contrat de sortie, templating du prompt et des skills,
     vérification structurelle de compatibilité, tools natifs `skill` et `session_context()`, stockage par traits. Réalise `agent-sessions/toolsets`
-    (./dsd/agent-sessions/toolsets.md).
+    (../../dsd/agent-sessions/toolsets.md).
 
 Structure:
   ./mod.rs: déclarations et ré-exports
