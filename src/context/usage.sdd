@@ -2,13 +2,14 @@ Spec: usage
 
 Purpose:
   Suivi des tokens d'une session : taille courante de ce qui serait envoyé, taux de remplissage, usage cumulé pour l'audit de coût par agent, estimation locale quand
-    le fournisseur n'a rien rapporté de fiable (`agent-sessions/context-window#FR-1`, `FR-8`, `AC-1`).
+    le fournisseur n'a rien rapporté de fiable (`agent-sessions/context-window#FR-1`, `FR-8`, `FR-12`, `AC-1`).
 
 Owns:
   ./usage.rs
 
 Exposes:
   @UsageTracker
+  @UsageTracker::estimated
   @estimate_tokens
 
 Accepts:
@@ -25,6 +26,7 @@ Returns:
   @UsageTracker::session_tokens: la taille `SESSION` : base (rapportée telle quelle ou estimée majorée) plus les messages ajoutés depuis, majorés.
   @UsageTracker::fill_permille: le taux de remplissage en millièmes de `max`, plafonné à 1000 par la présentation mais non borné en interne (retourne la valeur brute saturante).
   @UsageTracker::cumulative: pour un agent, le total des tokens de prompt et de complétion comptés, ou le total de la session.
+  @UsageTracker::estimated: vrai si la base ou les messages ajoutés depuis la dernière réponse sont estimés, faux sinon.
 
 Must:
   L'usage rapporté par le fournisseur fait foi et n'est pas majoré ; il remplace l'estimation locale de la base.
@@ -34,6 +36,8 @@ Must:
   Le cumul par agent additionne, pour chaque réponse, le prompt et la complétion retenus (rapportés s'ils sont fiables, estimés sinon), saturant, séparément par agent ; il ne diminue jamais, compaction comprise.
   Aucun flottant : majoration par entiers (`(x * (100 + pct) + 99) / 100` en arithmétique vérifiée).
   @UsageTracker n'est pas partagé entre threads sans verrou posé par l'appelant (type de valeur simple, `Send`).
+
+  @UsageTracker::estimated est vrai quand la base est estimée ou quand `pending_added` est non nul ; un usage rapporté fiable avec aucun message ajouté le rend faux.
 
 Depends on:
   serde
@@ -83,6 +87,16 @@ Scenario: l'estimation arrondit deux fois au supérieur
   When estimate_tokens est appelé
   Then les caractères donnent 401 tokens (arrondi au supérieur) et la marge donne 442 (arrondi au supérieur)
 
+Scenario: l'indicateur d'estimation suit la source de la taille
+  Given un usage rapporté fiable sans message ajouté, puis un message ajouté, puis un nouvel usage rapporté fiable
+  When @UsageTracker::estimated est lu à chaque étape
+  Then il vaut faux, vrai puis faux
+
+Scenario: une estimation locale marque la jauge comme estimée
+  Given aucun usage rapporté fiable et une estimation locale du prompt
+  When la réponse est enregistrée
+  Then @UsageTracker::estimated vaut vrai
+
 Tasks:
   [x] #3 Remplacer le test « estimate rounds up » par celui du Scenario corrigé (1001 caractères, 442).
   [x] #5 Tests manquants relevés par la validation : rapport `Some(0)` remplacé par l'estimation ; cumul qui ne diminue jamais, compaction comprise ; saturation du cumul ;
@@ -95,3 +109,5 @@ Tasks:
       Validé le 2026-10-29 (accord du développeur principal : validation en bloc des choix posés, hors risques de sécurité).
   [x] #1 Tests puis implémentation.
   [x] #2 Décidé le 2026-10-27 : le total du cumul est persisté (@TokenCounters de ../session/state.sdd) ; l'agrégation par agent (sous-agents) est à brancher quand `delegation` existe.
+  [x] #6 Ajouter @UsageTracker::estimated et les tests des deux Scenarios d'indicateur d'estimation.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS) : tests vus rouges à la compilation (E0599) puis verts, `scripts/check` complet vert et espacement de la spec corrigé.

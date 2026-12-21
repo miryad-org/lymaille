@@ -13,6 +13,8 @@ References:
   ./session/session.sdd
   ./context/context.sdd
   ./agents/agents.sdd
+  ./agents/inference.sdd
+  ./agents/profile.sdd
   ./scratchpad/scratchpad.sdd
   ./toolsets/toolsets.sdd
   ./modules/modules.sdd
@@ -32,6 +34,10 @@ Must:
   Déclarer le module de test `ts_contract` sous `#[cfg(all(test, feature = "ts-rs"))]` (./ts_contract.sdd) ; ce module ne se ré-exporte pas.
 
 Tasks:
+  [x] #5 Ré-exporter @InferenceFragment à la racine.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS), avec src/agents/inference.sdd #16.
+  [x] #6 Ré-exporter @ReasoningEventsConfig à la racine avec ./agents/profile.sdd #8.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS), avec ./agents/profile.sdd #8.
   [x] #4 Référence gardée `#[cfg(feature = "diag")] use kube as _;` (lot 0.7.2, /lymaille.sdd #30) : `kube` ne sert qu'aux tests de
       ./scratchpad/capabilities.sdd et `unused_crate_dependencies` la refuserait sous la feature.
   [x] #3 Déclarer ./host.rs (./host.sdd) et ré-exporter à la racine ce qu'il expose, sans rien d'autre, à sa livraison (lot 0.5.0).

@@ -76,6 +76,9 @@ Must:
   Limite connue, acceptée : le rappel est un message utilisateur, et le mode de rejeu `IntraTurn` repart du dernier message utilisateur (../context/replay.sdd) ; à la requête de relance, le raisonnement des étapes précédentes du même tour n'est donc plus rejoué. La relance suit une anomalie ; le contourner demanderait un rôle de message que les modèles visés n'acceptent pas en cours de conversation.
   La requête envoyée au modèle ne contient jamais de message `Discarded` : la boucle les retire de la liste qu'elle bâtit, et le raisonnement de ces messages n'est jamais rejoué quel que soit le mode du profil. Ils comptent pour zéro caractère dans l'estimation de tokens de repli.
   Horodatage des messages (`agent-sessions/session#FR-19`, `AC-17`, `miryad-org/lymaille#26`) : chaque message que la boucle ajoute à l'historique (entrée, assistant, résultat d'outil, frontière, écarté, rappel correctif) reçoit l'instant lu à la @Clock de @TurnConfig au moment de l'ajout. L'horodatage n'entre ni dans la requête envoyée au modèle ni dans l'estimation de tokens.
+  Raisonnement en flux (`agent-sessions/session#FR-21`, `miryad-org/lymaille#48`) : @TurnRunner utilise @InferenceProvider::stream_events. Les fragments `Text` suivent la règle `TextDelta` ci-dessus. Quand @ResolvedProfile::reasoning_events est `Some`, les fragments `Reasoning` sont masqués avec un report indépendant de celui du texte, vidé à la fin de chaque réponse, puis leur cumul par tour est borné par `cap_chars`, réessais compris et sans remise à zéro entre les tentatives ; le texte au-delà de la borne restante est tronqué sans couper de caractère et les fragments suivants sont omis. Sans configuration ou avec `cap_chars` nul, aucun `ReasoningDelta` n'est émis. L'historique persisté et @replayed_reasoning restent inchangés : afficher ne change pas le rejeu. La réponse finale ne rajoute pas un second raisonnement si des fragments `Reasoning` ont déjà été émis.
+  Statistiques (`agent-sessions/session#FR-22`, `miryad-org/lymaille#49`) : après `TurnStarted`, @TurnRunner mesure `elapsed_ms` depuis le début du tour, `inference_ms` comme la somme des durées de toutes les tentatives d'inférence du runner principal, réessais compris mais résumeur de compaction exclu, et `tools_ms` comme la somme des durées murales des appels d'outils exécutés par le runner (scripts, tools natifs et MCP imbriqués), sans compter deux fois les durées imbriquées. `TurnStats` est émis une fois immédiatement avant `TurnEnded`, y compris pour `Failed` et `Cancelled`. `ttft_ms` contient une entrée par tentative, mesurée entre le début de l'appel et le premier fragment `Text`, avec `None` si aucun fragment texte n'a été reçu ; les autres champs et formules sont ceux de ../session/event.sdd. Aucun appel serveur supplémentaire n'est fait ; les durées et cumuls utilisent des calculs saturants. Si `drive` rend un `SessionError` après `TurnStarted`, @TurnRunner émet aussi `TurnStats` puis `TurnEnded` avec l'issue `Failed` et une réponse vide, sans enregistrer de signaux ni sauvegarder, puis rend l'erreur ; si le bail est perdu en même temps, cette finalisation `Failed` prime et aucun `TurnLeaseLost` n'est émis (décisions du développeur principal des 2026-12-21).
+  Jauge de contexte (`agent-sessions/context-window#FR-12`, `miryad-org/lymaille#49`) : après chaque réponse d'inférence réussie, @TurnRunner émet `ContextUsage` avec `used` égal à @UsageTracker::session_tokens, `max` égal à @ResolvedProfile::context_size et `estimated` égal à @UsageTracker::estimated. Après une compaction réussie, il émet `ContextCompacted { before, after }` avec les tailles avant/après en tokens ; une compaction échouée n'émet pas cet événement.
 
 Must not:
   Lire l'horloge système ou dormir en dehors de @Clock et de @CancelHandle::sleep ; ouvrir un fichier ou un processus.
@@ -312,6 +315,91 @@ Scenario: le crochet avant sauvegarde voit chaque sauvegarde
   When un tour aboutit
   Then l'état sauvegardé et @TurnRunner::state portent ce watcher ; un tour dont le bail est perdu n'appelle pas la fonction
 
+Scenario: le raisonnement en flux suit le profil sans changer le rejeu
+  Given un profil résolu avec @ReasoningEventsConfig::new(1000), @ReplayMode::AllTurns et un fournisseur typé qui émet `Reasoning("penser")` puis `Text("Bonjour")`
+  When run_turn s'exécute
+  Then un `ReasoningDelta` porte `penser`, un `TextDelta` porte `Bonjour`, l'historique conserve le raisonnement complet et le rejeu suit `AllTurns`
+
+Scenario: le raisonnement en flux est désactivé sans configuration
+  Given un profil résolu sans @ReasoningEventsConfig et un fournisseur typé qui émet du raisonnement puis du texte
+  When run_turn s'exécute
+  Then aucun `ReasoningDelta` n'est émis, le `TextDelta` est inchangé et l'historique conserve le raisonnement
+
+Scenario: le plafond de raisonnement est cumulé par tour
+  Given un profil résolu avec @ReasoningEventsConfig::new(4) et deux réponses dont les fragments de raisonnement sont `abc` puis `defgh`, séparées par un appel d'outil
+  When run_turn s'exécute
+  Then le cumul des textes des `ReasoningDelta` fait au plus 4 caractères et l'historique conserve les deux raisonnements complets
+
+Scenario: le raisonnement en flux est masqué avant la borne
+  Given un @Redactor contenant `secret-value` et un fournisseur typé qui émet `Reasoning("secret-value")`
+  When run_turn s'exécute avec un profil qui active le raisonnement
+  Then le `ReasoningDelta` ne contient pas `secret-value` et le masquage précède toute troncature
+
+Scenario: le repli complete émet le raisonnement final
+  Given un profil résolu qui active le raisonnement et un fournisseur qui n'implémente que @InferenceProvider::complete avec le texte `Bonjour` et le raisonnement `penser`
+  When run_turn s'exécute
+  Then le `TextDelta` `Bonjour` précède un unique `ReasoningDelta` `penser`, sans duplication
+
+Scenario: TurnStats porte les mesures du tour
+  Given une horloge manuelle : première tentative de 0 à 200 ms avec premier texte à 100 ms et usage 100/20, outil de 200 à 250 ms, seconde tentative de 250 à 300 ms sans texte et usage 50/10, fin du tour à 350 ms
+  When run_turn s'exécute
+  Then un `TurnStats` précède `TurnEnded` avec `elapsed_ms` 350, `inference_ms` 250, `tools_ms` 50, `steps` 2, `prompt_tokens` 150, `completion_tokens` 30, `reasoning_tokens` absent, `ttft_ms` `[100, None]`, `mean_ttft_ms` 100 et `tokens_per_second_milli` 120
+
+Scenario: TurnStats est aussi émis sur annulation
+  Given un tour annulé après `TurnStarted`
+  When run_turn se termine `Cancelled`
+  Then un `TurnStats` est émis avant `TurnEnded`
+
+Scenario: TurnStats est aussi émis sur erreur permanente
+  Given un tour dont le fournisseur renvoie une erreur permanente après `TurnStarted`
+  When run_turn se termine `Failed`
+  Then un `TurnStats` est émis avant `TurnEnded`
+
+Scenario: TurnStats omet le débit sans durée d'inférence
+  Given une horloge manuelle qui n'avance pas pendant une tentative qui rapporte des jetons de complétion
+  When run_turn se termine
+  Then `TurnStats` porte `tokens_per_second_milli` absent
+
+Scenario: TurnStats et TurnEnded sur une erreur du drive
+  Given un tour dont `drive` rend une `SessionError` après `TurnStarted`
+  When run_turn rend cette erreur
+  Then `TurnStats` puis `TurnEnded` avec l'issue `Failed` et une réponse vide sont émis, sans sauvegarde ni signaux, et l'erreur est rendue
+
+Scenario: la jauge suit les usages et la compaction
+  Given un profil résolu avec une taille de contexte de 1000, une première réponse avec usage fiable, puis une compaction réussie de 900 à 200 tokens avant la seconde requête, puis une seconde réponse sans usage fiable
+  When run_turn s'exécute
+  Then les événements sont ordonnés `ContextUsage`, `ContextCompacted`, `ContextUsage` ; le premier `ContextUsage` a `max` 1000 et `estimated` faux, le second a `max` 1000 et `estimated` vrai, chaque `used` est égal à @UsageTracker::session_tokens à l'émission, et la compaction produit `ContextCompacted { before: 900, after: 200 }` sans contenu de session
+
+Scenario: le résumeur de compaction est exclu des statistiques
+  Given une compaction qui appelle le résumeur pendant un tour avec une réponse du runner principal
+  When run_turn s'exécute
+  Then `steps` et `inference_ms` ne comprennent que les tentatives du runner principal
+
+Scenario: un plafond de raisonnement nul supprime les fragments
+  Given un profil résolu avec @ReasoningEventsConfig::new(0) et un fournisseur typé qui émet du raisonnement
+  When run_turn s'exécute
+  Then aucun `ReasoningDelta` n'est émis et l'historique conserve le raisonnement
+
+Scenario: la troncature du raisonnement respecte les caractères
+  Given un profil résolu avec @ReasoningEventsConfig::new(1) et un fournisseur typé qui émet `Reasoning("éé")`
+  When run_turn s'exécute
+  Then le `ReasoningDelta` contient exactement `é` et l'historique conserve `éé`
+
+Scenario: un secret coupé entre deux fragments de raisonnement est masqué
+  Given un @Redactor contenant `secret-value`, un profil qui active le raisonnement avec un plafond élevé et les fragments `Reasoning("sec")` puis `Reasoning("ret-value")`
+  When run_turn s'exécute
+  Then les `ReasoningDelta` ne contiennent ni le secret ni ses fragments bruts et le masque `*redacted secret*` est émis avant le vidage du report
+
+Scenario: les reports du texte et du raisonnement sont indépendants
+  Given un @Redactor contenant `secret-value` et `abcdef`, et un fournisseur typé alternant `Reasoning("sec")`, `Text("abc")`, `Reasoning("ret-value")` et `Text("def")`
+  When run_turn s'exécute avec le raisonnement activé
+  Then les `ReasoningDelta` masquent `secret-value`, les `TextDelta` masquent `abcdef` et aucun report ne traverse les deux types de fragments
+
+Scenario: le plafond du raisonnement inclut les réessais
+  Given un profil résolu avec @ReasoningEventsConfig::new(4) et un fournisseur qui émet `Reasoning("abc")`, échoue transitoirement puis émet `Reasoning("defgh")`
+  When run_turn s'exécute
+  Then le cumul des `ReasoningDelta` reste au plus de 4 caractères, y compris après le réessai
+
 Tasks:
   [x] #12 Retrait du double de test `impl InferenceProvider for Arc<ScriptedProvider>` du `mod tests` de ./turn.rs, à la demande de ../agents/inference.sdd #15 (lot 0.3.1-A, `agent-sessions/agents#FR-11`) : l'implémentation blanket d'`inference.rs` entre en conflit de cohérence (E0119) avec ce double, et la délégation est identique (`self.as_ref()`), donc aucun comportement observé ne change. Part hors périmètre d'`inference.sdd`, inscrite ici. Validé le 2026-11-17 (validator : 74 tests `runtime::turn` verts inchangés, harnais intact).
   [x] #9 Réponse vide relancée une fois et raisonnement des réponses écartées conservé (lot 0.2-A3, `agent-sessions/session#FR-16`, `miryad-org/lymaille#1` et `#2`) : tests des Scenarios « réponse vide » et « raisonnement tronqué », puis implémentation. Dépend des tâches 0.2-A1 (../session/history.sdd #4) et 0.2-A2 (../session/event.sdd #13). Les `match` exhaustifs sur @Message de `turn.rs` (estimation de caractères, décompte des appels et du raisonnement) traitent `Discarded` pour zéro.
@@ -337,3 +425,9 @@ Tasks:
       Validé le 2026-12-06 (validator, PASS ; scripts/check complet vert) : Scenario amendé par l'orchestrateur avant validation — le texte versé avant le tour est drainé par `admit` au début du tour (comportement hérité du lot R1), le contrat est donc l'identité de comportement avec la boîte par défaut, assertée par historique témoin égal + `inbox()` rendant la boîte installée (file partagée prouvée). Mutant « with_inbox no-op » tué. Diff limité au mutateur et au test, boucle de tour intacte.
   [x] #16 (0.7.0) @TurnRunner::with_before_save sur **tous** les points de sauvegarde du runner ; test du Scenario d'abord. Pour ./host.sdd #7.
       Validé le 2026-12-08 (validator ; un seul point de sauvegarde de production dans le runner ; `scripts/check` complet vert). Consigné : le crochet n'a qu'un emplacement, dit en rustdoc.
+  [x] #17 Issue #48 — dans ./turn.rs uniquement, implémenter les `ReasoningDelta` du flux typé avec masquage, plafond par tour et non-altération de l'historique/rejeu ; écrire d'abord les Scenarios de raisonnement.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS) : six Scenarios initiaux plus multi-octets, secret coupé, indépendance des masques et réessais ; mutants ciblés tués et fichiers restaurés ; `scripts/check` complet vert. Les tâches #18 et #19 (#49) sont livrées dans les entrées ci-dessous.
+  [x] #18 Issue #49 — dans ./turn.rs uniquement, implémenter `TurnStats` et ses mesures avec @Clock, y compris sur annulation et échec ; écrire d'abord les Scenarios de statistiques.
+      Validé le 2026-12-21 par Claude Sonnet via `claude-validate` (PASS) : mesures @Clock, réessais, TTFT, cumuls, débit et absence si `inference_ms` nul conformes ; finalisation `Failed` sans signaux ni sauvegarde sur `SessionError` de `drive`, sans `TurnLeaseLost` si le bail est perdu simultanément, selon décisions du développeur principal ; `scripts/check` complet vert (1715 tests).
+  [x] #19 Issue #49 — dans ./turn.rs uniquement, émettre `ContextUsage` après chaque réponse et `ContextCompacted` après compaction réussie ; écrire d'abord le Scenario de jauge.
+      Validé le 2026-12-21 par Claude Sonnet via `claude-validate` (PASS) : émission après `record_usage`, valeurs `used`/`max`/`estimated`, compaction réussie seulement et absence sur échec/annulation conformes ; ordre `ContextUsage` → `ContextCompacted` → `ContextUsage` confirmé par le développeur principal ; `scripts/check` complet vert.

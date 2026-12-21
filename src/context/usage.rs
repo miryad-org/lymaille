@@ -157,6 +157,13 @@ impl UsageTracker {
         base.saturating_add(margin(self.pending_added, self.margin_percent))
     }
 
+    /// Returns `true` when the session size rests on a local estimate: the base is estimated, or messages were added
+    /// since the last response. A trusted report without added messages gives `false`.
+    #[must_use]
+    pub const fn estimated(&self) -> bool {
+        self.base.estimated || self.pending_added != 0
+    }
+
     /// Returns the fill rate in thousandths of `max`, without clamping. A `max` of zero gives `u64::MAX`.
     #[must_use]
     pub fn fill_permille(&self, max: u64) -> u64 {
@@ -431,6 +438,38 @@ mod tests {
             usage.session_tokens(),
             1100,
             "the estimate after a compaction includes the messages added before it: they are not counted twice"
+        );
+    }
+
+    // Scenario: l'indicateur d'estimation suit la source de la taille
+    #[test]
+    fn estimation_flag_follows_the_source_of_the_size() {
+        let mut usage = tracker();
+        usage.record_response("main", Some(5000), None, 0);
+        assert!(
+            !usage.estimated(),
+            "a trusted report without any added message is not an estimate"
+        );
+        usage.note_added(100);
+        assert!(
+            usage.estimated(),
+            "a message added since the last response is an estimate"
+        );
+        usage.record_response("main", Some(6000), None, 0);
+        assert!(
+            !usage.estimated(),
+            "a new trusted report replaces the estimate and resets the pending messages"
+        );
+    }
+
+    // Scenario: une estimation locale marque la jauge comme estimée
+    #[test]
+    fn local_estimate_marks_the_gauge_as_estimated() {
+        let mut usage = tracker();
+        usage.record_response("main", None, None, 1000);
+        assert!(
+            usage.estimated(),
+            "a local estimate with no reported usage marks the gauge as estimated"
         );
     }
 }

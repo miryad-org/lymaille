@@ -22,11 +22,13 @@ Accepts:
   @RigConfig::new: l'adresse de base du serveur (qui porte `/v1`, la requête part sur `POST <base>/chat/completions`) et la clé d'API, déjà résolues par l'hôte (texte en clair ; jamais une référence) ; la clé est optionnelle (serveur local sans authentification) ; `Debug` opaque (ni adresse ni clé).
   @RigProvider::new: une @RigConfig ; construit le client `rig` OpenAI-compatible (API chat completions), sans appel réseau.
   @RigProvider::complete et @RigProvider::stream: une @InferenceRequest (voir ./inference.sdd).
+  @RigProvider::stream_events: une @InferenceRequest et un récepteur @InferenceFragment.
   @detect_models: une @RigConfig ; asynchrone ; rend un @DetectedModel par identifiant de modèle annoncé.
 
 Returns:
   @RigProvider::complete: une @InferenceResponse : message de l'assistant (texte, appels d'outil), @ReportedUsage si le serveur le donne, raisonnement décodé.
   @RigProvider::stream: les fragments de texte à mesure de leur arrivée, puis la même réponse complète que `complete`.
+  @RigProvider::stream_events: les fragments typés texte et raisonnement dans leur ordre de réception, puis la même réponse complète que `complete`.
   @detect_models: une paire (identifiant du modèle, @DetectedModel) par modèle annoncé, dans l'ordre du serveur (`Result<Vec<(String, DetectedModel)>, InferenceError>` : @DetectedModel ne porte pas l'identifiant) ; pour chaque modèle, `context_length` et `max_output_tokens` quand le serveur les annonce (vLLM : `max_model_len`, que `list_models` de `rig` ne reporte pas : mesuré ; l'adaptateur lit `GET <base>/models` lui-même et lit `max_model_len`, `context_length`, `context_window` ou `max_context_length`), sinon absents ; la surcharge du profil prime toujours (`profile.sdd`).
 
 Raises:
@@ -39,9 +41,9 @@ Must:
   Prérequis documenté (rustdoc de @RigProvider::new et @detect_models) : `reqwest` avec `rustls-no-provider` panique à la construction du client si l'hôte n'a pas installé de fournisseur rustls, même pour `http://` ; l'hôte l'installe, comme pour `mcp-http` (../modules/mcp_client.sdd).
   Clé d'API optionnelle : sans clé, aucun en-tête `Authorization` (dialecte `llamacpp` de `rig`, authentification `OptionalBearer`) ; avec clé, `Bearer`. Le nom du dialecte est l'émetteur du raisonnement : le rejeu le scelle avec ce nom, sinon `rig` retire le champ en silence.
   Aucun texte d'erreur de `rig` n'est relayé tel quel : son `Display` et son `Debug` contiennent l'adresse (erreur de connexion) ou le corps de la réponse ; l'adaptateur construit son propre message à partir du seul statut ou de la classe. La journalisation de `rig` au niveau `trace` porte la requête entière : l'hôte ne doit pas l'activer (à documenter).
-  Raisonnement : le champ de réponse `reasoning` (vLLM) comme `reasoning_content` (passerelle) est décodé ; le rejeu envoie le raisonnement sous le champ que le mode de ../context/replay.sdd désigne, uniquement pour un modèle qui l'a émis (`agent-sessions/context-window#FR-9`). Le raisonnement n'est jamais dans le texte rendu au modèle ni aux événements de texte.
+  Raisonnement : le champ de réponse `reasoning` (vLLM) comme `reasoning_content` (passerelle) est décodé ; le rejeu envoie le raisonnement sous le champ que le mode de ../context/replay.sdd désigne, uniquement pour un modèle qui l'a émis (`agent-sessions/context-window#FR-9`). Le raisonnement n'est jamais dans le texte rendu au modèle, dans `TextDelta` ni dans `TurnEnded` ; il peut alimenter `ReasoningDelta` dans la boucle de tour lorsque le profil l'active.
   Appels d'outil : les arguments reçus en texte JSON sont décodés ; un JSON invalide est rendu à la boucle de tour comme appel erroné (pas de panique), jamais perdu en silence. `rig` perd toute la réponse d'un appel unaire quand un argument est invalide : `complete` passe donc par le flux et accumule lui-même les appels (le flux rend l'appel fautif par `MalformedToolInput`).
-  Flux : chaque fragment de texte est transmis au récepteur dans l'ordre ; les fragments de raisonnement ne le sont pas ; l'usage est lu du dernier événement s'il existe.
+  Flux : @RigProvider::stream transmet chaque fragment de texte dans l'ordre et ne transmet pas le raisonnement ; @RigProvider::stream_events transmet tous les fragments `Text` et `Reasoning` non vides dans leur ordre de réception ; les fragments `Reasoning` vides sont ignorés, comme les fragments `Text` vides ; l'usage est lu du dernier événement s'il existe.
   Aucune lecture de l'environnement, aucun fichier ; l'adresse et la clé ne sortent jamais dans une erreur, un `Debug` ou un événement ; aucun réessai ici (le backoff est celui de la boucle de tour).
   Les tests tournent contre un faux serveur HTTP local (`tokio::net`), sans réseau extérieur ; un essai de bout en bout contre un vrai modèle vit hors de la librairie, dans `spikes/` (qui peut lire l'environnement).
   Dérives du serveur (Décision du 2026-11-01 (accord du développeur principal, relevé du spike R2)) : l'adaptateur lit la raison de fin de la réponse (`stop`, `length`, `tool_calls`, autre) et la rend dans @FinishReason, lit les jetons de raisonnement de `completion_tokens_details.reasoning_tokens` quand ils existent, et retire les sauts de ligne de tête (`\n` et `\r`) du texte final et du premier fragment de flux (artefact du gabarit Qwen de vLLM mesuré par le spike R2 : `\n\n` en tête) sans toucher au milieu ni à la fin du texte.
@@ -103,6 +105,16 @@ Scenario: la raison de fin et les jetons de raisonnement sont lus
   When complete est appelé
   Then la réponse porte FinishReason::Length et un usage de raisonnement de 15
 
+Scenario: le flux typé transmet le raisonnement dans l'ordre
+  Given un faux serveur en flux avec les fragments `Reasoning("penser")`, `Text("Bon")`, `Reasoning("long")` et `Text("jour")`
+  When @RigProvider::stream_events est appelé
+  Then le récepteur reçoit les quatre fragments typés dans cet ordre et la réponse finale agrège le texte et le raisonnement
+
+Scenario: les fragments de raisonnement vides sont ignorés
+  Given un adaptateur recevant un événement `StreamEvent::Reasoning` de texte vide entre deux fragments non vides
+  When l'adaptateur traite ces événements
+  Then aucun `Reasoning` vide n'est transmis et l'ordre des fragments non vides est conservé
+
 Tasks:
   [x] #R4 Message `Discarded` (../session/history.sdd) : la conversion en message `rig` ne produit rien pour lui, comme pour une frontière ; la boucle de tour ne le met déjà pas dans la requête (lot 0.2-A1, défense en profondeur pour un autre appelant). Un test de conversion.
       Validé le 2026-11-04 (validator, mutants sans survivant ; feature `rig` comprise).
@@ -122,3 +134,5 @@ Tasks:
   [x] #4 Tests relevés à la validation de R1 (2026-10-31) : un flux qui se termine sans événement final rend une erreur `Transient` (tue le mutant de `ended`) ; le chemin `non_success_status` de `classify_transport` est testé, ou retiré s'il est inatteignable (le dire dans le rapport).
   [x] #5 Raison de fin, jetons de raisonnement et sauts de ligne de tête (Décision du 2026-11-01 (accord du développeur principal, relevé du spike R2), lot R3) : tests puis implémentation.
       Fait le 2026-11-01 (`spikes/rig-e2e/README.md`) : DGX (démontré) et passerelle `smart` (rejeu accepté et visible dans le prompt, bénéfice non démontré sur Qwen3.6). La passerelle répond 503 pour un modèle inexistant, classé Transient : à signaler à `kydah/kydah-ai-proxy`.
+  [x] #6 Implémenter @RigProvider::stream_events en conservant @RigProvider::stream texte uniquement ; tests du Scenario typé contre le faux serveur et du Scenario des Reasoning vides (serveur et événement synthétique) d'abord.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS avec réserve documentaire levée) : le test typé a été vu échouer avec le repli par défaut (rapport Qwen4), le mutant du garde Reasoning vide est tué par le test synthétique puis le fichier est restauré ; `scripts/check` complet vert.

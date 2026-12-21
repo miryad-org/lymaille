@@ -34,10 +34,10 @@ mod ts_contract;
 
 pub use agents::{
     AgentDefinition, AgentKind, AgentStore, AgentsError, AgentsResult, DetectedModel, ErrorClass,
-    FinishReason, InMemoryCatalog, InferenceError, InferenceProvider, InferenceRequest, InferenceResponse,
-    Layered, ManifestGap, ManifestView, ModelProfile, ProfileStore, ProjectManifest, Provider, ProviderLevel,
-    ProviderStore, ProviderSummarizer, ReportedUsage, ResolvedProfile, SamplingParams, SandboxLimits,
-    ScriptedProvider, classify_status,
+    FinishReason, InMemoryCatalog, InferenceError, InferenceFragment, InferenceProvider, InferenceRequest,
+    InferenceResponse, Layered, ManifestGap, ManifestView, ModelProfile, ProfileStore, ProjectManifest,
+    Provider, ProviderLevel, ProviderStore, ProviderSummarizer, ReasoningEventsConfig, ReportedUsage,
+    ResolvedProfile, SamplingParams, SandboxLimits, ScriptedProvider, classify_status,
 };
 #[cfg(feature = "embedder")]
 pub use agents::{

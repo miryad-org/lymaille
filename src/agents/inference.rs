@@ -225,6 +225,17 @@ impl InferenceResponse {
     }
 }
 
+/// One fragment of a streamed answer: a piece of the text or a piece of the reasoning, kept in emission order. The
+/// reasoning never enters text fragments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InferenceFragment {
+    /// A fragment of the text of the answer.
+    Text(String),
+    /// A fragment of the reasoning of the answer.
+    Reasoning(String),
+}
+
 /// Inference provider, implemented by an adapter or by a test provider. It is `Send + Sync` and used through a generic
 /// parameter only, never as a trait object.
 pub trait InferenceProvider: Send + Sync {
@@ -257,11 +268,46 @@ pub trait InferenceProvider: Send + Sync {
             Ok(response)
         }
     }
+
+    /// Sends `request`, streams the typed fragments of the answer to `fragments` in reception order, and returns the
+    /// complete response.
+    ///
+    /// The default implementation calls [`InferenceProvider::stream`], converts each text fragment into an
+    /// [`InferenceFragment::Text`], then emits at most one [`InferenceFragment::Reasoning`]: the final reasoning of
+    /// the response, when it carries one, at the end of the stream. Since [`InferenceProvider::stream`] is
+    /// text-only, this fallback cannot duplicate a reasoning fragment already emitted. Providers that implement only
+    /// [`InferenceProvider::complete`] therefore keep their text streaming and gain this aggregated fallback.
+    ///
+    /// # Errors
+    ///
+    /// Returns an [`InferenceError`] carrying its [`ErrorClass`] when the call fails.
+    fn stream_events<F>(
+        &self,
+        request: InferenceRequest,
+        mut fragments: F,
+    ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send
+    where
+        F: FnMut(InferenceFragment) + Send,
+    {
+        async move {
+            let response = self
+                .stream(request, |text: &str| {
+                    fragments(InferenceFragment::Text(text.to_owned()));
+                })
+                .await?;
+            // The text stream never carries reasoning: the final reasoning of the response is the only one the
+            // fallback can add, and it is added exactly once.
+            if let Some(text) = final_reasoning(&response) {
+                fragments(InferenceFragment::Reasoning(text.to_owned()));
+            }
+            Ok(response)
+        }
+    }
 }
 
-/// Any `Arc<P>` implements the provider when `P` does (`agent-sessions/agents#FR-11`): `complete` and `stream` delegate
-/// to `P` and return the same response, the same error and the same fragments, so a host can share one provider between
-/// the turn loop and a summarizer without a wrapper.
+/// Any `Arc<P>` implements the provider when `P` does (`agent-sessions/agents#FR-11`): `complete`, `stream` and
+/// `stream_events` delegate to `P` and return the same response, the same error and the same fragments, so a host can
+/// share one provider between the turn loop and a summarizer without a wrapper.
 impl<P: InferenceProvider + ?Sized> InferenceProvider for std::sync::Arc<P> {
     fn complete(
         &self,
@@ -279,6 +325,17 @@ impl<P: InferenceProvider + ?Sized> InferenceProvider for std::sync::Arc<P> {
         F: FnMut(&str) + Send,
     {
         <P as InferenceProvider>::stream(&**self, request, fragments)
+    }
+
+    fn stream_events<F>(
+        &self,
+        request: InferenceRequest,
+        fragments: F,
+    ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send
+    where
+        F: FnMut(InferenceFragment) + Send,
+    {
+        <P as InferenceProvider>::stream_events(&**self, request, fragments)
     }
 }
 
@@ -301,6 +358,50 @@ fn emit_whole<F: FnMut(&str)>(response: &InferenceResponse, fragments: &mut F) {
 fn emit_scripted<F: FnMut(&str)>(scripted: &[String], fragments: &mut F) {
     for fragment in scripted {
         fragments(fragment.as_str());
+    }
+}
+
+/// Returns the reasoning text of the assistant message of `response`, when the message carries a non-empty one.
+fn final_reasoning(response: &InferenceResponse) -> Option<&str> {
+    match response.message() {
+        Message::Assistant {
+            reasoning: Some(reasoning),
+            ..
+        } => {
+            let text = reasoning.text();
+            if text.is_empty() { None } else { Some(text) }
+        }
+        Message::System { .. }
+        | Message::User { .. }
+        | Message::Assistant { .. }
+        | Message::ToolResult { .. }
+        | Message::Boundary { .. }
+        | Message::Discarded { .. } => None,
+    }
+}
+
+/// Emits the fragments a streamed result gives: the typed fragments when they are scripted, otherwise the scripted
+/// text fragments as [`InferenceFragment::Text`], otherwise the whole answer as one [`InferenceFragment::Text`].
+fn emit_scripted_events<F: FnMut(InferenceFragment)>(
+    response: &InferenceResponse,
+    scripted: &[String],
+    typed: &[InferenceFragment],
+    fragments: &mut F,
+) {
+    if !typed.is_empty() {
+        for fragment in typed {
+            fragments(fragment.clone());
+        }
+        return;
+    }
+    if scripted.is_empty() {
+        emit_whole(response, &mut |text: &str| {
+            fragments(InferenceFragment::Text(text.to_owned()));
+        });
+        return;
+    }
+    for text in scripted {
+        fragments(InferenceFragment::Text(text.clone()));
     }
 }
 
@@ -332,8 +433,16 @@ pub struct ScriptedProvider {
 struct ScriptState {
     script: VecDeque<Result<InferenceResponse, InferenceError>>,
     fragments: VecDeque<Vec<String>>,
+    typed: VecDeque<Vec<InferenceFragment>>,
     requests: Vec<InferenceRequest>,
 }
+
+/// The next prepared result of a script, with its scripted text fragments and its scripted typed fragments.
+type ScriptedEntry = (
+    Result<InferenceResponse, InferenceError>,
+    Vec<String>,
+    Vec<InferenceFragment>,
+);
 
 impl ScriptedProvider {
     /// Builds a provider that gives `script` in order: each call takes the next result.
@@ -343,6 +452,7 @@ impl ScriptedProvider {
             state: Mutex::new(ScriptState {
                 script: VecDeque::from(script),
                 fragments: VecDeque::new(),
+                typed: VecDeque::new(),
                 requests: Vec::new(),
             }),
         }
@@ -359,6 +469,14 @@ impl ScriptedProvider {
         self
     }
 
+    /// Scripts the typed fragments each result emits through [`InferenceProvider::stream_events`], in the order of the
+    /// script. A result without typed fragments falls back to the text fragments, then to the whole answer.
+    #[must_use]
+    pub fn with_typed_fragments(mut self, fragments: Vec<Vec<InferenceFragment>>) -> Self {
+        self.state.get_mut().unwrap_or_else(PoisonError::into_inner).typed = VecDeque::from(fragments);
+        self
+    }
+
     /// Returns the requests received so far, in order.
     #[must_use]
     pub fn requests(&self) -> Vec<InferenceRequest> {
@@ -371,11 +489,15 @@ impl ScriptedProvider {
 
     /// Records `request`, then takes the next prepared result with its scripted fragments. An exhausted script is a
     /// permanent error, with no fragment.
-    fn next(&self, request: InferenceRequest) -> (Result<InferenceResponse, InferenceError>, Vec<String>) {
-        let (next, fragments) = {
+    fn next(&self, request: InferenceRequest) -> ScriptedEntry {
+        let (next, fragments, typed) = {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             state.requests.push(request);
-            (state.script.pop_front(), state.fragments.pop_front())
+            (
+                state.script.pop_front(),
+                state.fragments.pop_front(),
+                state.typed.pop_front(),
+            )
         };
         let result = next.unwrap_or_else(|| {
             Err(InferenceError::new(
@@ -383,7 +505,7 @@ impl ScriptedProvider {
                 "script exhausted".to_owned(),
             ))
         });
-        (result, fragments.unwrap_or_default())
+        (result, fragments.unwrap_or_default(), typed.unwrap_or_default())
     }
 }
 
@@ -403,13 +525,28 @@ impl InferenceProvider for ScriptedProvider {
     where
         F: FnMut(&str) + Send,
     {
-        let (result, scripted) = self.next(request);
+        let (result, scripted, _) = self.next(request);
         if let Ok(response) = &result {
             if scripted.is_empty() {
                 emit_whole(response, &mut fragments);
             } else {
                 emit_scripted(&scripted, &mut fragments);
             }
+        }
+        std::future::ready(result)
+    }
+
+    fn stream_events<F>(
+        &self,
+        request: InferenceRequest,
+        mut fragments: F,
+    ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send
+    where
+        F: FnMut(InferenceFragment) + Send,
+    {
+        let (result, scripted, typed) = self.next(request);
+        if let Ok(response) = &result {
+            emit_scripted_events(response, &scripted, &typed, &mut fragments);
         }
         std::future::ready(result)
     }
@@ -420,8 +557,8 @@ mod tests {
     use std::sync::Arc;
 
     use super::{
-        ErrorClass, FinishReason, InferenceError, InferenceProvider as _, InferenceRequest,
-        InferenceResponse, ReportedUsage, ScriptedProvider, classify_status,
+        ErrorClass, FinishReason, InferenceError, InferenceFragment, InferenceProvider as _,
+        InferenceRequest, InferenceResponse, ReportedUsage, ScriptedProvider, classify_status,
     };
     use crate::agents::{ModelProfile, ResolvedProfile};
     use crate::session::{DiscardCause, Message, Reasoning};
@@ -948,6 +1085,18 @@ mod tests {
         (received, result)
     }
 
+    /// Streams `request` through the typed stream, collecting the fragments the caller receives.
+    async fn typed_stream_through<P: super::InferenceProvider + ?Sized>(
+        provider: &P,
+        request: InferenceRequest,
+    ) -> (Vec<InferenceFragment>, Result<InferenceResponse, InferenceError>) {
+        let mut received: Vec<InferenceFragment> = Vec::new();
+        let result = provider
+            .stream_events(request, |fragment: InferenceFragment| received.push(fragment))
+            .await;
+        (received, result)
+    }
+
     // Scenario : un fournisseur partagé par `Arc` se comporte comme le fournisseur nu
     #[tokio::test]
     async fn arc_provider_behaves_like_the_bare_provider() {
@@ -1000,6 +1149,196 @@ mod tests {
             response,
             answer("Bonjour"),
             "the response of the stream must be the one the provider returns"
+        );
+    }
+
+    /// A provider that implements only `complete` and answers a reasoned text, to test the default typed stream.
+    #[derive(Debug)]
+    struct CompleteReasoned;
+
+    impl super::InferenceProvider for CompleteReasoned {
+        fn complete(
+            &self,
+            _request: InferenceRequest,
+        ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send {
+            std::future::ready(Ok(InferenceResponse::new(
+                Message::assistant(
+                    "Bonjour",
+                    Some(Reasoning::new("vllm-strix", "penser")),
+                    Vec::new(),
+                ),
+                None,
+            )))
+        }
+    }
+
+    // Scenario: le flux typé conserve texte et raisonnement
+    #[tokio::test]
+    async fn typed_stream_keeps_text_and_reasoning() {
+        let provider = ScriptedProvider::new(vec![Ok(answer("Bonjour")), Ok(answer("Bonjour"))])
+            .with_typed_fragments(vec![vec![
+                InferenceFragment::Reasoning("penser".to_owned()),
+                InferenceFragment::Text("Bon".to_owned()),
+                InferenceFragment::Reasoning("long".to_owned()),
+                InferenceFragment::Text("jour".to_owned()),
+            ]]);
+        let (received, result) = typed_stream_through(&provider, request("typed")).await;
+        let streamed = result.expect("the scripted reply must be given");
+        assert_eq!(
+            received,
+            vec![
+                InferenceFragment::Reasoning("penser".to_owned()),
+                InferenceFragment::Text("Bon".to_owned()),
+                InferenceFragment::Reasoning("long".to_owned()),
+                InferenceFragment::Text("jour".to_owned()),
+            ],
+            "the typed fragments must arrive in the scripted order"
+        );
+        let completed = provider
+            .complete(request("typed complete"))
+            .await
+            .expect("the second scripted response must be given");
+        assert_eq!(
+            streamed, completed,
+            "the final response of the typed stream must be the one complete returns"
+        );
+    }
+
+    // Scenario: le flux typé par défaut ajoute le raisonnement final
+    #[tokio::test]
+    async fn default_typed_stream_appends_the_final_reasoning() {
+        let provider = CompleteReasoned;
+        let (received, result) = typed_stream_through(&provider, request("typed-default")).await;
+        let response = result.expect("the default typed stream must answer like complete");
+        assert_eq!(
+            received,
+            vec![
+                InferenceFragment::Text("Bonjour".to_owned()),
+                InferenceFragment::Reasoning("penser".to_owned()),
+            ],
+            "the default typed stream must emit the text first, then the final reasoning as one fragment"
+        );
+        assert_eq!(
+            response.message(),
+            &Message::assistant(
+                "Bonjour",
+                Some(Reasoning::new("vllm-strix", "penser")),
+                Vec::new(),
+            ),
+            "the response of the typed stream must be the one complete returns"
+        );
+    }
+
+    // Scenario: le flux typé d'un Arc délègue au fournisseur
+    #[tokio::test]
+    async fn arc_typed_stream_delegates_to_the_provider() {
+        let typed_provider = || {
+            ScriptedProvider::new(vec![Ok(answer("Bonjour"))]).with_typed_fragments(vec![vec![
+                InferenceFragment::Reasoning("penser".to_owned()),
+                InferenceFragment::Text("Bon".to_owned()),
+                InferenceFragment::Text("jour".to_owned()),
+            ]])
+        };
+        let shared = Arc::new(typed_provider());
+        let bare = typed_provider();
+        let sent = request("arc typed");
+        let (via_arc, arc_result) = typed_stream_through(&shared, sent.clone()).await;
+        let (via_bare, bare_result) = typed_stream_through(&bare, request("bare typed")).await;
+        let arc_response = arc_result.expect("the Arc must give the scripted response");
+        let bare_response = bare_result.expect("the bare provider must give the scripted response");
+        assert_eq!(
+            via_arc, via_bare,
+            "the typed fragments of an Arc must be those of the bare provider"
+        );
+        assert_eq!(
+            arc_response, bare_response,
+            "the response of the typed stream of an Arc must be the one the bare provider returns"
+        );
+        assert_eq!(
+            via_arc,
+            vec![
+                InferenceFragment::Reasoning("penser".to_owned()),
+                InferenceFragment::Text("Bon".to_owned()),
+                InferenceFragment::Text("jour".to_owned()),
+            ],
+            "the typed stream of an Arc must keep the scripted fragments"
+        );
+        assert_eq!(
+            shared.requests(),
+            vec![sent],
+            "the shared provider must record the request received through the Arc"
+        );
+    }
+
+    // Scenario: le repli scripté convertit les fragments texte
+    #[tokio::test]
+    async fn scripted_fallback_converts_text_fragments() {
+        let provider = ScriptedProvider::new(vec![Ok(answer("Bonjour!"))])
+            .with_fragments(vec![vec!["Bon".to_owned(), "jour".to_owned()]]);
+        let (received, result) = typed_stream_through(&provider, request("scripted fallback")).await;
+        let response = result.expect("the scripted reply must be given");
+        assert_eq!(
+            received,
+            vec![
+                InferenceFragment::Text("Bon".to_owned()),
+                InferenceFragment::Text("jour".to_owned()),
+            ],
+            "the scripted text fragments must arrive as Text fragments, in order, and no Reasoning"
+        );
+        assert_eq!(
+            response,
+            answer("Bonjour!"),
+            "the response of the typed stream must be the one the provider returns"
+        );
+    }
+
+    // Scenario: le repli scripté utilise la réponse entière quand les fragments sont absents
+    #[tokio::test]
+    async fn scripted_fallback_uses_the_whole_answer_when_fragments_are_absent() {
+        let provider = ScriptedProvider::new(vec![Ok(InferenceResponse::new(
+            Message::assistant(
+                "Bonjour",
+                Some(Reasoning::new("vllm-strix", "penser")),
+                Vec::new(),
+            ),
+            None,
+        ))]);
+        let (received, result) = typed_stream_through(&provider, request("whole answer fallback")).await;
+        let response = result.expect("the scripted reply must be given");
+        assert_eq!(
+            received,
+            vec![InferenceFragment::Text("Bonjour".to_owned())],
+            "without scripted fragments, the typed stream must emit the whole answer as one Text \
+             fragment, and the scripted fallback must not add any Reasoning"
+        );
+        assert_eq!(
+            response.message(),
+            &Message::assistant(
+                "Bonjour",
+                Some(Reasoning::new("vllm-strix", "penser")),
+                Vec::new(),
+            ),
+            "the response of the typed stream must be the one the provider returns"
+        );
+    }
+
+    // Scenario: le repli ignore le raisonnement d'un message Discarded
+    #[tokio::test]
+    async fn typed_fallback_ignores_the_reasoning_of_a_discarded_message() {
+        let provider = CompleteDiscarded;
+        let (received, result) = typed_stream_through(&provider, request("discarded typed")).await;
+        let response = result.expect("a discarded message is a successful answer");
+        assert!(
+            received.is_empty(),
+            "a discarded message must produce neither Text nor Reasoning in the fallback, got {received:?}"
+        );
+        assert_eq!(
+            response.message(),
+            &Message::discarded(
+                DiscardCause::Empty,
+                Some(Reasoning::new("vllm-strix", "a thought never sent as text")),
+            ),
+            "the response of the typed stream must be the one complete returns"
         );
     }
 }

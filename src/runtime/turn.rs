@@ -12,8 +12,8 @@ use serde_json::Value;
 use tokio::task::JoinHandle;
 
 use crate::agents::{
-    ErrorClass, FinishReason, InferenceError, InferenceProvider, InferenceRequest, InferenceResponse,
-    ReportedUsage, ResolvedProfile,
+    ErrorClass, FinishReason, InferenceError, InferenceFragment, InferenceProvider, InferenceRequest,
+    InferenceResponse, ReasoningEventsConfig, ReportedUsage, ResolvedProfile,
 };
 use crate::clock::{Clock, Timestamp};
 use crate::context::{Budget, CompactionStrategy, UsageTracker, estimate_tokens, replayed_reasoning};
@@ -298,6 +298,88 @@ impl Drop for TurnCancel {
     }
 }
 
+/// Statistics of a turn, accumulated by the loop and emitted once as a `TurnStats` event immediately before
+/// `TurnEnded` (`agent-sessions/session#FR-22`). Only the attempts of the main runner are counted: the calls of the
+/// compaction summarizer are excluded. Every accumulation is saturating.
+#[derive(Debug, Default)]
+struct Stats {
+    /// Inference attempts of the main runner, retries included.
+    steps: u64,
+    /// Sum of the durations of those attempts, in milliseconds.
+    inference_ms: u64,
+    /// Wall time of the tool calls run by the loop, in milliseconds, without double-counting nested calls.
+    tools_ms: u64,
+    /// Prompt tokens, accumulated over the `TokenUsage` events of the turn.
+    prompt_tokens: u64,
+    /// Completion tokens, accumulated over the `TokenUsage` events of the turn.
+    completion_tokens: u64,
+    /// Reasoning tokens the server reported, absent when none was reported.
+    reasoning_tokens: Option<u64>,
+    /// Time to first text of each started attempt, `None` when the attempt received no text fragment.
+    ttft_ms: Vec<Option<u64>>,
+}
+
+impl Stats {
+    /// Notes one started attempt of the main runner and its duration, retries included.
+    const fn note_attempt(&mut self, inference_ms: u64) {
+        self.steps = self.steps.saturating_add(1);
+        self.inference_ms = self.inference_ms.saturating_add(inference_ms);
+    }
+
+    /// Notes the time to first text of one started attempt, `None` when it received no text fragment.
+    fn note_ttft(&mut self, ttft_ms: Option<u64>) {
+        self.ttft_ms.push(ttft_ms);
+    }
+
+    /// Adds the wall time of one tool call.
+    const fn add_tools_ms(&mut self, tools_ms: u64) {
+        self.tools_ms = self.tools_ms.saturating_add(tools_ms);
+    }
+
+    /// Adds the values of one `TokenUsage` event of the turn.
+    const fn note_usage(&mut self, prompt: u64, completion: u64) {
+        self.prompt_tokens = self.prompt_tokens.saturating_add(prompt);
+        self.completion_tokens = self.completion_tokens.saturating_add(completion);
+    }
+
+    /// Adds reasoning tokens the server reported, leaving the field absent when nothing was reported.
+    fn note_reasoning(&mut self, reported: u64) {
+        self.reasoning_tokens = Some(self.reasoning_tokens.unwrap_or(0).saturating_add(reported));
+    }
+
+    /// Builds the `TurnStats` event of the turn: the mean of the present `ttft_ms` values rounded down, absent when
+    /// none is present, and the rate `completion_tokens * 1000 / inference_ms` rounded down, absent when
+    /// `inference_ms` is zero.
+    fn event(&self, turn: TurnId, elapsed_ms: u64) -> EventKind {
+        let mean_ttft_ms = {
+            let present: Vec<u64> = self.ttft_ms.iter().filter_map(|value| *value).collect();
+            let count = u64::try_from(present.len()).unwrap_or(u64::MAX);
+            let total: u64 = present.iter().copied().fold(0, u64::saturating_add);
+            (count > 0).then(|| total.checked_div(count).unwrap_or(0))
+        };
+        let tokens_per_second_milli = (self.inference_ms > 0)
+            .then(|| {
+                self.completion_tokens
+                    .saturating_mul(1000)
+                    .checked_div(self.inference_ms)
+            })
+            .flatten();
+        EventKind::TurnStats {
+            turn,
+            elapsed_ms,
+            inference_ms: self.inference_ms,
+            tools_ms: self.tools_ms,
+            steps: self.steps,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            reasoning_tokens: self.reasoning_tokens,
+            ttft_ms: self.ttft_ms.clone(),
+            mean_ttft_ms,
+            tokens_per_second_milli,
+        }
+    }
+}
+
 /// What changes during one turn.
 struct TurnRun {
     turn: TurnId,
@@ -310,6 +392,12 @@ struct TurnRun {
     /// Whether the retry reminder of `agent-sessions/session#FR-16` was already sent since the last
     /// non-empty response.
     empty_retry: bool,
+    /// Characters of reasoning fragments emitted as `ReasoningDelta` during the turn, against the ceiling of the
+    /// profile (`agent-sessions/session#FR-21`).
+    reasoning_emitted: u64,
+    /// Statistics of the turn, emitted as one `TurnStats` event before `TurnEnded`
+    /// (`agent-sessions/session#FR-22`). Distinct from `steps`, which limits the iterations of the loop.
+    stats: Stats,
     backoff: Backoff,
 }
 
@@ -384,6 +472,23 @@ impl<'red> Masker<'red> {
                 == self.redactor.redact(&self.pending)
         })
     }
+}
+
+/// Emits one masked reasoning fragment as a `ReasoningDelta`, under the per-turn ceiling of the profile
+/// (`agent-sessions/session#FR-21`): the text beyond the remaining bound is truncated without cutting a character,
+/// and once the bound is spent the later fragments are omitted. A `None` or a zero `cap` emits nothing.
+fn emit_reasoning(emitter: &Emitter, turn: TurnId, cap: Option<u64>, sent: &mut u64, masked: &str) {
+    let Some(cap) = cap else {
+        return;
+    };
+    let remaining = cap.saturating_sub(*sent);
+    let take = usize::try_from(remaining).unwrap_or(usize::MAX);
+    let text: String = masked.chars().take(take).collect();
+    if text.is_empty() {
+        return;
+    }
+    *sent = sent.saturating_add(chars_of(&text));
+    emitter.emit(EventKind::ReasoningDelta { turn, text });
 }
 
 /// Size of the session in tokens, from the usage the provider reports and from local estimates.
@@ -740,13 +845,17 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     /// drained: when it is true, the turn ends `Valid` with the masked content of that iteration's assistant message,
     /// without a further request (`agent-sessions/delegation#FR-15`). A cancellation during the tools takes precedence and
     /// ends the turn `Cancelled`. The condition is never checked before the first request, nor on a response without tool
-    /// call, which ends the turn anyway.
+    /// call, which ends the turn anyway. A single `TurnStats` event reporting the measures of the turn is emitted
+    /// immediately before `TurnEnded`, whatever the outcome (`agent-sessions/session#FR-22`).
     ///
     /// # Errors
     ///
     /// Returns [`crate::SessionError::TurnActive`] when a turn is already active for the session, in which case nothing is
     /// modified, [`crate::SessionError::TurnLock`] when the turn gate of the host fails for a reason of its own, and
-    /// [`crate::SessionError::Store`] when the save at the end of the turn fails: the turn is then over.
+    /// [`crate::SessionError::Store`] when the save at the end of the turn fails: the turn is then over. An error of the
+    /// loop itself, such as [`crate::SessionError::PendingToolCall`] when a user message is refused while a tool call waits
+    /// for its result, is returned too, after a single `TurnStats` and a failed `TurnEnded` with an empty response, with no
+    /// signal and no save.
     pub async fn run_turn_until(
         &mut self,
         text: &str,
@@ -770,10 +879,21 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             calls: 0,
             rhai_errors: 0,
             empty_retry: false,
+            reasoning_emitted: 0,
+            stats: Stats::default(),
             backoff: Backoff::new(),
         };
         self.emitter.emit(EventKind::TurnStarted { turn });
-        let finish = self.drive(&mut run, text, stop).await?;
+        let finish = match self.drive(&mut run, text, stop).await {
+            Ok(finish) => finish,
+            // A failure of the loop after `TurnStarted` finalizes the turn as it is prescribed: the statistics,
+            // then the failure, with no signal and no save, and the error itself is returned.
+            Err(error) => {
+                drop(permit);
+                self.fail_after_started(&run, turn);
+                return Err(error);
+            }
+        };
         // The last reading of the lease-loss signal, just before the save: cancelled, the save is omitted and the
         // turn ends as a cancellation even though the answer was complete (`agent-sessions/session#FR-17`).
         let lease_lost = lost.is_cancelled();
@@ -793,6 +913,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             saved = self.store.save(&self.state).await;
         }
         drop(permit);
+        // The statistics of the turn, emitted once immediately before `TurnEnded`, whatever the outcome, including a
+        // lost lease (`agent-sessions/session#FR-22`).
+        self.emitter.emit(self.turn_stats_event(&run, turn));
         self.emitter.emit(EventKind::TurnEnded {
             turn,
             outcome,
@@ -804,6 +927,28 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             response,
             calls: run.calls,
         })
+    }
+
+    /// The `TurnStats` event of the turn, measured from its start to now (`agent-sessions/session#FR-22`).
+    fn turn_stats_event(&self, run: &TurnRun, turn: TurnId) -> EventKind {
+        let elapsed_ms = self
+            .config
+            .clock
+            .now()
+            .as_millis()
+            .saturating_sub(run.started.as_millis());
+        run.stats.event(turn, elapsed_ms)
+    }
+
+    /// Finalizes a turn whose loop failed after `TurnStarted`: one `TurnStats`, then `TurnEnded` as a failure with an
+    /// empty response, with no signal and no save (`agent-sessions/session#FR-22`).
+    fn fail_after_started(&self, run: &TurnRun, turn: TurnId) {
+        self.emitter.emit(self.turn_stats_event(run, turn));
+        self.emitter.emit(EventKind::TurnEnded {
+            turn,
+            outcome: Outcome::Failed,
+            response: String::new(),
+        });
     }
 
     /// Records the quality signals of the turn.
@@ -913,6 +1058,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
 
     /// Compacts the history and opens a new segment. `Some` when the turn must stop.
     async fn compact(&mut self, run: &TurnRun) -> Option<Finish> {
+        let before = self.tokens.session();
         let compacted = run
             .cancel
             .guard(self.strategy.compact(self.state.history(), None))
@@ -932,6 +1078,10 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                 ));
                 let tokens = self.tokens.estimate(chars);
                 self.tokens.compacted(tokens);
+                self.emitter.emit(EventKind::ContextCompacted {
+                    before,
+                    after: self.tokens.session(),
+                });
                 None
             }
         }
@@ -975,11 +1125,21 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             }
             let (request, estimated) = self.build_request();
             run.calls = run.calls.saturating_add(1);
-            let error = match self.attempt(run, request).await {
+            let attempt_started = self.config.clock.now();
+            let outcome = self.attempt(run, request).await;
+            let attempt_ms = self
+                .config
+                .clock
+                .now()
+                .as_millis()
+                .saturating_sub(attempt_started.as_millis());
+            run.stats.note_attempt(attempt_ms);
+            let error = match outcome {
                 Attempt::Cancelled => return Inference::End(Finish::cancelled()),
                 Attempt::Response(response) => {
                     run.backoff.reset();
-                    self.record_usage(&response, estimated);
+                    self.record_usage(run, &response, estimated);
+                    self.emit_context_usage();
                     return Inference::Response(response);
                 }
                 Attempt::Error(error) => error,
@@ -1009,16 +1169,41 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         }
     }
 
-    /// One call to the model, streaming its text as masked fragments.
-    async fn attempt(&self, run: &TurnRun, request: InferenceRequest) -> Attempt {
+    /// One call to the model, streaming its typed fragments: the text as masked `TextDelta`s, and the reasoning as
+    /// `ReasoningDelta`s when the profile asks for them, under its per-turn ceiling
+    /// (`agent-sessions/session#FR-21`). The history and the replay are left untouched.
+    async fn attempt(&self, run: &mut TurnRun, request: InferenceRequest) -> Attempt {
         let mut masker = Masker::new(&self.config.redactor);
+        let reasoning_config = self.profile.reasoning_events();
+        let mut reasoning_masker = reasoning_config.map(|_| Masker::new(&self.config.redactor));
+        let cap = reasoning_config.map(ReasoningEventsConfig::cap_chars);
+        let sent = &mut run.reasoning_emitted;
         let (emitter, turn) = (&self.emitter, run.turn);
-        let call = self.provider.stream(request, |fragment: &str| {
-            if let Some(text) = masker.push(fragment) {
-                emitter.emit(EventKind::TextDelta { turn, text });
-            }
-        });
+        let clock = Arc::clone(&self.config.clock);
+        let call_started = clock.now();
+        // Time to first text of the attempt: the first raw `Text` fragment, even when the masking holds it back
+        // (`agent-sessions/session#FR-22`).
+        let mut ttft: Option<u64> = None;
+        let call = self
+            .provider
+            .stream_events(request, |fragment: InferenceFragment| match fragment {
+                InferenceFragment::Text(text) => {
+                    if ttft.is_none() {
+                        let now = clock.now().as_millis().saturating_sub(call_started.as_millis());
+                        ttft = Some(now);
+                    }
+                    if let Some(text) = masker.push(&text) {
+                        emitter.emit(EventKind::TextDelta { turn, text });
+                    }
+                }
+                InferenceFragment::Reasoning(text) => {
+                    if let Some(masked) = reasoning_masker.as_mut().and_then(|held| held.push(&text)) {
+                        emit_reasoning(emitter, turn, cap, sent, &masked);
+                    }
+                }
+            });
         let Some(result) = run.cancel.guard(call).await else {
+            run.stats.note_ttft(ttft);
             return Attempt::Cancelled;
         };
         match result {
@@ -1026,9 +1211,16 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                 if let Some(text) = masker.finish() {
                     emitter.emit(EventKind::TextDelta { turn, text });
                 }
+                if let Some(masked) = reasoning_masker.as_mut().and_then(Masker::finish) {
+                    emit_reasoning(emitter, turn, cap, sent, &masked);
+                }
+                run.stats.note_ttft(ttft);
                 Attempt::Response(response)
             }
-            Err(error) => Attempt::Error(error),
+            Err(error) => {
+                run.stats.note_ttft(ttft);
+                Attempt::Error(error)
+            }
         }
     }
 
@@ -1046,8 +1238,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         }
     }
 
-    /// Updates the token accounting with the usage of a response, reported or estimated.
-    fn record_usage(&mut self, response: &InferenceResponse, estimated_prompt: u64) {
+    /// Updates the token accounting with the usage of a response, reported or estimated, and accumulates the values
+    /// of the `TokenUsage` event it emits, plus the reasoning tokens the server reported (`agent-sessions/session#FR-22`).
+    fn record_usage(&mut self, run: &mut TurnRun, response: &InferenceResponse, estimated_prompt: u64) {
         self.tokens
             .record(&self.agent, response.usage(), estimated_prompt);
         let (answer, reasoning) = match response.message() {
@@ -1068,12 +1261,28 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             |reported| (reported.prompt(), reported.completion()),
         );
         self.emitter.emit(EventKind::TokenUsage { prompt, completion });
+        run.stats.note_usage(prompt, completion);
+        if let Some(reported) = response.usage().and_then(|usage| usage.reasoning()) {
+            run.stats.note_reasoning(reported);
+        }
         let reasoning_tokens = response
             .usage()
             .and_then(|reported| reported.reasoning())
             .unwrap_or_else(|| self.tokens.estimate(reasoning));
         self.state
             .add_tokens(TokenCounters::new(prompt, completion, reasoning_tokens));
+    }
+
+    /// Emits `ContextUsage` with the current size of the session, the context size of the profile, and whether the size
+    /// rests on a local estimate (`agent-sessions/context-window#FR-12`). Emitted after a successful response, once the
+    /// usage has been recorded, so `used` reads the tracker after `record_usage`.
+    fn emit_context_usage(&self) {
+        let estimated = self.tokens.tracker.as_ref().is_some_and(UsageTracker::estimated);
+        self.emitter.emit(EventKind::ContextUsage {
+            used: self.tokens.session(),
+            max: self.profile.context_size(),
+            estimated,
+        });
     }
 
     /// Masks a response of the model before it enters the history.
@@ -1183,7 +1392,19 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                     cancelled: true,
                 }
             } else {
-                self.execute(run, masked.name(), call.arguments()).await
+                // The wall time of the call, measured once around it: nested calls, such as an MCP call inside a
+                // native tool, stay inside this duration and are never counted twice
+                // (`agent-sessions/session#FR-22`).
+                let tool_started = self.config.clock.now();
+                let output = self.execute(run, masked.name(), call.arguments()).await;
+                run.stats.add_tools_ms(
+                    self.config
+                        .clock
+                        .now()
+                        .as_millis()
+                        .saturating_sub(tool_started.as_millis()),
+                );
+                output
             };
             cancelled = cancelled || output.cancelled;
             self.apply_session_edits();
@@ -1277,7 +1498,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
 
 #[cfg(test)]
 mod tests {
-    use std::collections::{BTreeMap, HashSet};
+    use std::collections::{BTreeMap, HashSet, VecDeque};
     use std::pin::Pin;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -1291,8 +1512,8 @@ mod tests {
     };
     use super::{message_chars, messages_chars, without_instant};
     use crate::agents::{
-        ErrorClass, FinishReason, InferenceError, InferenceProvider, InferenceRequest, InferenceResponse,
-        ModelProfile, ReportedUsage, ScriptedProvider,
+        ErrorClass, FinishReason, InferenceError, InferenceFragment, InferenceProvider, InferenceRequest,
+        InferenceResponse, ModelProfile, ReportedUsage, ScriptedProvider,
     };
     use crate::clock::{ManualClock, Timestamp};
     use crate::context::{
@@ -1369,10 +1590,13 @@ mod tests {
         }
     }
 
-    /// A summarizer that answers a fixed summary, or fails.
+    /// A summarizer that answers a fixed summary, or fails, advancing the shared clock by `delay` per call so the
+    /// statistics of a turn can tell its time from the time of the main runner.
     struct FixedSummarizer {
         fails: bool,
         calls: Arc<AtomicUsize>,
+        clock: Arc<ManualClock>,
+        delay: Duration,
     }
 
     impl Summarizer for FixedSummarizer {
@@ -1382,11 +1606,28 @@ mod tests {
             _digest: Option<&Digest>,
         ) -> impl Future<Output = ContextResult<String>> + Send {
             let _before = self.calls.fetch_add(1, Ordering::SeqCst);
+            self.clock.advance(self.delay);
             std::future::ready(if self.fails {
                 Err(ContextError::Summarizer("down".to_owned()))
             } else {
                 Ok("the summary".to_owned())
             })
+        }
+    }
+
+    /// A summarizer that never answers, and tells when it was called, for the cancellation of a compaction.
+    struct HangingSummarizer {
+        called: Arc<Notify>,
+    }
+
+    impl Summarizer for HangingSummarizer {
+        fn summarize(
+            &self,
+            _transcript: &str,
+            _digest: Option<&Digest>,
+        ) -> impl Future<Output = ContextResult<String>> + Send {
+            self.called.notify_one();
+            std::future::pending()
         }
     }
 
@@ -1400,6 +1641,67 @@ mod tests {
         fn complete(&self, _request: InferenceRequest) -> impl Future<Output = Reply> + Send {
             self.signal.cancel();
             std::future::ready(say("done"))
+        }
+    }
+
+    /// A provider that implements only `complete`, to exercise the aggregated fallback of the typed stream.
+    struct CompleteReasoned;
+
+    impl InferenceProvider for CompleteReasoned {
+        fn complete(&self, _request: InferenceRequest) -> impl Future<Output = Reply> + Send {
+            std::future::ready(Ok(InferenceResponse::new(
+                Message::assistant("Bonjour", Some(Reasoning::new("m1", "penser")), Vec::new()),
+                None,
+            )))
+        }
+    }
+
+    /// A provider that streams a reasoning fragment and then fails on its first call, and answers on the second one:
+    /// the characters of the failed attempt must still count against the reasoning ceiling of the turn.
+    struct ReasoningThenFails {
+        calls: AtomicUsize,
+    }
+
+    impl ReasoningThenFails {
+        fn new() -> Self {
+            Self {
+                calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn reply(call: usize) -> Reply {
+            if call == 0 {
+                Err(InferenceError::new(
+                    ErrorClass::Transient,
+                    "upstream exploded".to_owned(),
+                ))
+            } else {
+                Ok(InferenceResponse::new(
+                    Message::assistant("fin", Some(Reasoning::new("m1", "defgh")), Vec::new()),
+                    None,
+                ))
+            }
+        }
+    }
+
+    impl InferenceProvider for ReasoningThenFails {
+        fn complete(&self, _request: InferenceRequest) -> impl Future<Output = Reply> + Send {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Self::reply(call))
+        }
+
+        fn stream_events<F>(
+            &self,
+            _request: InferenceRequest,
+            mut fragments: F,
+        ) -> impl Future<Output = Reply> + Send
+        where
+            F: FnMut(InferenceFragment) + Send,
+        {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let reasoning = if call == 0 { "abc" } else { "defgh" };
+            fragments(InferenceFragment::Reasoning(reasoning.to_owned()));
+            std::future::ready(Self::reply(call))
         }
     }
 
@@ -1547,9 +1849,15 @@ mod tests {
         replay: ReplayMode,
         summarizer_fails: bool,
         summarizer_calls: Arc<AtomicUsize>,
+        /// The delay the summarizer advances the shared clock by per call, for the statistics Scenario.
+        summarizer_delay: Duration,
         turn_lock: Option<Arc<dyn TurnLock>>,
+        /// The ceiling of the reasoning events given to the profile, in characters; `None` leaves them disabled.
+        reasoning_cap: Option<u64>,
         /// The segment context given to `TurnRunner::new`: the one a restored session is relaunched with.
         context: SegmentContext,
+        /// The context size given to the profile, read back by the `ContextUsage` gauge of the turn loop.
+        profile_context: u64,
     }
 
     impl Options {
@@ -1566,8 +1874,11 @@ mod tests {
                 replay: ReplayMode::None,
                 summarizer_fails: false,
                 summarizer_calls: Arc::new(AtomicUsize::new(0)),
+                summarizer_delay: Duration::ZERO,
                 turn_lock: None,
+                reasoning_cap: None,
                 context: segment_context(),
+                profile_context: 100_000,
             }
         }
     }
@@ -1602,15 +1913,27 @@ mod tests {
         )
     }
 
+    /// The segment context of the gauge Scenario: a system prompt of 314 characters, so that the request of the new
+    /// segment after a compaction holds 451 characters, 181 tokens, 200 with the margin of the tracker.
+    fn gauge_context() -> SegmentContext {
+        SegmentContext::new(
+            "x".repeat(314),
+            vec![json!({"name": "rhai_pad", "parameters": {"type": "object"}})],
+            ModelSnapshot::new("model", ReplayMode::None),
+        )
+    }
+
     fn assemble<P: InferenceProvider>(provider: P, options: Options) -> Rig<P> {
         let sink = Arc::new(RecordingSink::new());
         let store = Arc::new(InMemoryStore::new());
         let root = CancelHandle::new();
-        let profile = ModelProfile::new("profile-a".to_owned(), "prov".to_owned(), "model".to_owned())
-            .with_context_size(100_000)
-            .with_replay(options.replay)
-            .resolve(None)
-            .expect("the profile resolves");
+        let mut profile = ModelProfile::new("profile-a".to_owned(), "prov".to_owned(), "model".to_owned())
+            .with_context_size(options.profile_context)
+            .with_replay(options.replay);
+        if let Some(cap) = options.reasoning_cap {
+            profile = profile.with_reasoning_events(cap);
+        }
+        let profile = profile.resolve(None).expect("the profile resolves");
         let clock = Arc::clone(&options.clock);
         let events = Arc::clone(&sink);
         let mut config = TurnConfig::new(clock, options.redactor, events, root.clone(), options.budget);
@@ -1627,6 +1950,8 @@ mod tests {
             FixedSummarizer {
                 fails: options.summarizer_fails,
                 calls: options.summarizer_calls,
+                clock: Arc::clone(&options.clock),
+                delay: options.summarizer_delay,
             },
             ReplayMode::None,
         );
@@ -1656,6 +1981,32 @@ mod tests {
             return None;
         };
         Some((*prompt, *completion))
+    }
+
+    /// The `(used, max, estimated)` of every `ContextUsage` of the recorded events, in emission order.
+    fn context_usages(parts: &Parts) -> Vec<(u64, u64, bool)> {
+        kinds(parts)
+            .into_iter()
+            .filter_map(|kind| {
+                let EventKind::ContextUsage { used, max, estimated } = kind else {
+                    return None;
+                };
+                Some((used, max, estimated))
+            })
+            .collect()
+    }
+
+    /// The `(before, after)` of every `ContextCompacted` of the recorded events, in emission order.
+    fn context_compacteds(parts: &Parts) -> Vec<(u64, u64)> {
+        kinds(parts)
+            .into_iter()
+            .filter_map(|kind| {
+                let EventKind::ContextCompacted { before, after } = kind else {
+                    return None;
+                };
+                Some((before, after))
+            })
+            .collect()
     }
 
     fn retry_delay(kind: &EventKind) -> Option<u64> {
@@ -1698,6 +2049,33 @@ mod tests {
 
     fn deltas(parts: &Parts) -> Vec<String> {
         kinds(parts).into_iter().filter_map(delta_text).collect()
+    }
+
+    fn reasoning_deltas(parts: &Parts) -> Vec<String> {
+        kinds(parts)
+            .into_iter()
+            .filter_map(|kind| {
+                let EventKind::ReasoningDelta { text, .. } = kind else {
+                    return None;
+                };
+                Some(text)
+            })
+            .collect()
+    }
+
+    /// The reasoning texts of the assistant messages the history kept.
+    fn kept_reasonings(
+        runner: &TurnRunner<impl InferenceProvider, Strategy, Arc<InMemoryStore>>,
+    ) -> Vec<String> {
+        roles(runner)
+            .iter()
+            .filter_map(|message| {
+                let Message::Assistant { reasoning, .. } = message else {
+                    return None;
+                };
+                reasoning.as_ref().map(|thought| thought.text().to_owned())
+            })
+            .collect()
     }
 
     async fn run(
@@ -2120,6 +2498,223 @@ mod tests {
         );
     }
 
+    // Scenario: la jauge suit les usages et la compaction
+    #[tokio::test]
+    async fn the_gauge_follows_the_usages_and_the_compaction() {
+        let reported = Ok(InferenceResponse::new(
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall::new("c1", RHAI_PAD_TOOL, json!({"script": "1"}))],
+            ),
+            Some(ReportedUsage::new(889, 10)),
+        ));
+        let provider = Arc::new(ScriptedProvider::new(vec![reported, say("two")]));
+        let options = Options {
+            profile_context: 1000,
+            budget: Budget::new(1000, 50, 100, 100),
+            context: gauge_context(),
+            ..Options::named("t-gauge")
+        };
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options);
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert_eq!(output.response(), "two", "the second response ends the turn");
+        assert_eq!(
+            context_usages(&parts),
+            [(889, 1000, false), (200, 1000, true)],
+            "the first usage is the trusted report of the first response, the second the estimate of the second, after the compaction"
+        );
+        assert_eq!(
+            context_compacteds(&parts),
+            [(900, 200)],
+            "the compaction of the second iteration goes from 900 to 200 tokens"
+        );
+        let compacted = kinds(&parts)
+            .into_iter()
+            .find(|kind| matches!(kind, EventKind::ContextCompacted { .. }))
+            .expect("ContextCompacted is emitted");
+        assert_eq!(
+            serde_json::to_value(&compacted).expect("the event serializes"),
+            json!({"ContextCompacted": {"before": 900, "after": 200}}),
+            "the event carries the two counts and nothing else, no content of the session"
+        );
+    }
+
+    // Scenario: la jauge suit les usages et la compaction (le débordement force la compaction)
+    #[tokio::test]
+    async fn the_gauge_follows_a_compaction_forced_by_an_overflow() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            fail(ErrorClass::ContextOverflow, "too long"),
+            say("fits now"),
+        ]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-gauge-overflow"));
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "the retry after the compaction succeeds"
+        );
+        assert_eq!(
+            context_compacteds(&parts),
+            [(32, 66)],
+            "the compaction of the overflow goes from the seeded session to the estimate of the new segment"
+        );
+        assert_eq!(
+            context_usages(&parts),
+            [(66, 100_000, true)],
+            "only the successful response emits a ContextUsage, on the estimate"
+        );
+    }
+
+    // Scenario: la jauge suit les usages et la compaction (un échec n'émet rien)
+    #[tokio::test]
+    async fn a_failed_attempt_emits_no_context_event() {
+        let provider = Arc::new(ScriptedProvider::new(vec![fail(
+            ErrorClass::Permanent,
+            "bad request",
+        )]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-gauge-failed"));
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(
+            output.outcome(),
+            Outcome::Failed,
+            "the permanent error fails the turn"
+        );
+        assert!(
+            context_usages(&parts).is_empty(),
+            "a failed attempt emits no ContextUsage"
+        );
+        assert!(
+            context_compacteds(&parts).is_empty(),
+            "no compaction happened, so no ContextCompacted"
+        );
+    }
+
+    // Scenario: la jauge suit les usages et la compaction (une annulation n'émet rien)
+    #[tokio::test]
+    async fn a_cancelled_attempt_emits_no_context_usage() {
+        let called = Arc::new(Notify::new());
+        let hanging = Hanging {
+            called: Arc::clone(&called),
+        };
+        let (mut runner, parts) = assemble(hanging, Options::named("t-gauge-cancelled"));
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        let (output, ()) = tokio::join!(runner.run_turn("hello", &cancel), async move {
+            called.notified().await;
+            trigger.cancel();
+        });
+        assert_eq!(
+            output.expect("turn").outcome(),
+            Outcome::Cancelled,
+            "the call is abandoned"
+        );
+        assert!(
+            context_usages(&parts).is_empty(),
+            "a cancelled attempt emits no ContextUsage"
+        );
+    }
+
+    // Scenario: la jauge suit les usages et la compaction (une compaction échouée n'émet rien)
+    #[tokio::test]
+    async fn a_failed_compaction_emits_no_context_event() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            fail(ErrorClass::ContextOverflow, "too long"),
+            say("never"),
+        ]));
+        let options = Options {
+            summarizer_fails: true,
+            ..Options::named("t-gauge-summary-fails")
+        };
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options);
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(
+            output.outcome(),
+            Outcome::Failed,
+            "the failed compaction fails the turn"
+        );
+        assert!(
+            context_compacteds(&parts).is_empty(),
+            "a failed compaction emits no ContextCompacted"
+        );
+        assert!(
+            context_usages(&parts).is_empty(),
+            "no response succeeded, so no ContextUsage"
+        );
+    }
+
+    // Scenario: la jauge suit les usages et la compaction (une compaction annulée n'émet rien)
+    #[tokio::test]
+    async fn a_cancelled_compaction_emits_no_context_event() {
+        let called = Arc::new(Notify::new());
+        let sink = Arc::new(RecordingSink::new());
+        let store = Arc::new(InMemoryStore::new());
+        let root = CancelHandle::new();
+        let options = Options {
+            budget: Budget::new(1000, 50, 100, 100),
+            ..Options::named("t-gauge-cancel-compaction")
+        };
+        let mut state = new_state("t-gauge-cancel-compaction");
+        for index in 0..4 {
+            state.push_message(
+                Message::user(format!("question {index} {}", "x".repeat(400))),
+                Timestamp::from_millis(1),
+            );
+            state.push_message(
+                Message::assistant("a".repeat(400), None, Vec::new()),
+                Timestamp::from_millis(1),
+            );
+        }
+        let profile = ModelProfile::new("profile-a".to_owned(), "prov".to_owned(), "model".to_owned())
+            .with_context_size(100_000)
+            .resolve(None)
+            .expect("the profile resolves");
+        let clock = Arc::clone(&options.clock);
+        let events = Arc::clone(&sink);
+        let config = TurnConfig::new(clock, Redactor::new(), events, root.clone(), options.budget);
+        let strategy = DefaultStrategy::new(
+            HangingSummarizer {
+                called: Arc::clone(&called),
+            },
+            ReplayMode::None,
+        );
+        let mut runner = TurnRunner::new(
+            ScriptedProvider::new(vec![say("never")]),
+            strategy,
+            profile,
+            segment_context(),
+            Scratchpad::new(options.engine),
+            Arc::clone(&store),
+            state,
+            config,
+        );
+        let parts = Parts {
+            sink: Arc::clone(&sink),
+            store: Arc::clone(&store),
+            root: root.clone(),
+        };
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        let (output, ()) = tokio::join!(runner.run_turn("last question", &cancel), async move {
+            called.notified().await;
+            trigger.cancel();
+        });
+        assert_eq!(
+            output.expect("turn").outcome(),
+            Outcome::Cancelled,
+            "the compaction is abandoned"
+        );
+        assert!(
+            context_compacteds(&parts).is_empty(),
+            "a cancelled compaction emits no ContextCompacted"
+        );
+        assert!(
+            context_usages(&parts).is_empty(),
+            "no response succeeded, so no ContextUsage"
+        );
+    }
+
     // Scenario: compaction avant requête (message d'entrée trop gros)
     #[tokio::test]
     async fn oversized_input_is_refused_without_a_call() {
@@ -2323,6 +2918,8 @@ mod tests {
             FixedSummarizer {
                 fails: false,
                 calls: Arc::new(AtomicUsize::new(0)),
+                clock: Arc::clone(&options.clock),
+                delay: Duration::ZERO,
             },
             ReplayMode::None,
         );
@@ -5082,5 +5679,999 @@ mod tests {
             })
             .count();
         assert_eq!(marks, 1, "the history keeps the single restore mark");
+    }
+
+    // --- streamed reasoning (agent-sessions/session#FR-21, miryad-org/lymaille#48) ---------------------------------
+
+    // Scenario: le raisonnement en flux suit le profil sans changer le rejeu
+    #[tokio::test]
+    async fn streamed_reasoning_follows_the_profile_without_changing_the_replay() {
+        let first = Ok(InferenceResponse::new(
+            Message::assistant(
+                "",
+                Some(Reasoning::new("m1", "planifier")),
+                vec![ToolCall::new("c1", RHAI_PAD_TOOL, json!({"script": "1"}))],
+            ),
+            None,
+        ));
+        let second = Ok(InferenceResponse::new(
+            Message::assistant("Bonjour", Some(Reasoning::new("m1", "penser")), Vec::new()),
+            None,
+        ));
+        let provider = Arc::new(
+            ScriptedProvider::new(vec![first, second]).with_typed_fragments(vec![
+                vec![InferenceFragment::Reasoning("planifier".to_owned())],
+                vec![
+                    InferenceFragment::Reasoning("penser".to_owned()),
+                    InferenceFragment::Text("Bonjour".to_owned()),
+                ],
+            ]),
+        );
+        let mut options = Options::named("t-reasoning-replay");
+        options.replay = ReplayMode::AllTurns;
+        options.reasoning_cap = Some(1000);
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options);
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert_eq!(
+            reasoning_deltas(&parts),
+            ["planifier", "penser"],
+            "the reasoning fragments stream in emission order"
+        );
+        assert_eq!(deltas(&parts), ["Bonjour"], "the text fragments are unchanged");
+        assert_eq!(
+            kept_reasonings(&runner),
+            ["planifier", "penser"],
+            "the history keeps the full reasonings"
+        );
+        let requests = provider.requests();
+        let replayed = requests[1].reasoning();
+        assert!(
+            replayed
+                .iter()
+                .any(|thought| thought.as_ref().is_some_and(|kept| kept.text() == "planifier")),
+            "the replay follows AllTurns, got {replayed:?}"
+        );
+    }
+
+    // Scenario: le raisonnement en flux est désactivé sans configuration
+    #[tokio::test]
+    async fn streamed_reasoning_is_disabled_without_configuration() {
+        let provider = Arc::new(
+            ScriptedProvider::new(vec![Ok(InferenceResponse::new(
+                Message::assistant("Bonjour", Some(Reasoning::new("m1", "penser")), Vec::new()),
+                None,
+            ))])
+            .with_typed_fragments(vec![vec![
+                InferenceFragment::Reasoning("penser".to_owned()),
+                InferenceFragment::Text("Bonjour".to_owned()),
+            ]]),
+        );
+        let (mut runner, parts) = assemble(provider, Options::named("t-reasoning-off"));
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert!(
+            reasoning_deltas(&parts).is_empty(),
+            "no configuration emits no reasoning delta"
+        );
+        assert_eq!(deltas(&parts), ["Bonjour"], "the text delta is unchanged");
+        assert_eq!(
+            kept_reasonings(&runner),
+            ["penser"],
+            "the history keeps the reasoning"
+        );
+    }
+
+    // Scenario: le plafond de raisonnement est cumulé par tour
+    #[tokio::test]
+    async fn the_reasoning_ceiling_is_cumulated_per_turn() {
+        let first = Ok(InferenceResponse::new(
+            Message::assistant(
+                "",
+                Some(Reasoning::new("m1", "abc")),
+                vec![ToolCall::new("c1", RHAI_PAD_TOOL, json!({"script": "1"}))],
+            ),
+            None,
+        ));
+        let second = Ok(InferenceResponse::new(
+            Message::assistant("fin", Some(Reasoning::new("m1", "defgh")), Vec::new()),
+            None,
+        ));
+        let provider = Arc::new(
+            ScriptedProvider::new(vec![first, second]).with_typed_fragments(vec![
+                vec![InferenceFragment::Reasoning("abc".to_owned())],
+                vec![InferenceFragment::Reasoning("defgh".to_owned())],
+            ]),
+        );
+        let mut options = Options::named("t-reasoning-cap");
+        options.reasoning_cap = Some(4);
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let streamed = reasoning_deltas(&parts);
+        assert_eq!(
+            streamed,
+            ["abc", "d"],
+            "the ceiling truncates the second response without cutting a character"
+        );
+        let total: usize = streamed.iter().map(String::len).sum();
+        assert!(
+            total <= 4,
+            "the cumulative characters stay within the ceiling, got {total}"
+        );
+        assert_eq!(
+            kept_reasonings(&runner),
+            ["abc", "defgh"],
+            "the history keeps both reasonings whole"
+        );
+    }
+
+    // Scenario: le raisonnement en flux est masqué avant la borne
+    #[tokio::test]
+    async fn streamed_reasoning_is_masked_before_the_ceiling() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("secret-value")
+            .expect("the secret is declared");
+        let provider = Arc::new(
+            ScriptedProvider::new(vec![Ok(InferenceResponse::new(
+                Message::assistant("ok", None, Vec::new()),
+                None,
+            ))])
+            .with_typed_fragments(vec![vec![
+                InferenceFragment::Reasoning("secret-value".to_owned()),
+                InferenceFragment::Text("ok".to_owned()),
+            ]]),
+        );
+        let mut options = Options::named("t-reasoning-mask");
+        options.redactor = redactor;
+        options.reasoning_cap = Some(5);
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        // The whole fragment masks to `*redacted secret*` before the truncation to 5 characters; truncating
+        // first would emit `secre`, where the secret no longer matches.
+        assert_eq!(
+            reasoning_deltas(&parts),
+            ["*reda"],
+            "the masking precedes any truncation"
+        );
+        assert!(
+            !reasoning_deltas(&parts)
+                .iter()
+                .any(|text| text.contains("secret-value"))
+        );
+        assert_eq!(deltas(&parts), ["ok"], "the text delta is unchanged");
+    }
+
+    // Scenario: le repli complete émet le raisonnement final
+    #[tokio::test]
+    async fn the_complete_fallback_emits_the_final_reasoning() {
+        let mut options = Options::named("t-reasoning-fallback");
+        options.reasoning_cap = Some(1000);
+        let (mut runner, parts) = assemble(CompleteReasoned, options);
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert_eq!(
+            output.response(),
+            "Bonjour",
+            "the response is the answer of the model"
+        );
+        assert_eq!(
+            reasoning_deltas(&parts),
+            ["penser"],
+            "the final reasoning is emitted exactly once"
+        );
+        assert_eq!(deltas(&parts), ["Bonjour"], "the text is streamed");
+        let events = kinds(&parts);
+        let text_at = events
+            .iter()
+            .position(|kind| matches!(kind, EventKind::TextDelta { .. }));
+        let reasoning_at = events
+            .iter()
+            .position(|kind| matches!(kind, EventKind::ReasoningDelta { .. }));
+        assert!(
+            text_at
+                .zip(reasoning_at)
+                .is_some_and(|(text, reasoning)| text < reasoning),
+            "the text delta precedes the reasoning delta"
+        );
+    }
+
+    // Scenario: un plafond de raisonnement nul supprime les fragments
+    #[tokio::test]
+    async fn a_zero_reasoning_ceiling_drops_the_fragments() {
+        let provider = Arc::new(
+            ScriptedProvider::new(vec![Ok(InferenceResponse::new(
+                Message::assistant("ok", Some(Reasoning::new("m1", "penser")), Vec::new()),
+                None,
+            ))])
+            .with_typed_fragments(vec![vec![
+                InferenceFragment::Reasoning("penser".to_owned()),
+                InferenceFragment::Text("ok".to_owned()),
+            ]]),
+        );
+        let mut options = Options::named("t-reasoning-zero");
+        options.reasoning_cap = Some(0);
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert!(
+            reasoning_deltas(&parts).is_empty(),
+            "a zero ceiling emits no reasoning delta"
+        );
+        assert_eq!(deltas(&parts), ["ok"], "the text delta is unchanged");
+        assert_eq!(
+            kept_reasonings(&runner),
+            ["penser"],
+            "the history keeps the reasoning"
+        );
+    }
+
+    // Scenario: la troncature du raisonnement respecte les caractères
+    #[tokio::test]
+    async fn reasoning_truncation_respects_characters() {
+        let provider = Arc::new(
+            ScriptedProvider::new(vec![Ok(InferenceResponse::new(
+                Message::assistant("ok", Some(Reasoning::new("m1", "\u{e9}\u{e9}")), Vec::new()),
+                None,
+            ))])
+            .with_typed_fragments(vec![vec![InferenceFragment::Reasoning(
+                "\u{e9}\u{e9}".to_owned(),
+            )]]),
+        );
+        let mut options = Options::named("t-reasoning-multibyte");
+        options.reasoning_cap = Some(1);
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert_eq!(
+            reasoning_deltas(&parts),
+            ["\u{e9}"],
+            "the truncation cuts characters, not bytes"
+        );
+        assert_eq!(
+            kept_reasonings(&runner),
+            ["\u{e9}\u{e9}"],
+            "the history keeps the whole reasoning"
+        );
+    }
+
+    // Scenario: un secret coupé entre deux fragments de raisonnement est masqué
+    #[tokio::test]
+    async fn a_secret_cut_between_reasoning_fragments_is_masked() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("secret-value")
+            .expect("the secret is declared");
+        let provider = Arc::new(
+            ScriptedProvider::new(vec![Ok(InferenceResponse::new(
+                Message::assistant("ok", None, Vec::new()),
+                None,
+            ))])
+            .with_typed_fragments(vec![vec![
+                InferenceFragment::Reasoning("sec".to_owned()),
+                InferenceFragment::Reasoning("ret-value".to_owned()),
+            ]]),
+        );
+        let mut options = Options::named("t-reasoning-cut-secret");
+        options.redactor = redactor;
+        options.reasoning_cap = Some(1000);
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let streamed = reasoning_deltas(&parts);
+        assert_eq!(
+            streamed,
+            ["*redacted secret*"],
+            "the mask is emitted once the cut secret completes, and the raw fragments never leave"
+        );
+        assert!(
+            !streamed
+                .iter()
+                .any(|text| text.contains("secret-value") || text.contains("ret-value")),
+            "no piece shows the secret, got {streamed:?}"
+        );
+    }
+
+    // Scenario: les reports du texte et du raisonnement sont indépendants
+    #[tokio::test]
+    async fn text_and_reasoning_reports_are_independent() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("secret-value")
+            .expect("the first secret is declared");
+        redactor
+            .add_secret("abcdef")
+            .expect("the second secret is declared");
+        let provider = Arc::new(
+            ScriptedProvider::new(vec![Ok(InferenceResponse::new(
+                Message::assistant("ok", None, Vec::new()),
+                None,
+            ))])
+            .with_typed_fragments(vec![vec![
+                InferenceFragment::Reasoning("sec".to_owned()),
+                InferenceFragment::Text("abc".to_owned()),
+                InferenceFragment::Reasoning("ret-value".to_owned()),
+                InferenceFragment::Text("def".to_owned()),
+            ]]),
+        );
+        let mut options = Options::named("t-reasoning-independent");
+        options.redactor = redactor;
+        options.reasoning_cap = Some(1000);
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert_eq!(
+            reasoning_deltas(&parts),
+            ["*redacted secret*"],
+            "the reasoning masker hides its own secret alone"
+        );
+        assert_eq!(
+            deltas(&parts),
+            ["*redacted secret*"],
+            "the text masker hides its own secret alone"
+        );
+    }
+
+    // Scenario: le plafond du raisonnement inclut les réessais
+    #[tokio::test(start_paused = true)]
+    async fn the_reasoning_ceiling_includes_the_retries() {
+        let provider = Arc::new(ReasoningThenFails::new());
+        let mut options = Options::named("t-reasoning-retry");
+        options.reasoning_cap = Some(4);
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the retry succeeds");
+        let streamed = reasoning_deltas(&parts);
+        assert_eq!(
+            streamed,
+            ["abc", "d"],
+            "the characters of the failed attempt count against the ceiling"
+        );
+        let total: usize = streamed.iter().map(|text| text.chars().count()).sum();
+        assert!(
+            total <= 4,
+            "the cumulative characters stay within the ceiling, got {total}"
+        );
+    }
+
+    // --- statistiques ------------------------------------------------------------------------------------------
+
+    /// One scripted call of `Timed`: the clock advances at the instants scripted for each fragment, then by
+    /// `tail_ms`, and the call answers with `reply`.
+    struct TimedStep {
+        /// (advance in ms, fragment) pairs, emitted in order, each after its advance.
+        fragments: Vec<(u64, InferenceFragment)>,
+        /// Milliseconds the clock advances after the fragments, before the answer.
+        tail_ms: u64,
+        /// The answer of the call.
+        reply: Reply,
+    }
+
+    /// A provider that advances the manual clock at the instants scripted for each call, so the statistics of a turn
+    /// get exact durations on a manual clock (`agent-sessions/session#FR-22`).
+    struct Timed {
+        clock: Arc<ManualClock>,
+        script: Mutex<VecDeque<TimedStep>>,
+    }
+
+    impl Timed {
+        fn new(clock: Arc<ManualClock>, script: Vec<TimedStep>) -> Self {
+            Self {
+                clock,
+                script: Mutex::new(VecDeque::from(script)),
+            }
+        }
+
+        /// Takes the next scripted call, if the script still holds one.
+        fn take(&self) -> Option<TimedStep> {
+            self.script
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+        }
+
+        /// Advances the clock at the instants scripted for the fragments, emits them, then advances by `tail_ms`.
+        fn play<F: FnMut(InferenceFragment)>(&self, step: &TimedStep, mut fragments: F) {
+            for (at_ms, fragment) in &step.fragments {
+                self.clock.advance(Duration::from_millis(*at_ms));
+                fragments(fragment.clone());
+            }
+            self.clock.advance(Duration::from_millis(step.tail_ms));
+        }
+    }
+
+    impl InferenceProvider for Timed {
+        fn complete(&self, _request: InferenceRequest) -> impl Future<Output = Reply> + Send {
+            match self.take() {
+                Some(step) => {
+                    self.clock.advance(Duration::from_millis(step.tail_ms));
+                    std::future::ready(step.reply)
+                }
+                None => std::future::ready(fail(ErrorClass::Permanent, "script exhausted")),
+            }
+        }
+
+        fn stream_events<F>(
+            &self,
+            _request: InferenceRequest,
+            fragments: F,
+        ) -> impl Future<Output = Reply> + Send
+        where
+            F: FnMut(InferenceFragment) + Send,
+        {
+            match self.take() {
+                Some(step) => {
+                    self.play(&step, fragments);
+                    std::future::ready(step.reply)
+                }
+                None => std::future::ready(fail(ErrorClass::Permanent, "script exhausted")),
+            }
+        }
+    }
+
+    /// A native tool that advances the manual clock by `by` when called, to give `tools_ms` an exact duration.
+    struct ToolTick {
+        name: &'static str,
+        clock: Arc<ManualClock>,
+        by: Duration,
+    }
+
+    impl NativeTool for ToolTick {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn definition(&self) -> Value {
+            json!({"name": self.name, "description": "a ticking test tool", "parameters": {"type": "object"}})
+        }
+
+        fn call<'call>(
+            &'call self,
+            _arguments: &'call Value,
+            _cancel: &'call CancelHandle,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'call>> {
+            self.clock.advance(self.by);
+            Box::pin(std::future::ready(Ok("tick".to_owned())))
+        }
+    }
+
+    /// The `TurnStats` of the recorded events, if the turn emitted one.
+    fn turn_stats(parts: &Parts) -> Option<EventKind> {
+        kinds(parts)
+            .into_iter()
+            .find(|kind| matches!(kind, EventKind::TurnStats { .. }))
+    }
+
+    /// The index of the `TurnStats` of the recorded events, for the order assertions.
+    fn turn_stats_at(parts: &Parts) -> Option<usize> {
+        kinds(parts)
+            .iter()
+            .position(|kind| matches!(kind, EventKind::TurnStats { .. }))
+    }
+
+    /// Asserts that the recorded events carry exactly one `TurnStats`, immediately before `TurnEnded`.
+    fn assert_single_stats_before_turn_ended(parts: &Parts) {
+        let events = kinds(parts);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|kind| matches!(kind, EventKind::TurnStats { .. }))
+                .count(),
+            1,
+            "exactly one TurnStats is emitted"
+        );
+        assert_eq!(
+            turn_stats_at(parts),
+            events
+                .iter()
+                .rposition(|kind| matches!(kind, EventKind::TurnEnded { .. }))
+                .map(|at| at.saturating_sub(1)),
+            "the TurnStats is emitted immediately before TurnEnded"
+        );
+    }
+
+    /// The provider of the measures Scenario: a first attempt whose first text arrives at 100 ms and answers a tool
+    /// call with the usage 100/20, then a second attempt without text and the usage 50/10.
+    fn measures_provider(clock: Arc<ManualClock>) -> Timed {
+        Timed::new(
+            clock,
+            vec![
+                TimedStep {
+                    fragments: vec![(100, InferenceFragment::Text("Bonjour".to_owned()))],
+                    tail_ms: 100,
+                    reply: Ok(InferenceResponse::new(
+                        Message::assistant("", None, vec![ToolCall::new("c1", "tick", json!({}))]),
+                        Some(ReportedUsage::new(100, 20)),
+                    )),
+                },
+                TimedStep {
+                    fragments: Vec::new(),
+                    tail_ms: 50,
+                    reply: Ok(InferenceResponse::new(
+                        Message::assistant("fini", None, Vec::new()),
+                        Some(ReportedUsage::new(50, 10)),
+                    )),
+                },
+            ],
+        )
+    }
+
+    // Scenario: TurnStats porte les mesures du tour
+    #[tokio::test]
+    async fn turn_stats_carry_the_measures_of_the_turn() {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let options = Options {
+            clock: Arc::clone(&clock),
+            ..Options::named("t-stats-measures")
+        };
+        let (mut runner, parts) = assemble(measures_provider(Arc::clone(&clock)), options);
+        let tool: Arc<dyn NativeTool> = Arc::new(ToolTick {
+            name: "tick",
+            clock: Arc::clone(&clock),
+            by: Duration::from_millis(50),
+        });
+        assert!(
+            runner.with_native_tool(tool).is_ok(),
+            "the ticking tool is registered"
+        );
+        let hook_clock = Arc::clone(&clock);
+        let _hook = runner.with_before_save(Arc::new(move |_state: &mut SessionState| {
+            hook_clock.advance(Duration::from_millis(50));
+        }));
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert_single_stats_before_turn_ended(&parts);
+        let Some(EventKind::TurnStats {
+            turn,
+            elapsed_ms,
+            inference_ms,
+            tools_ms,
+            steps,
+            prompt_tokens,
+            completion_tokens,
+            reasoning_tokens,
+            ttft_ms,
+            mean_ttft_ms,
+            tokens_per_second_milli,
+        }) = turn_stats(&parts)
+        else {
+            panic!("the turn emits its TurnStats");
+        };
+        assert_eq!(turn, TurnId::new(1), "the stats carry the turn");
+        assert_eq!(elapsed_ms, 350, "elapsed_ms is the duration of the turn");
+        assert_eq!(
+            inference_ms, 250,
+            "inference_ms sums the two attempts of the main runner"
+        );
+        assert_eq!(tools_ms, 50, "tools_ms is the wall time of the tool call");
+        assert_eq!(steps, 2, "steps counts the two attempts");
+        assert_eq!(
+            prompt_tokens, 150,
+            "prompt_tokens accumulates the TokenUsage events of the turn"
+        );
+        assert_eq!(
+            completion_tokens, 30,
+            "completion_tokens accumulates the TokenUsage events of the turn"
+        );
+        assert_eq!(reasoning_tokens, None, "no reasoning was reported by the server");
+        assert_eq!(
+            ttft_ms,
+            vec![Some(100), None],
+            "one entry per attempt, None without a text fragment"
+        );
+        assert_eq!(
+            mean_ttft_ms,
+            Some(100),
+            "the mean of the present values, rounded down"
+        );
+        assert_eq!(
+            tokens_per_second_milli,
+            Some(120),
+            "30 completion tokens over 250 ms of inference"
+        );
+    }
+
+    // Scenario: TurnStats est aussi émis sur annulation
+    #[tokio::test(start_paused = true)]
+    async fn turn_stats_is_emitted_on_cancellation() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            fail(ErrorClass::Transient, "x"),
+            fail(ErrorClass::Transient, "x"),
+        ]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-stats-cancel"));
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        let (output, ()) = tokio::join!(runner.run_turn("hello", &cancel), async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            trigger.cancel();
+        });
+        let output = output.expect("a cancelled turn is not an error");
+        assert_eq!(
+            output.outcome(),
+            Outcome::Cancelled,
+            "the turn is cancelled during the backoff"
+        );
+        assert_single_stats_before_turn_ended(&parts);
+    }
+
+    // Scenario: TurnStats est aussi émis sur erreur permanente
+    #[tokio::test]
+    async fn turn_stats_is_emitted_on_permanent_error() {
+        let provider = Arc::new(ScriptedProvider::new(vec![fail(
+            ErrorClass::Permanent,
+            "bad request details",
+        )]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-stats-permanent"));
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(
+            output.outcome(),
+            Outcome::Failed,
+            "a permanent error fails the turn"
+        );
+        assert_single_stats_before_turn_ended(&parts);
+    }
+
+    // Scenario: TurnStats omet le débit sans durée d'inférence
+    #[tokio::test]
+    async fn turn_stats_omits_the_rate_without_inference_duration() {
+        let reported = Ok(InferenceResponse::new(
+            Message::assistant("done", None, Vec::new()),
+            Some(ReportedUsage::new(10, 50)),
+        ));
+        let provider = Arc::new(ScriptedProvider::new(vec![reported]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-stats-zero-rate"));
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let Some(EventKind::TurnStats {
+            inference_ms,
+            completion_tokens,
+            tokens_per_second_milli,
+            ..
+        }) = turn_stats(&parts)
+        else {
+            panic!("the turn emits its TurnStats");
+        };
+        assert_eq!(completion_tokens, 50, "the completion tokens are reported");
+        assert_eq!(
+            inference_ms, 0,
+            "the manual clock never advanced during the attempt"
+        );
+        assert_eq!(
+            tokens_per_second_milli, None,
+            "no rate without inference duration"
+        );
+    }
+
+    // Must: steps et inference_ms comprennent les réessais du runner principal, et la moyenne de ttft_ms
+    // s'arrondit au inférieur
+    #[tokio::test(start_paused = true)]
+    async fn turn_stats_counts_the_retries() {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let options = Options {
+            clock: Arc::clone(&clock),
+            ..Options::named("t-stats-retry")
+        };
+        let provider = Timed::new(
+            Arc::clone(&clock),
+            vec![
+                TimedStep {
+                    fragments: vec![(100, InferenceFragment::Text("x".to_owned()))],
+                    tail_ms: 0,
+                    reply: fail(ErrorClass::Transient, "upstream exploded"),
+                },
+                TimedStep {
+                    fragments: vec![(101, InferenceFragment::Text("ok".to_owned()))],
+                    tail_ms: 0,
+                    reply: say("ok"),
+                },
+            ],
+        );
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the retry succeeds");
+        let Some(EventKind::TurnStats {
+            steps,
+            inference_ms,
+            ttft_ms,
+            mean_ttft_ms,
+            ..
+        }) = turn_stats(&parts)
+        else {
+            panic!("the turn emits its TurnStats");
+        };
+        assert_eq!(steps, 2, "the retry counts as an attempt of the main runner");
+        assert_eq!(inference_ms, 201, "both attempts are summed, retries included");
+        assert_eq!(
+            ttft_ms,
+            vec![Some(100), Some(101)],
+            "one entry per attempt, measured from its start"
+        );
+        assert_eq!(
+            mean_ttft_ms,
+            Some(100),
+            "the mean of 100 and 101 rounds down to 100"
+        );
+    }
+
+    // Must: reasoning_tokens ne cumule que les valeurs réellement rapportées par le serveur
+    #[tokio::test]
+    async fn turn_stats_accumulates_the_reported_reasoning_tokens() {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let options = Options {
+            clock: Arc::clone(&clock),
+            ..Options::named("t-stats-reasoning")
+        };
+        let provider = Timed::new(
+            Arc::clone(&clock),
+            vec![
+                TimedStep {
+                    fragments: Vec::new(),
+                    tail_ms: 10,
+                    reply: Ok(InferenceResponse::new(
+                        Message::assistant("", None, vec![ToolCall::new("c1", "tick", json!({}))]),
+                        Some(ReportedUsage::new(10, 5).with_reasoning(3)),
+                    )),
+                },
+                TimedStep {
+                    fragments: Vec::new(),
+                    tail_ms: 10,
+                    reply: Ok(InferenceResponse::new(
+                        Message::assistant("fini", None, Vec::new()),
+                        Some(ReportedUsage::new(20, 7).with_reasoning(4)),
+                    )),
+                },
+            ],
+        );
+        let (mut runner, parts) = assemble(provider, options);
+        let tool: Arc<dyn NativeTool> = Arc::new(ToolTick {
+            name: "tick",
+            clock: Arc::clone(&clock),
+            by: Duration::from_millis(1),
+        });
+        assert!(
+            runner.with_native_tool(tool).is_ok(),
+            "the ticking tool is registered"
+        );
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let Some(EventKind::TurnStats { reasoning_tokens, .. }) = turn_stats(&parts) else {
+            panic!("the turn emits its TurnStats");
+        };
+        assert_eq!(
+            reasoning_tokens,
+            Some(7),
+            "only the reported reasoning values are accumulated"
+        );
+    }
+
+    // Scenario: le résumeur de compaction est exclu des statistiques
+    #[tokio::test]
+    async fn the_compaction_summarizer_is_excluded_from_the_statistics() {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let options = Options {
+            clock: Arc::clone(&clock),
+            summarizer_delay: Duration::from_millis(500),
+            ..Options::named("t-stats-summarizer")
+        };
+        let summaries = Arc::clone(&options.summarizer_calls);
+        let provider = Timed::new(
+            Arc::clone(&clock),
+            vec![
+                TimedStep {
+                    fragments: Vec::new(),
+                    tail_ms: 100,
+                    reply: fail(ErrorClass::ContextOverflow, "too long"),
+                },
+                TimedStep {
+                    fragments: Vec::new(),
+                    tail_ms: 200,
+                    reply: say("ok"),
+                },
+            ],
+        );
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "the turn is valid after the compaction"
+        );
+        assert_eq!(
+            summaries.load(Ordering::SeqCst),
+            1,
+            "the compaction did call the summarizer"
+        );
+        let Some(EventKind::TurnStats {
+            steps,
+            inference_ms,
+            elapsed_ms,
+            ..
+        }) = turn_stats(&parts)
+        else {
+            panic!("the turn emits its TurnStats");
+        };
+        assert_eq!(
+            steps, 2,
+            "only the attempts of the main runner count: the overflowed one and the retry, not the summarizer"
+        );
+        assert_eq!(
+            inference_ms, 300,
+            "the 500 ms of the summarizer are excluded from inference_ms"
+        );
+        assert_eq!(
+            elapsed_ms, 800,
+            "elapsed_ms still carries the whole turn, compaction included"
+        );
+    }
+
+    // Must: ttft_ms mesure le premier fragment Text brut, même quand le masquage le retient
+    #[tokio::test]
+    async fn ttft_counts_the_first_text_fragment_even_when_the_masking_holds_it() {
+        let mut redactor = Redactor::new();
+        redactor.add_secret("abcdef").expect("the secret is declared");
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let options = Options {
+            clock: Arc::clone(&clock),
+            redactor,
+            ..Options::named("t-stats-ttft-held")
+        };
+        let provider = Timed::new(
+            Arc::clone(&clock),
+            vec![TimedStep {
+                fragments: vec![
+                    (30, InferenceFragment::Text("abc".to_owned())),
+                    (10, InferenceFragment::Text("def".to_owned())),
+                ],
+                tail_ms: 0,
+                reply: say("abcdef"),
+            }],
+        );
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let Some(EventKind::TurnStats {
+            ttft_ms,
+            mean_ttft_ms,
+            ..
+        }) = turn_stats(&parts)
+        else {
+            panic!("the turn emits its TurnStats");
+        };
+        assert_eq!(
+            ttft_ms,
+            vec![Some(30)],
+            "the held fragment still starts the time to first token"
+        );
+        assert_eq!(mean_ttft_ms, Some(30), "the mean carries the present value");
+    }
+
+    // Task #18: TurnStats est émis sur perte de bail, entre TurnLeaseLost et TurnEnded
+    #[tokio::test]
+    async fn turn_stats_is_emitted_when_the_lease_is_lost() {
+        let gate = Arc::new(TestGate::new(shared_state()));
+        let signal = gate.signal();
+        let lock: Arc<dyn TurnLock> = gate;
+        let called = Arc::new(Notify::new());
+        let hanging = Hanging {
+            called: Arc::clone(&called),
+        };
+        let options = Options {
+            turn_lock: Some(lock),
+            ..Options::named("t-stats-lease-lost")
+        };
+        let (mut runner, parts) = assemble(hanging, options);
+        let trigger = signal;
+        let cancel = CancelHandle::new();
+        let (output, ()) = tokio::join!(runner.run_turn("hello", &cancel), async move {
+            called.notified().await;
+            trigger.cancel();
+        });
+        let output = output.expect("a lease loss is not an error of the function");
+        assert_eq!(
+            output.outcome(),
+            Outcome::Cancelled,
+            "the lost lease cancels the turn"
+        );
+        let stats_at = turn_stats_at(&parts);
+        assert!(stats_at.is_some(), "TurnStats is emitted on a lost lease");
+        assert!(
+            lease_lost_at(&parts) < stats_at.expect("checked above"),
+            "TurnStats follows TurnLeaseLost"
+        );
+        assert_eq!(
+            stats_at,
+            Some(turn_ended_at(&parts).saturating_sub(1)),
+            "TurnStats is immediately before TurnEnded"
+        );
+    }
+
+    /// A history that holds a tool call whose result never arrived, as a session restored after a brutal stop may:
+    /// the user message received during a turn is then refused, and `drive` errors after `TurnStarted`.
+    fn state_with_a_pending_call(session: &'static str) -> SessionState {
+        let mut state = new_state(session);
+        state.push_message(
+            Message::assistant("", None, vec![ToolCall::new("c1", "tick", json!({}))]),
+            Timestamp::from_millis(0),
+        );
+        state
+    }
+
+    // Scenario: TurnStats et TurnEnded sur une erreur du drive
+    #[tokio::test]
+    async fn turn_stats_and_turn_end_when_the_drive_errors() {
+        let options = Options {
+            state: Some(state_with_a_pending_call("t-drive-error")),
+            ..Options::named("t-drive-error")
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![say("never reached")]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options);
+        runner.inbox().send("while you work");
+        let error = runner
+            .run_turn("hello", &parts.root)
+            .await
+            .expect_err("the refused inbox message is an error of the function");
+        assert!(
+            matches!(error, SessionError::PendingToolCall),
+            "the error of the drive is the one returned: {error:?}"
+        );
+        assert_eq!(provider.requests().len(), 0, "the model is never called");
+        assert_single_stats_before_turn_ended(&parts);
+        let events = kinds(&parts);
+        assert_eq!(
+            events.first(),
+            Some(&EventKind::TurnStarted { turn: TurnId::new(1) }),
+            "the turn starts with TurnStarted"
+        );
+        assert_eq!(
+            events.last(),
+            Some(&EventKind::TurnEnded {
+                turn: TurnId::new(1),
+                outcome: Outcome::Failed,
+                response: String::new()
+            }),
+            "the turn ends as a failure with an empty response"
+        );
+        let stored = parts
+            .store
+            .load(&SessionId::new("t-drive-error").expect("a session identifier"))
+            .await
+            .expect("the store loads");
+        assert!(stored.is_none(), "nothing is saved");
+        assert!(runner.state().signals().is_empty(), "no signal is recorded");
+    }
+
+    // The error path reaches none of the lease-signal reading points of the Must (before a request, during the
+    // inference, during a script, just before the save): the decision prescribes the finalization as it is, with no
+    // `TurnLeaseLost` and no conversion to a cancellation.
+    #[tokio::test]
+    async fn the_drive_error_is_finalized_whatever_the_lease_signal() {
+        let gate = Arc::new(TestGate::new(shared_state()));
+        gate.signal().cancel();
+        let lock: Arc<dyn TurnLock> = gate;
+        let options = Options {
+            state: Some(state_with_a_pending_call("t-drive-error-lease")),
+            turn_lock: Some(lock),
+            ..Options::named("t-drive-error-lease")
+        };
+        let (mut runner, parts) = assemble(ScriptedProvider::new(vec![say("never reached")]), options);
+        runner.inbox().send("while you work");
+        let error = runner
+            .run_turn("hello", &parts.root)
+            .await
+            .expect_err("the refused inbox message is an error of the function");
+        assert!(
+            matches!(error, SessionError::PendingToolCall),
+            "the error of the drive is the one returned: {error:?}"
+        );
+        assert_single_stats_before_turn_ended(&parts);
+        assert!(
+            !kinds(&parts)
+                .iter()
+                .any(|kind| matches!(kind, EventKind::TurnLeaseLost { .. })),
+            "the error path does not read the lease signal"
+        );
+        assert!(runner.state().signals().is_empty(), "no signal is recorded");
     }
 }

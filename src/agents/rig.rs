@@ -18,8 +18,8 @@ use rig_core::streaming::{Item, Relayed, StreamEvent};
 use serde_json::{Map, Value};
 
 use super::{
-    DetectedModel, ErrorClass, FinishReason, InferenceError, InferenceProvider, InferenceRequest,
-    InferenceResponse, ReportedUsage, ResolvedProfile, classify_status,
+    DetectedModel, ErrorClass, FinishReason, InferenceError, InferenceFragment, InferenceProvider,
+    InferenceRequest, InferenceResponse, ReportedUsage, ResolvedProfile, classify_status,
 };
 use crate::session::{Message, Reasoning, ToolCall};
 
@@ -112,8 +112,9 @@ impl RigProvider {
         }
     }
 
-    /// Runs one request through the stream of `rig`, hands each text fragment to `fragments`, and builds the response.
-    async fn run<F: FnMut(&str) + Send>(
+    /// Runs one request through the stream of `rig`, hands each fragment to `fragments` in reception order, and builds
+    /// the response.
+    async fn run<F: FnMut(InferenceFragment) + Send>(
         &self,
         request: InferenceRequest,
         fragments: &mut F,
@@ -174,6 +175,23 @@ impl InferenceProvider for RigProvider {
     where
         F: FnMut(&str) + Send,
     {
+        // `stream` is text-only: the reasoning fragments never reach the receiver.
+        self.run(request, &mut |fragment: InferenceFragment| {
+            if let InferenceFragment::Text(text) = fragment {
+                fragments(&text);
+            }
+        })
+        .await
+    }
+
+    async fn stream_events<F>(
+        &self,
+        request: InferenceRequest,
+        mut fragments: F,
+    ) -> Result<InferenceResponse, InferenceError>
+    where
+        F: FnMut(InferenceFragment) + Send,
+    {
         self.run(request, &mut fragments).await
     }
 }
@@ -189,9 +207,9 @@ struct Answer {
 }
 
 impl Answer {
-    /// Takes one event of the stream: text goes to `fragments` and to the text, reasoning only to the reasoning, a closed
-    /// tool call to the calls.
-    fn absorb<F: FnMut(&str)>(&mut self, event: StreamEvent, fragments: &mut F) {
+    /// Takes one event of the stream: text and reasoning go to `fragments` as typed fragments and to the answer, a
+    /// closed tool call to the calls.
+    fn absorb<F: FnMut(InferenceFragment)>(&mut self, event: StreamEvent, fragments: &mut F) {
         match event {
             StreamEvent::Text { text, .. } => {
                 // The Qwen template of vLLM starts the content with newlines: they are dropped until the first
@@ -202,11 +220,16 @@ impl Answer {
                     text.as_str()
                 };
                 if !kept.is_empty() {
-                    fragments(kept);
+                    fragments(InferenceFragment::Text(kept.to_owned()));
                     self.text.push_str(kept);
                 }
             }
-            StreamEvent::Reasoning { text, .. } => self.reasoning.push_str(&text),
+            StreamEvent::Reasoning { text, .. } => {
+                if !text.is_empty() {
+                    fragments(InferenceFragment::Reasoning(text.clone()));
+                }
+                self.reasoning.push_str(&text);
+            }
             StreamEvent::End {
                 content: AssistantContent::ToolCall(call),
                 ..
@@ -542,12 +565,13 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
 
-    use super::{RigConfig, RigProvider, convert_message, detect_models};
+    use super::{Answer, RigConfig, RigProvider, convert_message, detect_models};
     use crate::agents::{
-        DetectedModel, ErrorClass, FinishReason, InferenceError, InferenceProvider as _, InferenceRequest,
-        ModelProfile, ResolvedProfile, SamplingParams,
+        DetectedModel, ErrorClass, FinishReason, InferenceError, InferenceFragment, InferenceProvider as _,
+        InferenceRequest, ModelProfile, ResolvedProfile, SamplingParams,
     };
     use crate::session::{BoundaryKind, DiscardCause, Message, Reasoning};
+    use rig_core::streaming::Transcript;
 
     /// What the fake server answers to every request.
     enum Reply {
@@ -1062,6 +1086,135 @@ mod tests {
             response.usage().map(|usage| (usage.prompt(), usage.completion())),
             Some((11, 7)),
             "the final usage"
+        );
+    }
+
+    // Scenario: le flux typé transmet le raisonnement dans l'ordre
+    #[tokio::test]
+    async fn typed_stream_forwards_reasoning_in_order() {
+        let server = fake(stream_reply(&[
+            delta(&json!({"role": "assistant", "reasoning": "penser"})),
+            delta(&json!({"content": "Bon"})),
+            delta(&json!({"reasoning": "long"})),
+            delta(&json!({"content": "jour"})),
+            usage_chunk(),
+        ]))
+        .await;
+        let provider = RigProvider::new(&server.config(None));
+        let mut received = Vec::new();
+        let response = provider
+            .stream_events(simple_request(), |fragment: InferenceFragment| {
+                received.push(fragment);
+            })
+            .await
+            .expect("the typed stream succeeds");
+        assert_eq!(
+            received,
+            [
+                InferenceFragment::Reasoning("penser".to_owned()),
+                InferenceFragment::Text("Bon".to_owned()),
+                InferenceFragment::Reasoning("long".to_owned()),
+                InferenceFragment::Text("jour".to_owned()),
+            ],
+            "the typed fragments, in reception order"
+        );
+        let (text, reasoning, _calls) = assistant(&response);
+        assert_eq!(text, "Bonjour", "the final response aggregates the text");
+        assert_eq!(
+            reasoning.map(|r| r.text().to_owned()).as_deref(),
+            Some("penserlong"),
+            "the final response aggregates the reasoning"
+        );
+        assert_eq!(
+            response.usage().map(|usage| (usage.prompt(), usage.completion())),
+            Some((11, 7)),
+            "the final usage"
+        );
+        // The text-only `stream` still receives only the text fragments.
+        let mut texts = Vec::new();
+        let _streamed = provider
+            .stream(simple_request(), |fragment| texts.push(fragment.to_owned()))
+            .await
+            .expect("the text stream succeeds");
+        assert_eq!(texts, ["Bon", "jour"], "the text stream stays text-only");
+    }
+
+    // Scenario: les fragments de raisonnement vides sont ignorés
+    #[tokio::test]
+    async fn empty_reasoning_fragments_are_ignored() {
+        let server = fake(stream_reply(&[
+            delta(&json!({"role": "assistant", "reasoning": "penser"})),
+            delta(&json!({"reasoning": ""})),
+            delta(&json!({"content": "Bon"})),
+            usage_chunk(),
+        ]))
+        .await;
+        let mut received = Vec::new();
+        let response = RigProvider::new(&server.config(None))
+            .stream_events(simple_request(), |fragment: InferenceFragment| {
+                received.push(fragment);
+            })
+            .await
+            .expect("the typed stream succeeds");
+        assert!(
+            !received.contains(&InferenceFragment::Reasoning(String::new())),
+            "no empty reasoning fragment reaches the receiver: {received:?}"
+        );
+        assert_eq!(
+            received,
+            [
+                InferenceFragment::Reasoning("penser".to_owned()),
+                InferenceFragment::Text("Bon".to_owned()),
+            ],
+            "the non-empty fragments keep their order"
+        );
+        let (text, reasoning, _calls) = assistant(&response);
+        assert_eq!(text, "Bon", "the final text");
+        assert_eq!(
+            reasoning.map(|r| r.text().to_owned()).as_deref(),
+            Some("penser"),
+            "the final reasoning"
+        );
+    }
+
+    // Scenario: les fragments de raisonnement vides sont ignorés (garde de l'adaptateur,
+    // événement synthétique : `rig` filtre les raisonnements vides en amont du fil, le faux
+    // serveur ne peut donc pas produire l'événement que ce garde refuse).
+    #[test]
+    fn an_empty_reasoning_event_is_not_forwarded() {
+        let transcript = Transcript::parse_prefix(json!([
+            {"item": "event", "value": {"event": "start", "part": 0, "kind": "reasoning"}},
+            {"item": "event", "value": {"event": "reasoning", "part": 0, "text": "penser"}},
+            {"item": "event", "value": {"event": "reasoning", "part": 0, "text": ""}},
+            {"item": "event", "value": {"event": "start", "part": 1, "kind": "text"}},
+            {"item": "event", "value": {"event": "text", "part": 1, "text": "Bon"}},
+        ]))
+        .expect("the synthetic sequence is one the writer could produce");
+        let mut answer = Answer::default();
+        let mut received = Vec::new();
+        for event in transcript.events() {
+            answer.absorb(event.clone(), &mut |fragment: InferenceFragment| {
+                received.push(fragment);
+            });
+        }
+        assert!(
+            !received.contains(&InferenceFragment::Reasoning(String::new())),
+            "the empty reasoning event is not forwarded: {received:?}"
+        );
+        assert_eq!(
+            received,
+            [
+                InferenceFragment::Reasoning("penser".to_owned()),
+                InferenceFragment::Text("Bon".to_owned()),
+            ],
+            "the non-empty fragments keep their order"
+        );
+        let (text, reasoning, _calls) = assistant(&answer.into_response("qwen-test"));
+        assert_eq!(text, "Bon", "the final text");
+        assert_eq!(
+            reasoning.map(|r| r.text().to_owned()).as_deref(),
+            Some("penser"),
+            "the final reasoning"
         );
     }
 
