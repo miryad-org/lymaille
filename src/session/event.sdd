@@ -3,7 +3,7 @@ Spec: event
 Purpose:
   Événements observables de la librairie et canal par lequel l'hôte les reçoit : usage de tokens, changements de todo et de
     Memory, scripts, appels MCP, dépassements de délai, réessais d'inférence, cycle de vie des tours
-    (`agent-sessions#FR-3`, `agent-sessions/session#FR-6`).
+    (`agent-sessions#FR-3`, `agent-sessions/session#FR-6`, `agent-sessions/session#FR-21`, `agent-sessions/session#FR-22`, `agent-sessions/context-window#FR-12`).
 
 Owns:
   ./event.rs
@@ -36,6 +36,12 @@ Must:
   @RecordingSink conserve l'ordre d'émission ; @NullSink jette tout.
   Aucun événement ne porte de secret : les enregistrements viennent de ./audit.sdd.
 
+  En plus des variantes listées ci-dessus, @EventKind couvre `ReasoningDelta { turn, text }` (`agent-sessions/session#FR-21`) et `TurnStats`, `ContextUsage { used, max, estimated }`, `ContextCompacted { before, after }` (`agent-sessions/session#FR-22`, `agent-sessions/context-window#FR-12`).
+  `ReasoningDelta` porte un @TurnId et un texte ; il suit les fragments dans leur ordre d'émission, le texte est masqué avant troncature et le plafond du profil borne le cumul des caractères émis par tour. L'historique persisté et le rejeu du raisonnement ne sont pas modifiés.
+  `TurnStats` porte `turn` (@TurnId), `elapsed_ms`, `inference_ms`, `tools_ms`, `steps`, `prompt_tokens`, `completion_tokens`, `reasoning_tokens`, `ttft_ms`, `mean_ttft_ms` et `tokens_per_second_milli` ; tous les compteurs et durées sont des entiers non signés. Les durées sont en millisecondes ; `tools_ms` mesure le temps mural des appels d'outils sans double compte des appels imbriqués ; `steps` compte les tentatives d'inférence du runner principal, réessais compris, sans les appels du résumeur de compaction ; `inference_ms` somme les durées de ces mêmes tentatives ; `prompt_tokens` et `completion_tokens` cumulent les valeurs des événements `TokenUsage` du tour ; `reasoning_tokens` cumule seulement les valeurs rapportées. `TurnStats` est émis une fois par tour ayant émis `TurnStarted`, immédiatement avant `TurnEnded`, quelle que soit l'issue (`agent-sessions/session#FR-22`).
+  `ttft_ms` contient une entrée par tentative, `null` quand aucun fragment texte n'a été reçu ; `mean_ttft_ms` est la moyenne des valeurs présentes, arrondie à l'inférieur. `reasoning_tokens`, `mean_ttft_ms` et `tokens_per_second_milli` sont omis du JSON quand ils sont absents. `tokens_per_second_milli` vaut `completion_tokens * 1000 / inference_ms` avec arrondi à l'inférieur et arithmétique saturante, ou est absent si `inference_ms` est nul.
+  `ContextUsage` porte `used` et `max` en tokens (`u64`) et `estimated` (`bool`) ; `ContextCompacted` porte `before` et `after` en tokens (`u64`), sans contenu de session.
+  Les noms de variantes restent en PascalCase (`ReasoningDelta`, `TurnStats`, `ContextUsage`, `ContextCompacted`) et les champs en `snake_case` ; les événements existants ne sont pas migrés.
 Depends on:
   ./audit.sdd
   ./id.sdd
@@ -64,9 +70,19 @@ Scenario: le @RecordingSink est partageable entre threads
   Then quarante événements ont été enregistrés
 
 Scenario: chaque variante fait l'aller-retour et est listée
-  Given un @Event de chaque variante de @EventKind, `RunInterrupted` compris
+  Given un @Event de chaque variante de @EventKind
   When chacune est sérialisée puis désérialisée
-  Then chacune revient égale, et la liste des exemples nomme chacune des variantes, `ToolsetOmitted` comprise
+  Then chacune revient égale, et la liste des exemples nomme chacune des variantes
+
+Scenario: le nom JSON de ReasoningDelta est stable (#48)
+  Given un `ReasoningDelta`
+  When il est sérialisé
+  Then la variante est nommée `ReasoningDelta` et les champs `turn` et `text` portent leurs noms du contrat
+
+Scenario: les noms JSON des statistiques et du contexte sont stables (#49)
+  Given un `TurnStats`, un `ContextUsage` et un `ContextCompacted`
+  When ils sont sérialisés
+  Then les variantes sont nommées `TurnStats`, `ContextUsage` et `ContextCompacted`, et les champs portent les noms du contrat
 
 Scenario: un run interrompu nomme son run et sa session de sous-agent
   Given un `RunInterrupted` pour le run `run-7` et la session `sub-7` de son sous-agent
@@ -97,3 +113,7 @@ Tasks:
   [x] #14 Variante `TurnLeaseLost { turn }` (`agent-sessions/session#FR-17`, `AC-14`, lot 0.3.0) : `turn` du même type que dans `TurnStarted` ; aller-retour JSON et liste exhaustive des variantes mis à jour (le test de liste compte les variantes : une de plus), tests puis variante, rustdoc en anglais. Précède ../runtime/turn.sdd #10.
   [x] #15 Variante `ToolsetOmitted { toolset, reason }` (revue avant tag 0.5.0, ../host.sdd #3) : aller-retour JSON et liste exhaustive des variantes mis à jour.
       Validé le 2026-12-02 (validator, PASS) : ToolsetOmitted { toolset, reason }, aller-retour JSON et liste des vingt variantes (event_round_trips_through_json) ; scripts/check complet vert.
+  [x] #16 Issue #48 : ajouter `ReasoningDelta` avec son Scenario JSON (#48), porter la liste exhaustive à 21 variantes et écrire les tests d'aller-retour JSON d'abord.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS) : JSON PascalCase, 21 variantes, `scripts/check` complet vert. L’émission et le masquage dans la boucle de tour restent à faire dans ./runtime/turn.sdd #17.
+  [x] #17 Issue #49 : après #16, ajouter `TurnStats`, `ContextUsage` et `ContextCompacted` avec leurs Scenarios JSON (#49), porter la liste exhaustive à 24 variantes et écrire les tests d'aller-retour JSON d'abord.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS) : formes, optionnels omis, `ttft_ms` avec `null` et 24 variantes conformes ; `scripts/check` complet vert. La règle d'émission est rappelée dans le Must selon FR-22 ; le calcul du débit et son absence si `inference_ms` est nul seront testés dans ./runtime/turn.sdd #18.

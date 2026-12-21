@@ -85,6 +85,10 @@ raison d'être de `agent-sessions#BO-4`.
     - **Source:** `miryad-org/lymaille#17` point 2, 2026-11-17
     - **Verified by:** `AC-7`
 
+- **FR-12 - MUST:** Après chaque réponse d'inférence, la librairie émet `ContextUsage { used, max, estimated }` ; `used` est la taille courante de la fenêtre selon FR-1, `max` la taille du profil résolu et `estimated` indique si la base ou les messages ajoutés sont estimés. Une compaction réussie émet `ContextCompacted { before, after }` avec les tailles en tokens avant/après et aucun contenu de session (`miryad-org/lymaille#49`, décision du développeur principal du 2026-12-20).
+    - **Source:** `miryad-org/lymaille#49` ; user instruction, 2026-12-20
+    - **Verified by:** `AC-8`, `AC-9`
+
 ## Questions ouvertes
 
 - **Décidé:** la librairie fournit un prompt de résumé par défaut, surchargeable par l'agent ou l'hôte, qui impose au résumeur de
@@ -126,13 +130,16 @@ raison d'être de `agent-sessions#BO-4`.
   erreur du fournisseur devient l'erreur du résumeur et ne porte aucun contenu de la requête ; la stratégie par défaut l'utilise de
   bout en bout.
 
+- **AC-8:** Après une réponse avec usage rapporté puis une réponse sans usage, les événements `ContextUsage` portent la taille maximale du profil et la taille courante attendue, avec `estimated` faux puis vrai.
+- **AC-9:** Lors d'une compaction réussie, `ContextCompacted` porte les tailles en tokens avant et après, sans contenu de session ; la jauge suivante reflète la nouvelle taille.
+
 ## Réalisation SpecDD
 
 Specs dans `src/context/`, implémentées (des tâches de durcissement restent listées dans les `Tasks` de certaines specs) :
 
 - `context.sdd` : spec de répertoire (seuils, suivi des tokens, mode de rejeu, traits de résumeur et de stratégie).
 - `budget.sdd` : seuils de compaction et de démarrage, refus d'un prompt ou d'un message trop gros (FR-1, FR-2, AC-1).
-- `usage.sdd` : suivi des tokens, taux de remplissage, usage cumulé, estimation locale (FR-3).
+- `usage.sdd` : suivi des tokens, taux de remplissage, usage cumulé, estimation locale et indicateur d'estimation pour la jauge (FR-3, FR-12).
 - `replay.sdd` : mode de rejeu du raisonnement et sélection du raisonnement renvoyé (FR-9, AC-5).
 - `strategy.sdd` : traits remplaçables du résumé et du choix de ce qui est compacté, stratégie par défaut (FR-4 à FR-8) ; le résumeur de production (FR-11) vit dans `src/agents/summarizer.sdd`, qui dépend de ce module et non l'inverse.
 - `error.sdd` : erreur typée du module.

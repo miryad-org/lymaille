@@ -2,7 +2,7 @@ Spec: profile
 
 Purpose:
   Profil de modèle : désigne un fournisseur et un modèle, surcharge les métadonnées détectées, et se résout en un profil que le reste de la crate consomme. La surcharge l'emporte toujours
-    (`agent-sessions/agents#FR-7`, `AC-2`) ; la détection ne suffit pas (passerelles qui annoncent une taille fausse).
+    (`agent-sessions/agents#FR-7`, `AC-2`, `AC-9`) ; la détection ne suffit pas (passerelles qui annoncent une taille fausse).
 
 Owns:
   ./profile.rs
@@ -12,15 +12,23 @@ Exposes:
   @DetectedModel
   @ResolvedProfile
   @SamplingParams
+  @ReasoningEventsConfig
+  @ReasoningEventsConfig::new
+  @ReasoningEventsConfig::cap_chars
+  @ModelProfile::with_reasoning_events
+  @ResolvedProfile::reasoning_events
 
 Accepts:
   @ModelProfile::new: le nom du profil, le nom du fournisseur et l'identifiant du modèle ; puis des surcharges optionnelles par constructeurs chaînés : taille maximale de contexte, taille maximale de réponse, support des appels d'outils, @SamplingParams, indice de tokenisation (caractères par token en millièmes), nombre maximal de requêtes simultanées, mode de rejeu (@ReplayMode).
   @DetectedModel::new: ce que le fournisseur annonce, tout optionnel : taille de contexte, taille maximale de sortie, support des appels d'outils.
   @ModelProfile::resolve: un @DetectedModel optionnel (rien si le modèle n'est pas détecté).
+  @ModelProfile::with_reasoning_events: un plafond `cap_chars` en caractères ; active les événements de raisonnement avec ce plafond.
+  @ReasoningEventsConfig::new: un `cap_chars` en caractères.
 
 Returns:
   @ModelProfile::resolve: un @ResolvedProfile où chaque valeur vient de la surcharge si elle existe, sinon de la détection, sinon d'une valeur par défaut documentée (réponse maximale : un huitième du contexte ; outils : oui ; rejeu : @ReplayMode::None ; simultanéité : 1 ; indice : 2500).
   @ResolvedProfile::budget: un @Budget (../context/budget.sdd) construit avec la taille de contexte résolue, la réponse maximale résolue, la taille du prompt de résumé et le plafond de rendu en caractères reçus en arguments, et l'indice de tokenisation résolu.
+  @ResolvedProfile::reasoning_events: `None` sans activation ou la @ReasoningEventsConfig avec son `cap_chars`.
 
 Raises:
   @AgentsError::ContextSizeUnknown: aucune surcharge de taille de contexte et aucune détection.
@@ -32,7 +40,12 @@ Must:
   Le profil ne contient aucun secret ni adresse : il nomme un fournisseur.
   @ModelProfile et @SamplingParams se sérialisent et se désérialisent à l'identique ; les champs de surcharge absents restent absents.
   @SamplingParams couvre au moins température, top-p, top-k et un jeu de paramètres supplémentaires libres (clé/valeur JSON) transmis tels quels au fournisseur.
-  Sous la feature `ts-rs`, @ModelProfile et @SamplingParams dérivent `TS` sans changer la sérialisation serde ; la déclaration TypeScript décrit exactement la forme serde (`agent-sessions#NFR-4`).
+  Sous la feature `ts-rs`, @ModelProfile, @SamplingParams et @ReasoningEventsConfig dérivent `TS` sans changer la sérialisation serde ; la déclaration TypeScript décrit exactement la forme serde (`agent-sessions#NFR-4`).
+
+  La configuration de raisonnement est optionnelle : absente = désactivée ; présente = activée avec `cap_chars` (`u64`). Aucune valeur par défaut n'est imposée par la librairie ; `cap_chars` zéro supprime tous les fragments de texte du raisonnement.
+  La configuration ne change ni l'historique persisté ni @ReplayMode ; elle borne seulement les événements de raisonnement.
+  @ReasoningEventsConfig est `#[non_exhaustive]`, se construit par @ReasoningEventsConfig::new et expose @ReasoningEventsConfig::cap_chars.
+  @ModelProfile et @ReasoningEventsConfig se sérialisent et se désérialisent à l'identique : le champ `reasoning_events` est omis quand il est absent et porte l'objet `cap_chars` quand il est présent ; sous `ts-rs`, le champ est optionnel et `cap_chars` est un `number`.
 
 Depends on:
   ./error.sdd
@@ -73,6 +86,16 @@ Scenario: aller-retour du profil
   When il est sérialisé puis désérialisé
   Then il est identique, et un profil sans remplacement se sérialise sans ces champs
 
+Scenario: le raisonnement est désactivé par défaut
+  Given un profil sans configuration de raisonnement
+  When il est résolu, puis le @ModelProfile d'origine est sérialisé
+  Then @ResolvedProfile::reasoning_events vaut `None` et le champ `reasoning_events` est absent du JSON du @ModelProfile
+
+Scenario: le plafond de raisonnement fait l'aller-retour
+  Given un profil avec @ModelProfile::with_reasoning_events(1000)
+  When il est résolu, puis le @ModelProfile est sérialisé puis désérialisé
+  Then @ResolvedProfile::reasoning_events porte `cap_chars` 1000, le @ModelProfile relu est identique et la déclaration TypeScript marque le champ optionnel avec un `number`
+
 Tasks:
   [x] #6 Tests manquants : surcharge face à une détection plus grande ET plus petite ; `max_response` et `tools` surchargés puis détectés ; @ResolvedProfile::budget qui dépend de l'indice de tokenisation (le plafond de rendu converti change avec l'indice) ;
       aller-retour sans `tokenization_hint` ni `concurrency` quand ils sont absents.
@@ -84,4 +107,7 @@ Tasks:
   [x] #6 Passer la réponse maximale par défaut du quart au huitième du contexte (code et tests : division par 8).
   [x] #4 La détection réelle (`list_models` de `rig`, `max_model_len` de vLLM) vit dans l'adaptateur (voir ./agents.sdd #2) ; ici seulement le type @DetectedModel.
       Validé le 2026-10-29 (accord du développeur principal : validation en bloc des choix posés, hors risques de sécurité).
+  [x] #8 Ajouter @ReasoningEventsConfig, @ModelProfile::with_reasoning_events et @ResolvedProfile::reasoning_events avec sérialisation optionnelle et tests des deux Scenarios d'abord.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS) : serde/TS et ré-exports conformes, `scripts/check` complet vert. La valeur de production reste #9 [?].
+  [?] #9 Choisir la valeur de `cap_chars` à utiliser dans les profils de production ; la librairie n'en impose pas de défaut (TBD de agent-sessions/agents).
   [x] #7 `ts-rs` (`miryad-org/lymaille#10`) : dériver `TS` sous la feature `ts-rs` pour @ModelProfile et @SamplingParams. Les entiers (`context_size`, `max_response`, `tokenization_hint`, `concurrency`, `top_k`) se déclarent `number` ; `extra` est une table de valeurs JSON. @ReplayMode est traité par ../session/replay_mode.sdd. Poser `#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]` sans `#[ts(export)]` (ses tests générés écrivent des fichiers). Un entier 64 bits (`u64`, `NonZeroU64`) se sérialise en nombre JSON : `#[cfg_attr(feature = "ts-rs", ts(type = "number"))]`, jamais `bigint`. Un champ avec `skip_serializing_if` est optionnel dans la déclaration (`ts(optional)`, à vérifier dans la documentation de la version retenue de `ts-rs`). Une version `Semver` (`serde(with = "semver_text")`) se déclare `string` ; une valeur `serde_json::Value` utilise l'implémentation `serde-json-impl`. Aucun test de sérialisation existant ne change ; une erreur de compilation sous la feature est le rouge attendu. Dépend de la tâche « feature `ts-rs` » de /lymaille.sdd (elle ajoute la dépendance optionnelle) ; le contrat est vérifié par ../ts_contract.sdd.

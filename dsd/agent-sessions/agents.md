@@ -58,9 +58,9 @@ et ce que l'agent consomme.
 - **FR-7 - MUST:** Un profil de modèle est une entité nommée, de niveau utilisateur ou partagé et stockée par un trait,
   qui désigne un fournisseur et un modèle et peut surcharger les métadonnées détectées : taille maximale de contexte,
   support des appels d'outils, paramètres d'échantillonnage, indice de tokenisation, nombre maximal de requêtes simultanées, mode de rejeu du raisonnement. Le profil résolu est la détection
-  recouverte par les surcharges ; la surcharge l'emporte toujours.
-    - **Source:** user instruction, 2026-10-24
-    - **Verified by:** `AC-2`
+  recouverte par les surcharges ; la surcharge l'emporte toujours. Le profil déclare en outre l'activation des événements de raisonnement et leur plafond de texte.
+    - **Source:** user instruction, 2026-10-24 ; activation et plafond du raisonnement, `miryad-org/lymaille#48`, user instruction, 2026-12-20
+    - **Verified by:** `AC-2`, `AC-9`
 
 - **FR-8 - MUST:** Une définition d'agent désigne son modèle, quand elle le fait, par le nom d'un profil de modèle (FR-9) et ne
   référence jamais un fournisseur directement.
@@ -113,6 +113,9 @@ et ce que l'agent consomme.
 
 ## Questions ouvertes
 
+- **TBD:** la valeur de `cap_chars` à choisir pour les profils de production ; la librairie exige une valeur explicite à l'activation et n'en impose pas de défaut.
+    - **Source:** `miryad-org/lymaille#48`, décision du 2026-12-20
+
 - **Résolu (2026-11-01):** détection des modèles : `rig` ne reporte pas `max_model_len` dans `context_length` (mesuré, `spikes/rig-probe`) ; `detect_models` de l'adaptateur (`rig.sdd`) lit `GET <base>/models` lui-même (vLLM : `max_model_len` 262144 pour `qwen3.8-flash-next`, `spikes/rig-e2e`). La passerelle annonce 8192 à tort (`kydah/kydah-ai-proxy#113`) : la surcharge du profil est nécessaire. Texte d'origine : détection des modèles (à vérifier : report de `max_model_len` par `rig`). `list_models` existe dans `rig` 0.43 sur les clients OpenAI, Anthropic, Ollama, Copilot et
   Gemini (Observed in: rig-core 0.43.0, `src/client`), et `ModelInfo` porte `context_length` et `max_output_tokens`
   optionnels. vLLM annonce `max_model_len` dans `/v1/models` (262 144 pour `qwen3.8-flash-next`, Observed in:
@@ -152,6 +155,8 @@ et ce que l'agent consomme.
 - **AC-8:** Sans la feature `embedder`, ni le trait `Embedder`, ni son client, ni la recherche sémantique ne sont compilés et le comportement des features
   par défaut est inchangé ; avec la feature, ils le sont.
 
+- **AC-9:** Un profil sans configuration de raisonnement reste désactivé et omet le champ à la sérialisation ; un profil qui l'active porte un `cap_chars` explicite, fait l'aller-retour JSON et TypeScript sans changer les autres champs.
+
 ## Réalisation SpecDD
 
 Specs dans `src/agents/`, implémentées (des tâches de durcissement restent listées dans les `Tasks` de certaines specs) :
@@ -159,7 +164,7 @@ Specs dans `src/agents/`, implémentées (des tâches de durcissement restent li
 - `agents.sdd` : spec de répertoire (définitions, fournisseurs, profils, catalogue, trait d'inférence).
 - `definition.sdd` : définition d'agent de nature `Work`, `Config` ou `Sub`, profil facultatif, bac à sable, plafonds, empreinte (FR-1, FR-2, FR-9, FR-10, BR-8).
 - `provider.sdd` : fournisseur d'inférence, adresse et authentification par références (FR-6, FR-10).
-- `profile.sdd` : profil de modèle, surcharge de ce que le fournisseur détecte (FR-7, FR-10).
+- `profile.sdd` : profil de modèle, surcharge de ce que le fournisseur détecte et configuration des événements de raisonnement (FR-7, FR-10, AC-2, AC-9).
 - `catalog.sdd` : traits de stockage, stockage mémoire et cascade `Layered` par niveau (FR-5).
 - `inference.sdd` : trait du fournisseur d'inférence, classement des erreurs, streaming de fragments, fournisseur scripté, partage par `Arc` (FR-11).
 - `summarizer.sdd` : résumeur de production au-dessus d'un fournisseur d'inférence (`context-window` FR-11).

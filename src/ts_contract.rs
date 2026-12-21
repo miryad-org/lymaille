@@ -15,8 +15,8 @@ mod tests {
 
     use crate::{
         AgentDefinition, AgentKind, ContextLevel, ContextType, ModelProfile, ParamDecl, Provider,
-        ProviderLevel, ReplayMode, RoleDecl, RoleSpec, SamplingParams, SandboxLimits, SessionKind, Skill,
-        Toolset, ToolsetContext, TypeRequirement,
+        ProviderLevel, ReasoningEventsConfig, ReplayMode, RoleDecl, RoleSpec, SamplingParams, SandboxLimits,
+        SessionKind, Skill, Toolset, ToolsetContext, TypeRequirement,
     };
 
     /// The plain `ts-rs` configuration: its large-integer default is `bigint`, so a 64-bit field the drifts forgot
@@ -60,6 +60,7 @@ mod tests {
             "SandboxLimits" => <SandboxLimits as TS>::inline(&config),
             "SamplingParams" => <SamplingParams as TS>::inline(&config),
             "ModelProfile" => <ModelProfile as TS>::inline(&config),
+            "ReasoningEventsConfig" => <ReasoningEventsConfig as TS>::inline(&config),
             "Provider" => <Provider as TS>::inline(&config),
             "ProviderLevel" => <ProviderLevel as TS>::inline(&config),
             "Toolset" => <Toolset as TS>::inline(&config),
@@ -105,6 +106,11 @@ mod tests {
                 "ModelProfile",
                 <ModelProfile as TS>::decl,
                 <ModelProfile as TS>::inline,
+            ),
+            (
+                "ReasoningEventsConfig",
+                <ReasoningEventsConfig as TS>::decl,
+                <ReasoningEventsConfig as TS>::inline,
             ),
             ("Provider", <Provider as TS>::decl, <Provider as TS>::inline),
             (
@@ -373,6 +379,7 @@ mod tests {
             .with_tokenization_hint(NonZeroU64::new(2_500).expect("a nonzero hint"))
             .with_concurrency(NonZeroU64::new(4).expect("a nonzero concurrency"))
             .with_replay(ReplayMode::IntraTurn)
+            .with_reasoning_events(1000)
     }
 
     fn minimal_model_profile() -> ModelProfile {
@@ -568,6 +575,13 @@ mod tests {
             "the JSON writes the context size 262144 as a number"
         );
         assert!(
+            profile_json
+                .get("reasoning_events")
+                .and_then(|events| events.get("cap_chars"))
+                .is_some_and(Value::is_number),
+            "the JSON writes the reasoning cap 1000 as a number"
+        );
+        assert!(
             sandbox_json
                 .get("sandbox")
                 .and_then(|limits| limits.get("max_string_bytes"))
@@ -577,6 +591,14 @@ mod tests {
         assert!(
             <ModelProfile as TS>::decl(&config).contains("context_size?: number"),
             "a 64-bit context size is declared as a JSON number"
+        );
+        assert!(
+            <ReasoningEventsConfig as TS>::decl(&config).contains("cap_chars: number"),
+            "the 64-bit reasoning cap is declared as a JSON number"
+        );
+        assert!(
+            <ModelProfile as TS>::decl(&config).contains("reasoning_events?"),
+            "the reasoning events field is optional in the declaration"
         );
         let limits_decl = <SandboxLimits as TS>::decl(&config);
         assert!(

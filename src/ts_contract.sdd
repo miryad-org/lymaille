@@ -29,7 +29,7 @@ References:
   ./toolsets/context_type.sdd
 
 Must:
-  Couvrir les six types racines @AgentDefinition, @ModelProfile, @Provider, @Toolset, @ContextType et @ToolsetContext, chacun par une valeur complète (tout champ optionnel et toute collection renseignés, les types imbriqués @Skill, @TypeRequirement, @ParamDecl, @RoleDecl, @RoleSpec, @ContextLevel, @SamplingParams, @ReplayMode, @AgentKind, @SandboxLimits, @ProviderLevel et @SessionKind atteints au moins une fois) et par une valeur minimale (aucun champ optionnel).
+  Couvrir les six types racines @AgentDefinition, @ModelProfile, @Provider, @Toolset, @ContextType et @ToolsetContext, chacun par une valeur complète (tout champ optionnel et toute collection renseignés, les types imbriqués @Skill, @TypeRequirement, @ParamDecl, @RoleDecl, @RoleSpec, @ContextLevel, @SamplingParams, @ReasoningEventsConfig, @ReplayMode, @AgentKind, @SandboxLimits, @ProviderLevel et @SessionKind atteints au moins une fois) et par une valeur minimale (aucun champ optionnel).
   Pour chaque valeur, l'ensemble des clés de chaque objet de la déclaration est exactement celui du JSON de la valeur ; une clé que serde omet (`skip_serializing_if`) est optionnelle dans la déclaration (`?`) ; une clé que serde écrit toujours, `null` compris, figure dans la déclaration, dont le type accepte `null` quand la valeur peut l'être.
   Les entiers 64 bits se déclarent `number` (forme JSON), jamais `bigint` ; une version se déclare `string` ; une énumération se déclare par les valeurs de sa forme serde (`snake_case`), sans l'alias de lecture (`project`, `main`).
   Les champs `serde(skip)` (détecteur de secrets, schéma compilé) n'apparaissent dans aucune déclaration.
@@ -51,7 +51,7 @@ Scenario: une valeur minimale omet exactement les clés optionnelles
   Then les clés absentes du JSON sont celles que la déclaration marque optionnelles, et rien d'autre
 
 Scenario: les entiers 64 bits sont des nombres
-  Given un profil de modèle dont `context_size` vaut 262144 et une définition dont un plafond de sandbox vaut 1000
+  Given un profil de modèle dont `context_size` vaut 262144 et `reasoning_events.cap_chars` vaut 1000, et une définition dont un plafond de sandbox vaut 1000
   When la déclaration de chaque type est lue
   Then ces champs sont déclarés `number`, et aucune déclaration ne contient `bigint`
 
@@ -66,6 +66,8 @@ Scenario: aucun champ de service dans une déclaration
   Then elle ne contient ni détecteur de secrets ni schéma compilé
 
 Tasks:
+  [x] #3 Étendre la valeur complète de @ModelProfile à @ReasoningEventsConfig et vérifier la clé optionnelle `reasoning_events` ainsi que `cap_chars` en `number`, sans modifier les autres contrats.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS), avec ./agents/profile.sdd #8.
   [x] #2 Lot 0.4.0 : le test de contrat suit les changements de forme serde de la 0.4.0 : le ToolsetContext porte `toolsets` (liste de noms, ../toolsets/toolset_context.sdd #11) et l'AgentDefinition perd `modules` et ses droits de Memory, ne garde `toolsets` que sous le nom de restriction de sous-agent (../agents/definition.sdd #25). Mettre à jour les cinq Scenarios, sans changer la méthode de comparaison.
       Validé le 2026-11-21 (validator, worktree propre à la base) : contrat 0.4.0 couvert par les 5 tests sans changement d'assertion — les tranches D/E avaient déjà aligné fixtures et dérivations ; rien à casser, le rouge avait été vu là-bas. Batterie verte sous `ts-rs`.
   [x] #1 Test de contrat (`agent-sessions/agents#AC-4`, `agent-sessions/toolsets#AC-17`, `miryad-org/lymaille#10`) : créer ./ts_contract.rs avec les tests des cinq Scenarios, déclarer le module dans ./lib.rs sous `#[cfg(all(test, feature = "ts-rs"))]`. Écrire les tests en premier : tant que les dérives `TS` des specs enfants ne sont pas posées (tâches `ts-rs` de ./agents/*.sdd, ./session/replay_mode.sdd, ./session/state.sdd et ./toolsets/*.sdd), la compilation échoue sous la feature, ce qui est le rouge attendu ; une fois les dérives posées, les tests se lisent comme le contrat qui oblige leurs attributs (`ts(optional)`, `ts(type = "number")`, `ts(type = "string")`). Dépend de la tâche « feature `ts-rs` » de ../lymaille.sdd ; à finir en dernier des tâches `ts-rs`. Les valeurs complètes et minimales se construisent par les constructeurs publics (les types sont `#[non_exhaustive]`, leurs champs privés) ; le test est dans la crate. Lancer aussi `scripts/check` complet, qui passe `--all-features` à clippy et aux tests, et `cargo hack --each-feature`.

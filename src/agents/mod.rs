@@ -26,11 +26,11 @@ pub use embedder::{
 };
 pub use error::{AgentsError, AgentsResult};
 pub use inference::{
-    ErrorClass, FinishReason, InferenceError, InferenceProvider, InferenceRequest, InferenceResponse,
-    ReportedUsage, ScriptedProvider, classify_status,
+    ErrorClass, FinishReason, InferenceError, InferenceFragment, InferenceProvider, InferenceRequest,
+    InferenceResponse, ReportedUsage, ScriptedProvider, classify_status,
 };
 pub use manifest::{ManifestGap, ManifestView, ProjectManifest};
-pub use profile::{DetectedModel, ModelProfile, ResolvedProfile, SamplingParams};
+pub use profile::{DetectedModel, ModelProfile, ReasoningEventsConfig, ResolvedProfile, SamplingParams};
 pub use provider::{Provider, ProviderLevel};
 #[cfg(feature = "rig")]
 pub use rig::{RigConfig, RigProvider, detect_models};

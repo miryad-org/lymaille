@@ -77,6 +77,15 @@ pub enum EventKind {
         /// Text of the fragment.
         text: String,
     },
+    /// A fragment of the reasoning text of a turn, `agent-sessions/session#FR-21`. It follows the text fragments in
+    /// emission order; the text is masked before truncation and the cap of the profile bounds the characters emitted
+    /// per turn. The persisted history and the reasoning replay are not changed.
+    ReasoningDelta {
+        /// Rank of the turn the fragment belongs to.
+        turn: TurnId,
+        /// Text of the reasoning fragment.
+        text: String,
+    },
     /// A turn ended with its outcome and its complete response.
     TurnEnded {
         /// Rank of the turn in its session.
@@ -138,6 +147,63 @@ pub enum EventKind {
         toolset: String,
         /// Message of the error that set the toolset aside.
         reason: String,
+    },
+    /// Statistics of a completed turn, `agent-sessions/session#FR-22`. Emitted once per turn that emitted `TurnStarted`,
+    /// before `TurnEnded`, whatever the outcome. The durations are in milliseconds; `tools_ms` measures the wall time
+    /// of the tool calls without double-counting the nested calls; `steps` counts the inference attempts of the main
+    /// runner, retries included, without the calls of the compaction summarizer; `prompt_tokens` and
+    /// `completion_tokens` accumulate the values of the `TokenUsage` events of the turn; `reasoning_tokens`
+    /// accumulates only the reported values. `ttft_ms` holds one entry per attempt, `null` when the attempt received
+    /// no text fragment; `mean_ttft_ms` is the mean of the present values, rounded down. `tokens_per_second_milli`
+    /// is `completion_tokens * 1000 / inference_ms` rounded down with saturating arithmetic, or absent when
+    /// `inference_ms` is zero.
+    TurnStats {
+        /// Rank of the turn in its session.
+        turn: TurnId,
+        /// Total duration of the turn, in milliseconds.
+        elapsed_ms: u64,
+        /// Sum of the durations of the inference attempts of the turn, in milliseconds.
+        inference_ms: u64,
+        /// Wall time of the tool calls of the turn, in milliseconds, without double-counting the nested calls.
+        tools_ms: u64,
+        /// Number of inference attempts of the main runner, retries included, without the calls of the compaction
+        /// summarizer.
+        steps: u64,
+        /// Tokens of the prompts, accumulated over the `TokenUsage` events of the turn.
+        prompt_tokens: u64,
+        /// Tokens of the completions, accumulated over the `TokenUsage` events of the turn.
+        completion_tokens: u64,
+        /// Reasoning tokens, accumulated over the reported values only. Absent when the server reported none.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reasoning_tokens: Option<u64>,
+        /// Time to first token of each inference attempt, in milliseconds; `null` for an attempt that received no
+        /// text fragment.
+        ttft_ms: Vec<Option<u64>>,
+        /// Mean of the present values of `ttft_ms`, rounded down. Absent when no attempt received a text fragment.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mean_ttft_ms: Option<u64>,
+        /// Tokens per second, `completion_tokens * 1000 / inference_ms` rounded down with saturating arithmetic.
+        /// Absent when `inference_ms` is zero.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_per_second_milli: Option<u64>,
+    },
+    /// Tokens used in the context window of the session, `agent-sessions/context-window#FR-12`. Carries counts only,
+    /// no content of the session.
+    ContextUsage {
+        /// Tokens used in the context window.
+        used: u64,
+        /// Maximum number of tokens of the context window.
+        max: u64,
+        /// Whether the usage is an estimate rather than an exact count.
+        estimated: bool,
+    },
+    /// The context window of the session was compacted, `agent-sessions/context-window#FR-12`. Carries token counts
+    /// only, no content of the session.
+    ContextCompacted {
+        /// Tokens before the compaction.
+        before: u64,
+        /// Tokens after the compaction.
+        after: u64,
     },
 }
 
@@ -225,8 +291,8 @@ mod tests {
     use crate::clock::Timestamp;
     use crate::session::{EventSink as _, Outcome, RunId, SessionId, TurnId};
 
-    /// Names of the twenty variants of [`EventKind`], in the order of [`one_of_each_kind`].
-    const ALL_VARIANTS: [&str; 20] = [
+    /// Names of the twenty-four variants of [`EventKind`], in the order of [`one_of_each_kind`].
+    const ALL_VARIANTS: [&str; 24] = [
         "TokenUsage",
         "TodoChanged",
         "MemoryChanged",
@@ -238,6 +304,7 @@ mod tests {
         "InferenceRetry",
         "TurnStarted",
         "TextDelta",
+        "ReasoningDelta",
         "TurnEnded",
         "RunEnded",
         "RunInterrupted",
@@ -247,6 +314,9 @@ mod tests {
         "EmptyResponse",
         "TurnLeaseLost",
         "ToolsetOmitted",
+        "TurnStats",
+        "ContextUsage",
+        "ContextCompacted",
     ];
 
     fn session() -> SessionId {
@@ -270,6 +340,29 @@ mod tests {
         }
     }
 
+    /// A script ran and returned `1`.
+    fn script_sample() -> EventKind {
+        EventKind::Script(crate::session::ScriptRecord::new(
+            &crate::session::Redactor::new(),
+            10,
+            crate::session::ScriptInput::new("agent-a", "print(1)", "1", std::time::Duration::from_millis(4)),
+        ))
+    }
+
+    /// An MCP call to the `monitoring` server, answered `ok`.
+    fn mcp_call_sample() -> EventKind {
+        EventKind::McpCall(crate::session::McpRecord::new(
+            &crate::session::Redactor::new(),
+            crate::session::McpInput::new(
+                "monitoring",
+                "query",
+                &serde_json::json!({"expr": "up"}),
+                "ok",
+                std::time::Duration::from_millis(9),
+            ),
+        ))
+    }
+
     /// One event of each kind, with the name of its variant, so that a test can check that none is left out.
     fn one_of_each_kind() -> Vec<(&'static str, EventKind)> {
         vec![
@@ -288,32 +381,8 @@ mod tests {
                     id: "deploy-notes".to_owned(),
                 },
             ),
-            (
-                "Script",
-                EventKind::Script(crate::session::ScriptRecord::new(
-                    &crate::session::Redactor::new(),
-                    10,
-                    crate::session::ScriptInput::new(
-                        "agent-a",
-                        "print(1)",
-                        "1",
-                        std::time::Duration::from_millis(4),
-                    ),
-                )),
-            ),
-            (
-                "McpCall",
-                EventKind::McpCall(crate::session::McpRecord::new(
-                    &crate::session::Redactor::new(),
-                    crate::session::McpInput::new(
-                        "monitoring",
-                        "query",
-                        &serde_json::json!({"expr": "up"}),
-                        "ok",
-                        std::time::Duration::from_millis(9),
-                    ),
-                )),
-            ),
+            ("Script", script_sample()),
+            ("McpCall", mcp_call_sample()),
             ("McpReconnect", reconnect_sample()),
             ("TargetOpened", target_opened_sample()),
             ("Overrun", EventKind::Overrun { elapsed_ms: 90_000 }),
@@ -333,6 +402,7 @@ mod tests {
                     text: "Bon".to_owned(),
                 },
             ),
+            ("ReasoningDelta", reasoning_delta_sample()),
             (
                 "TurnEnded",
                 EventKind::TurnEnded {
@@ -349,7 +419,18 @@ mod tests {
             ("EmptyResponse", empty_response_sample()),
             ("TurnLeaseLost", turn_lease_lost_sample()),
             ("ToolsetOmitted", toolset_omitted_sample()),
+            ("TurnStats", turn_stats_sample()),
+            ("ContextUsage", context_usage_sample()),
+            ("ContextCompacted", context_compacted_sample()),
         ]
+    }
+
+    /// A reasoning fragment of a turn, following the text fragments in emission order.
+    fn reasoning_delta_sample() -> EventKind {
+        EventKind::ReasoningDelta {
+            turn: TurnId::new(3),
+            text: "comparing the two pods".to_owned(),
+        }
     }
 
     /// A toolset set aside at the mount, because its assembly failed.
@@ -422,6 +503,7 @@ mod tests {
             EventKind::InferenceRetry { .. } => "InferenceRetry",
             EventKind::TurnStarted { .. } => "TurnStarted",
             EventKind::TextDelta { .. } => "TextDelta",
+            EventKind::ReasoningDelta { .. } => "ReasoningDelta",
             EventKind::TurnEnded { .. } => "TurnEnded",
             EventKind::RunEnded { .. } => "RunEnded",
             EventKind::RunInterrupted { .. } => "RunInterrupted",
@@ -431,6 +513,9 @@ mod tests {
             EventKind::EmptyResponse { .. } => "EmptyResponse",
             EventKind::TurnLeaseLost { .. } => "TurnLeaseLost",
             EventKind::ToolsetOmitted { .. } => "ToolsetOmitted",
+            EventKind::TurnStats { .. } => "TurnStats",
+            EventKind::ContextUsage { .. } => "ContextUsage",
+            EventKind::ContextCompacted { .. } => "ContextCompacted",
         }
     }
 
@@ -486,7 +571,7 @@ mod tests {
         let kinds = one_of_each_kind();
         assert!(
             kinds.iter().map(|(name, _)| *name).eq(ALL_VARIANTS),
-            "the samples must cover each of the twenty variants of EventKind, in order"
+            "the samples must cover each of the twenty-four variants of EventKind, in order"
         );
         for (name, kind) in &kinds {
             assert_eq!(
@@ -533,6 +618,199 @@ mod tests {
             back, event,
             "the event must come back with the same run and session"
         );
+    }
+
+    #[test]
+    fn reasoning_delta_json_name_is_stable() {
+        // Scenario: le nom JSON de ReasoningDelta est stable (#48)
+        let json = serde_json::json!({
+            "session": "session-1",
+            "at": 17,
+            "kind": {
+                "ReasoningDelta": {
+                    "turn": 3,
+                    "text": "comparing the two pods",
+                }
+            }
+        });
+        let event: Event = serde_json::from_value(json.clone()).expect("a ReasoningDelta event deserializes");
+        assert_eq!(
+            variant_name(&event.kind),
+            "ReasoningDelta",
+            "the variant must be named ReasoningDelta, event was {event:?}"
+        );
+        let back = serde_json::to_value(&event).expect("an event serializes");
+        assert_eq!(
+            back, json,
+            "the variant and its fields must keep their contract names, json was {back}"
+        );
+    }
+
+    /// Statistics of a completed turn, with the optional values present and one attempt without a text fragment.
+    fn turn_stats_sample() -> EventKind {
+        EventKind::TurnStats {
+            turn: TurnId::new(3),
+            elapsed_ms: 4_200,
+            inference_ms: 3_600,
+            tools_ms: 450,
+            steps: 2,
+            prompt_tokens: 1_200,
+            completion_tokens: 340,
+            reasoning_tokens: Some(80),
+            ttft_ms: vec![Some(210), None],
+            mean_ttft_ms: Some(210),
+            tokens_per_second_milli: Some(94),
+        }
+    }
+
+    /// Tokens used in the context window of the session, estimated.
+    fn context_usage_sample() -> EventKind {
+        EventKind::ContextUsage {
+            used: 12_000,
+            max: 32_000,
+            estimated: true,
+        }
+    }
+
+    /// The context window of the session was compacted.
+    fn context_compacted_sample() -> EventKind {
+        EventKind::ContextCompacted {
+            before: 30_000,
+            after: 12_000,
+        }
+    }
+
+    #[test]
+    fn turn_stats_json_name_is_stable() {
+        // Scenario: les noms JSON des statistiques et du contexte sont stables (#49)
+        let event = Event::new(session(), Timestamp::from_millis(11), turn_stats_sample());
+        let json = serde_json::json!({
+            "session": "session-1",
+            "at": 11,
+            "kind": {
+                "TurnStats": {
+                    "turn": 3,
+                    "elapsed_ms": 4200,
+                    "inference_ms": 3600,
+                    "tools_ms": 450,
+                    "steps": 2,
+                    "prompt_tokens": 1200,
+                    "completion_tokens": 340,
+                    "reasoning_tokens": 80,
+                    "ttft_ms": [210, null],
+                    "mean_ttft_ms": 210,
+                    "tokens_per_second_milli": 94,
+                }
+            }
+        });
+        let serialized = serde_json::to_value(&event).expect("an event serializes");
+        assert_eq!(
+            serialized, json,
+            "the variant and its fields must keep their contract names, json was {serialized}"
+        );
+        let back: Event = serde_json::from_value(json).expect("a TurnStats event deserializes");
+        assert_eq!(
+            variant_name(&back.kind),
+            "TurnStats",
+            "the variant must be named TurnStats, event was {back:?}"
+        );
+        assert_eq!(back, event, "the event must come back with the same value");
+    }
+
+    #[test]
+    fn turn_stats_omits_absent_optionals_and_null_ttft() {
+        // Scenario: les noms JSON des statistiques et du contexte sont stables (#49)
+        // The optional values are omitted from the JSON when absent, and an attempt without a text fragment is a
+        // null entry of ttft_ms.
+        let kind = EventKind::TurnStats {
+            turn: TurnId::new(3),
+            elapsed_ms: 900,
+            inference_ms: 0,
+            tools_ms: 0,
+            steps: 1,
+            prompt_tokens: 10,
+            completion_tokens: 5,
+            reasoning_tokens: None,
+            ttft_ms: vec![None],
+            mean_ttft_ms: None,
+            tokens_per_second_milli: None,
+        };
+        let event = Event::new(session(), Timestamp::from_millis(12), kind);
+        let serialized = serde_json::to_value(&event).expect("an event serializes");
+        let stats = &serialized["kind"]["TurnStats"];
+        assert!(
+            stats.get("reasoning_tokens").is_none(),
+            "reasoning_tokens must be omitted from the JSON when absent, json was {serialized}"
+        );
+        assert!(
+            stats.get("mean_ttft_ms").is_none(),
+            "mean_ttft_ms must be omitted from the JSON when absent, json was {serialized}"
+        );
+        assert!(
+            stats.get("tokens_per_second_milli").is_none(),
+            "tokens_per_second_milli must be omitted from the JSON when absent, json was {serialized}"
+        );
+        assert_eq!(
+            stats["ttft_ms"],
+            serde_json::json!([null]),
+            "an attempt without a text fragment is a null entry of ttft_ms, json was {serialized}"
+        );
+        let back: Event =
+            serde_json::from_value(serialized.clone()).expect("the serialized event deserializes");
+        assert_eq!(
+            back, event,
+            "the event must come back with its optional fields absent"
+        );
+    }
+
+    #[test]
+    fn context_usage_json_name_is_stable() {
+        // Scenario: les noms JSON des statistiques et du contexte sont stables (#49)
+        let event = Event::new(session(), Timestamp::from_millis(13), context_usage_sample());
+        let json = serde_json::json!({
+            "session": "session-1",
+            "at": 13,
+            "kind": {
+                "ContextUsage": { "used": 12000, "max": 32000, "estimated": true }
+            }
+        });
+        let serialized = serde_json::to_value(&event).expect("an event serializes");
+        assert_eq!(
+            serialized, json,
+            "the variant and its fields must keep their contract names, json was {serialized}"
+        );
+        let back: Event = serde_json::from_value(json).expect("a ContextUsage event deserializes");
+        assert_eq!(
+            variant_name(&back.kind),
+            "ContextUsage",
+            "the variant must be named ContextUsage, event was {back:?}"
+        );
+        assert_eq!(back, event, "the event must come back with the same value");
+    }
+
+    #[test]
+    fn context_compacted_json_name_is_stable() {
+        // Scenario: les noms JSON des statistiques et du contexte sont stables (#49)
+        let event = Event::new(session(), Timestamp::from_millis(14), context_compacted_sample());
+        let json = serde_json::json!({
+            "session": "session-1",
+            "at": 14,
+            "kind": {
+                "ContextCompacted": { "before": 30000, "after": 12000 }
+            }
+        });
+        let serialized = serde_json::to_value(&event).expect("an event serializes");
+        assert_eq!(
+            serialized, json,
+            "the variant and its fields must keep their contract names, json was {serialized}"
+        );
+        let back: Event = serde_json::from_value(json).expect("a ContextCompacted event deserializes");
+        assert_eq!(
+            variant_name(&back.kind),
+            "ContextCompacted",
+            "the variant must be named ContextCompacted, event was {back:?}"
+        );
+        assert_eq!(back, event, "the event must come back with the same value");
     }
 
     #[test]

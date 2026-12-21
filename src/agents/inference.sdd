@@ -11,6 +11,7 @@ Exposes:
   @InferenceProvider (implémenté aussi pour `Arc<P>` quand `P` l'implémente)
   @InferenceRequest
   @InferenceResponse
+  @InferenceFragment
   @FinishReason (`Stop`, `Length`, `ToolCalls`, `Other`)
   @ReportedUsage
   @InferenceError
@@ -21,13 +22,16 @@ Exposes:
 Accepts:
   @InferenceProvider::complete: une @InferenceRequest (profil résolu, prompt système, messages, définitions de tools, raisonnement à rejouer, paramètres).
   @InferenceProvider::stream: la même @InferenceRequest et un récepteur de fragments, une fermeture `FnMut(&str) + Send` appelée pour chaque fragment de texte, dans l'ordre d'émission.
+  @InferenceProvider::stream_events: la même @InferenceRequest et un récepteur `FnMut(@InferenceFragment) + Send`, qui reçoit les fragments texte et raisonnement dans l'ordre de réception.
   @classify_status: un code HTTP et un indicateur « corps signale un dépassement de contexte ».
   @ScriptedProvider::new: une liste ordonnée de résultats préparés (réponse ou erreur) ; chaque appel consomme le suivant.
   @ScriptedProvider::with_fragments: pour chaque résultat du script, dans le même ordre, la liste des fragments de texte qu'un appel en flux émet pour ce résultat ; une liste absente ou vide pour un résultat donne la réponse entière en un seul fragment.
+  @ScriptedProvider::with_typed_fragments: pour chaque résultat du script, la liste ordonnée de @InferenceFragment que @InferenceProvider::stream_events émet pour ce résultat.
 
 Returns:
   @InferenceProvider::complete: une @InferenceResponse (message de l'assistant, @ReportedUsage optionnel : prompt et complétion) ou une @InferenceError.
   @InferenceProvider::stream: la @InferenceResponse complète finale, identique à celle que rend `complete` pour la même requête, ou une @InferenceError ; les fragments ne remplacent jamais la réponse (`agent-sessions/session` : la réponse complète figure dans l'événement de fin de tour).
+  @InferenceProvider::stream_events: la même @InferenceResponse finale que @InferenceProvider::stream, avec les fragments typés dans l'ordre de réception.
   @classify_status: une @ErrorClass.
   @ScriptedProvider::requests: les requêtes reçues, dans l'ordre.
 
@@ -47,6 +51,13 @@ Must:
   Aucune attente, aucun réessai ici : le backoff est celui de ../session/backoff.sdd, piloté par la boucle de tour.
   Raison de fin (Décision du 2026-11-01 (accord du développeur principal, relevé du spike R2)) : @InferenceResponse porte `finish_reason()` (@FinishReason optionnelle : `None` quand le serveur ne la donne pas, p. ex. @ScriptedProvider par défaut ; un constructeur chaîné la pose). @ReportedUsage porte en plus les jetons de raisonnement (`reasoning()`, optionnels, lus de `completion_tokens_details.reasoning_tokens` par l'adaptateur) et un constructeur chaîné les pose. @FinishReason est `non_exhaustive`, sérialisable.
 
+  @InferenceProvider::stream_events a une implémentation par défaut qui appelle @InferenceProvider::stream, convertit chaque fragment texte en `Text`, puis émet au plus un `Reasoning` : le raisonnement final de la réponse, s'il est présent, en fin de flux. Comme @InferenceProvider::stream est réservé au texte, ce repli ne peut pas dupliquer un `Reasoning` déjà émis. Les fournisseurs qui n'implémentent que @InferenceProvider::complete conservent donc leur streaming texte et gagnent ce repli agrégé.
+  @InferenceProvider::stream reste réservé au texte ; quand le fournisseur supporte le flux typé, il est équivalent au filtrage des fragments `Text` de @InferenceProvider::stream_events. Le raisonnement n'entre jamais dans les fragments texte.
+  @InferenceFragment est `#[non_exhaustive]` et se clone ; les fragments `Text` et `Reasoning` conservent leur ordre relatif. Un fournisseur qui émet des fragments `Reasoning` les émet dans leur intégralité sans rajouter le raisonnement final une seconde fois.
+  @ScriptedProvider::with_typed_fragments permet de scripter des fragments typés ; @ScriptedProvider::with_fragments existant reste une entrée texte uniquement.
+  Quand aucun fragment typé n'est scripté pour un résultat, @ScriptedProvider::stream_events reproduit @ScriptedProvider::stream : les fragments texte scriptés sont convertis en `Text`, ou, s'ils sont absents, le texte entier de la réponse est émis en un seul `Text`. Ce repli n'ajoute aucun `Reasoning` ; seuls des fragments typés non vides peuvent en produire.
+  Le repli du raisonnement final ne concerne que @Message::Assistant ; un message @Message::Discarded et les autres variantes ne produisent ni `Text` ni `Reasoning` dans ce repli.
+  Pour tout `P` qui implémente @InferenceProvider, `Arc<P>` délègue aussi @InferenceProvider::stream_events et rend les mêmes fragments et la même réponse que le fournisseur nu.
 Depends on:
   ./profile.sdd
   ../session/history.sdd
@@ -122,6 +133,36 @@ Scenario: le flux d'un `Arc` garde les fragments du fournisseur
   When stream est appelé par l'`Arc` avec un récepteur qui collecte les fragments
   Then le récepteur a reçu `Bon` puis `jour`, et non le texte entier en un seul fragment
 
+Scenario: le flux typé conserve texte et raisonnement
+  Given un fournisseur scripté avec les fragments `Reasoning("penser")`, `Text("Bon")`, `Reasoning("long")` et `Text("jour")`
+  When @InferenceProvider::stream_events est appelé
+  Then le récepteur reçoit les quatre fragments dans cet ordre et la réponse finale est identique à celle de @InferenceProvider::complete
+
+Scenario: le flux typé par défaut ajoute le raisonnement final
+  Given un fournisseur qui n'implémente que @InferenceProvider::complete et répond `Bonjour` avec le raisonnement `penser`
+  When @InferenceProvider::stream_events est appelé
+  Then le récepteur reçoit `Text("Bonjour")` puis un seul `Reasoning("penser")`
+
+Scenario: le flux typé d'un Arc délègue au fournisseur
+  Given un `Arc` autour d'un fournisseur scripté avec des fragments typés
+  When @InferenceProvider::stream_events est appelé par l'Arc
+  Then les fragments et la réponse sont ceux du fournisseur nu
+
+Scenario: le repli scripté convertit les fragments texte
+  Given un fournisseur scripté avec les fragments texte `Bon` et `jour`, sans fragment typé
+  When @ScriptedProvider::stream_events est appelé
+  Then le récepteur reçoit `Text("Bon")` puis `Text("jour")`, et aucun `Reasoning`
+
+Scenario: le repli scripté utilise la réponse entière quand les fragments sont absents
+  Given un fournisseur scripté sans fragment texte ni typé dont la réponse est `Bonjour` avec le raisonnement `penser`
+  When @ScriptedProvider::stream_events est appelé
+  Then le récepteur reçoit seulement `Text("Bonjour")`, et aucun `Reasoning`
+
+Scenario: le repli ignore le raisonnement d'un message Discarded
+  Given un fournisseur dont la réponse est un message `Discarded` portant le raisonnement `penser`
+  When @InferenceProvider::stream_events est appelé
+  Then le récepteur ne reçoit ni `Text` ni `Reasoning`
+
 Tasks:
   [x] #14 Message `Discarded` (../session/history.sdd) : la réponse par défaut de `stream` n'émet aucun fragment pour une réponse dont le message n'est pas un message d'assistant (lot 0.2-A1) ; la correspondance de `emit_whole` traite la nouvelle variante comme les autres variantes sans texte. Aucun Scenario nouveau : un test de non-régression.
       Validé le 2026-11-04 (validator, mutants sans survivant).
@@ -143,3 +184,5 @@ Tasks:
   [x] #15 Lot 0.3.1-A (`miryad-org/lymaille#17` point 1, `agent-sessions/agents#FR-11`) : écrire les tests des deux Scenario « `Arc` », les voir échouer (à la compilation : `Arc<ScriptedProvider>` n'implémente pas @InferenceProvider), puis l'implémentation par délégation de `complete` et de `stream` (sans la délégation de `stream`, le défaut du trait ne rendrait qu'un fragment : c'est ce que le second Scenario attrape). Aucun autre changement dans ce fichier.
       Part hors périmètre régularisée : le retrait du double de test `Arc<ScriptedProvider>` de ../runtime/turn.rs (conflit E0119 avec le blanket), inscrit dans ../runtime/turn.sdd #12.
       Validé le 2026-11-17 (validator) : deux tests vus rouges à la compilation une fois le double neutralisé, blanket `impl<P: InferenceProvider + ?Sized> InferenceProvider for Arc<P>` avec délégation explicite des deux méthodes, mutant « `stream` non délégué » tué par le second Scenario, harnais intact, 1416 tests verts. `scripts/check` vert hors `dependencies` : `RUSTSEC-2026-0543` (`chrono`, préexistant sur HEAD, manifests et `deny.toml` intacts) ; validation consignée sous le précédent `SKIP=deny` du projet.
+  [x] #16 Ajouter @InferenceFragment et @InferenceProvider::stream_events avec repli agrégé compatible, le script typé et la délégation `Arc`, tests de tous les Scenarios du flux typé d'abord, y compris les replis scripté et `Discarded`.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS) : `scripts/check` complet vert, six Scenarios couverts, ancien `stream` inchangé et doc-comment aligné. Les trois tests de repli sont verts d'emblée et signalés comme tests de non-régression.

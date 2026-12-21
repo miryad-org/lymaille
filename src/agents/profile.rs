@@ -125,6 +125,30 @@ impl DetectedModel {
     }
 }
 
+/// The reasoning events configuration: activates the reasoning events and caps their text, in characters. Zero is
+/// allowed and drops every reasoning text fragment. The library imposes no default ceiling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
+#[non_exhaustive]
+pub struct ReasoningEventsConfig {
+    #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
+    cap_chars: u64,
+}
+
+impl ReasoningEventsConfig {
+    /// Builds the configuration with the ceiling `cap_chars`, in characters. Zero drops every fragment.
+    #[must_use]
+    pub const fn new(cap_chars: u64) -> Self {
+        Self { cap_chars }
+    }
+
+    /// Returns the ceiling on the reasoning text, in characters.
+    #[must_use]
+    pub const fn cap_chars(self) -> u64 {
+        self.cap_chars
+    }
+}
+
 /// Named model profile. It names a provider; it holds no address and no secret.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-rs", derive(ts_rs::TS))]
@@ -151,6 +175,8 @@ pub struct ModelProfile {
     concurrency: Option<NonZeroU64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     replay: Option<ReplayMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reasoning_events: Option<ReasoningEventsConfig>,
 }
 
 impl ModelProfile {
@@ -168,6 +194,7 @@ impl ModelProfile {
             tokenization_hint: None,
             concurrency: None,
             replay: None,
+            reasoning_events: None,
         }
     }
 
@@ -217,6 +244,13 @@ impl ModelProfile {
     #[must_use]
     pub const fn with_replay(mut self, replay: ReplayMode) -> Self {
         self.replay = Some(replay);
+        self
+    }
+
+    /// Activates the reasoning events with the ceiling `cap_chars`, in characters. Zero drops every fragment.
+    #[must_use]
+    pub const fn with_reasoning_events(mut self, cap_chars: u64) -> Self {
+        self.reasoning_events = Some(ReasoningEventsConfig::new(cap_chars));
         self
     }
 
@@ -277,6 +311,7 @@ impl ModelProfile {
             tokenization_hint: self.tokenization_hint.unwrap_or(DEFAULT_TOKENIZATION_HINT),
             concurrency: self.concurrency.unwrap_or(NonZeroU64::MIN),
             replay: self.replay.unwrap_or(ReplayMode::None),
+            reasoning_events: self.reasoning_events,
         })
     }
 }
@@ -295,6 +330,7 @@ pub struct ResolvedProfile {
     tokenization_hint: NonZeroU64,
     concurrency: NonZeroU64,
     replay: ReplayMode,
+    reasoning_events: Option<ReasoningEventsConfig>,
 }
 
 impl ResolvedProfile {
@@ -356,6 +392,12 @@ impl ResolvedProfile {
     #[must_use]
     pub const fn replay(&self) -> ReplayMode {
         self.replay
+    }
+
+    /// Returns the reasoning events configuration, or nothing when the profile did not activate it.
+    #[must_use]
+    pub const fn reasoning_events(&self) -> Option<ReasoningEventsConfig> {
+        self.reasoning_events
     }
 
     /// Builds the context budget of the profile, with the summary prompt size `prompt` and the render cap
@@ -607,5 +649,47 @@ mod tests {
         let back_text = serde_json::to_string(&read).expect("a profile serializes");
         let back: ModelProfile = serde_json::from_str(&back_text).expect("a profile deserializes");
         assert_eq!(back, read, "the round trip of a bare profile must be identical");
+    }
+
+    // Scenario: le raisonnement est désactivé par défaut
+    #[test]
+    fn reasoning_is_disabled_by_default() {
+        let detected = DetectedModel::new(Some(40_000), None, None);
+        let resolved = profile()
+            .resolve(Some(detected))
+            .expect("the detection gives the context size");
+        assert!(
+            resolved.reasoning_events().is_none(),
+            "a profile without a reasoning config resolves with reasoning disabled"
+        );
+        let json = serde_json::to_value(profile()).expect("a profile serializes");
+        assert!(
+            json.get("reasoning_events").is_none(),
+            "a profile without a reasoning config must omit the `reasoning_events` key: {json}"
+        );
+    }
+
+    // Scenario: le plafond de raisonnement fait l'aller-retour
+    #[test]
+    fn reasoning_cap_round_trips() {
+        let with_cap = profile().with_reasoning_events(1000);
+        let detected = DetectedModel::new(Some(40_000), None, None);
+        let resolved = with_cap
+            .resolve(Some(detected))
+            .expect("the detection gives the context size");
+        let config = resolved
+            .reasoning_events()
+            .expect("the resolved profile carries the reasoning config");
+        assert_eq!(
+            config.cap_chars(),
+            1000,
+            "the resolved profile carries the reasoning cap of 1000 characters"
+        );
+        let text = serde_json::to_string(&with_cap).expect("a profile serializes");
+        let back: ModelProfile = serde_json::from_str(&text).expect("a profile deserializes");
+        assert_eq!(
+            back, with_cap,
+            "the round trip of a profile with a reasoning cap must be identical"
+        );
     }
 }

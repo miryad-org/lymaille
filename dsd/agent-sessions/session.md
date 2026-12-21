@@ -155,6 +155,14 @@ non-interruption sur le temps.
     - **Source:** `miryad-org/lymaille#28`, 2026-12-01 ; amendée le 2026-12-02 (revue avant tag 0.5.0, `DEC-2`)
     - **Verified by:** `AC-18`, `AC-19`
 
+- **FR-21 - MUST:** Quand le profil résolu active les événements de raisonnement, les fragments de raisonnement reçus en flux produisent des `ReasoningDelta { turn, text }` dans l'ordre, dans la limite du plafond du profil ; le texte est masqué et ce plafond borne le cumul des fragments du tour, sans modifier l'historique persisté ni le mode de rejeu. La relecture utilise le raisonnement agrégé déjà conservé dans l'historique, sans événement de relecture dédié. Pour un fournisseur sans flux typé, le raisonnement final suit ce même canal en direct en un fragment agrégé en fin de flux (`miryad-org/lymaille#48`, décision du développeur principal du 2026-12-20).
+    - **Source:** `miryad-org/lymaille#48` ; user instruction, 2026-12-20
+    - **Verified by:** `AC-20`, `AC-21`, `AC-24`
+
+- **FR-22 - MUST:** Chaque tour qui a émis `TurnStarted` émet une fois `TurnStats` avant `TurnEnded`, quelle que soit son issue. L'événement porte les durées totale, d'inférence et d'outils en millisecondes, le nombre d'étapes (appels d'inférence du runner principal, réessais compris, résumeur de compaction exclu), les cumuls prompt et complétion, les jetons de raisonnement quand le serveur les rapporte, le TTFT par tentative et sa moyenne, et le débit de génération. Le TTFT est mesuré au premier fragment texte par l'horloge injectée et le débit est le rapport entre les jetons de complétion cumulés et la durée cumulée des tentatives d'inférence ; aucune donnée absente n'est inventée et aucun appel serveur supplémentaire n'est fait (`miryad-org/lymaille#49`, décision du développeur principal du 2026-12-20).
+    - **Source:** `miryad-org/lymaille#49` ; user instruction, 2026-12-20
+    - **Verified by:** `AC-22`, `AC-23`
+
 ## Décisions
 
 - **DEC-1 - Collisions d'écriture laissées au stockage**
@@ -274,6 +282,12 @@ Source: user instruction, 2026-10-24
   quand l'hôte l'a retiré explicitement ; un toolset en échec d'assemblage n'empêche pas le montage, n'est ni présenté ni cité par
   `skill`, et un événement le nomme avec sa raison.
 
+- **AC-20:** Avec un profil qui active les événements et un fournisseur simulé qui émet deux fragments de raisonnement puis du texte, `ReasoningDelta` suit cet ordre, l'historique conserve le raisonnement complet et `ReplayMode` ne change pas.
+- **AC-21:** Sans activation, aucun `ReasoningDelta` n'est émis ; avec un plafond de `N` caractères, le cumul des textes émis ne dépasse pas `N`, les secrets sont masqués avant la borne et l'historique et le rejeu restent intacts.
+- **AC-22:** Sous horloge manuelle, un tour avec plusieurs appels et un outil émet `TurnStats` avant `TurnEnded` avec les durées, les TTFT par tentative et leur moyenne, le débit, le nombre d'étapes hors résumeur de compaction et les cumuls attendus ; une réponse sans fragment texte donne un TTFT absent et une durée d'inférence nulle donne un débit absent.
+- **AC-23:** Un tour annulé ou en échec après `TurnStarted` émet aussi `TurnStats` avant `TurnEnded`.
+- **AC-24:** Avec un fournisseur qui n'implémente que `complete` et une réponse portant du raisonnement, le flux typé transmet d'abord les fragments texte puis un `Reasoning` agrégé en fin de flux, sans dupliquer le raisonnement.
+
 ## Réalisation SpecDD
 
 Specs dans `src/session/` (une par fichier source, spec de répertoire `session.sdd` comprise), implémentées (des tâches de durcissement restent listées dans les `Tasks` de certaines specs) :
@@ -288,7 +302,7 @@ Specs dans `src/session/` (une par fichier source, spec de répertoire `session.
 - `state.sdd` : état persisté et (dé)sérialisation JSON, nature de la session, parent, cible d'inspection (FR-1, FR-2).
 - `store.sdd` : trait de stockage de l'hôte et stockage mémoire (FR-1, DEC-1).
 - `redact.sdd`, `audit.sdd` : masquage des secrets, enregistrements d'audit des scripts et des appels MCP (CON-3).
-- `event.sdd` : événements observables et canal vers l'hôte, dont `TextDelta`, `McpReconnect` et `TargetOpened` (FR-6, BR-5).
+- `event.sdd` : événements observables et canal vers l'hôte, dont `TextDelta`, `McpReconnect` et `TargetOpened` (FR-6, FR-21, FR-22, BR-5).
 - `cancel.sdd`, `backoff.sdd`, `turn_gate.sdd` : annulation, calendrier des réessais, porte de tour remplaçable et son implémentation en mémoire, au plus un tour actif par session (FR-4, FR-5, FR-7, FR-17, NFR-2).
 - `label.sdd`, `signals.sdd` : étiquettes de l'hôte et signaux de qualité par tour et par run (FR-13, DEC-12, DEC-13).
 - `notice.sdd` : messages système signalant au LLM ce qui a changé à la restauration.

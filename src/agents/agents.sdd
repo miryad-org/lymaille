@@ -42,6 +42,10 @@ Must:
   Déclarer chaque sous-module et ré-exporter ce que les specs enfants exposent ; mod.rs ne contient aucun comportement.
 
 Tasks:
+  [x] #6 Ré-exporter @InferenceFragment depuis ./mod.rs.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS), avec src/agents/inference.sdd #16.
+  [x] #7 Ré-exporter @ReasoningEventsConfig depuis ./mod.rs avec ./profile.sdd #8.
+      Validé le 2026-12-20 par Claude Sonnet via `claude-validate` (PASS), avec ./profile.sdd #8.
   [x] #1 Déclarer les sous-modules dans ./mod.rs au fil des specs enfants livrées.
   [x] #2 Décidé le 2026-10-27 : l'adaptateur `rig` (clients, `list_models`, décodage de `reasoning` / `reasoning_content`, `chat_template_kwargs` par `additional_params`) est un module de la crate
       derrière une feature Cargo `rig`, activée par défaut, qui implémente @InferenceProvider ; la crate reste testable sans la feature. À spécifier dans une spec fille.
