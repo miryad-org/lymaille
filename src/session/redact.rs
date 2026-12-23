@@ -79,14 +79,47 @@ impl Redactor {
         redacted
     }
 
-    /// Returns the length in characters of the longest declared secret, or zero when none is declared. The turn loop holds
-    /// back that many characters minus one of a streamed text, so that a secret cut between two fragments is masked.
-    pub(crate) fn longest_secret_len(&self) -> usize {
-        self.secrets
-            .iter()
-            .map(|secret| secret.chars().count())
-            .max()
-            .unwrap_or(0)
+    /// Returns the byte offset, on a character boundary, of the start of the longest suffix of `text` that is a
+    /// strict prefix of a declared secret, or the length of `text` when there is none. The turn loop holds back the
+    /// text from that offset, so that a secret cut between two fragments is masked.
+    pub(crate) fn pending_secret_start(&self, text: &str) -> usize {
+        text.char_indices()
+            .map(|(offset, _)| offset)
+            .find(|&offset| {
+                text.get(offset..).is_some_and(|suffix| {
+                    self.secrets
+                        .iter()
+                        .any(|secret| suffix.len() < secret.len() && secret.starts_with(suffix))
+                })
+            })
+            .unwrap_or(text.len())
+    }
+
+    /// Returns the byte ranges `[begin, end)` of the occurrences of declared secrets that [`Redactor::redact`]
+    /// masks in `text`, in masking order: the scan goes left to right, masks the longest secret that starts at
+    /// each position, and never overlaps. The turn loop retreats its cut to the beginning of an occurrence it
+    /// would otherwise fall inside (`../runtime/turn.sdd`).
+    pub(crate) fn occurrences(&self, text: &str) -> Vec<(usize, usize)> {
+        let mut ranges = Vec::new();
+        let mut rest = text;
+        let mut begin = 0usize;
+        while let Some(first) = rest.chars().next() {
+            if let Some(secret) = self
+                .secrets
+                .iter()
+                .find(|secret| rest.starts_with(secret.as_str()))
+            {
+                let end = begin.saturating_add(secret.len());
+                ranges.push((begin, end));
+                rest = rest.get(secret.len()..).unwrap_or_default();
+                begin = end;
+            } else {
+                let end = begin.saturating_add(first.len_utf8());
+                rest = rest.get(first.len_utf8()..).unwrap_or_default();
+                begin = end;
+            }
+        }
+        ranges
     }
 
     /// Returns `value` where every string, object value and object key is masked as [`Redactor::redact`] does.
@@ -349,7 +382,11 @@ mod tests {
                 "the message must not contain the refused string, got {message}"
             );
         }
-        assert_eq!(redactor.longest_secret_len(), 0, "nothing was retained");
+        assert_eq!(
+            redactor.pending_secret_start("abcdef"),
+            6,
+            "nothing was retained, so no suffix is held"
+        );
         assert_eq!(
             redactor.redact("a secret redacted"),
             "a secret redacted",
@@ -390,28 +427,97 @@ mod tests {
     }
 
     #[test]
-    fn longest_secret_len_counts_characters_of_the_longest_secret() {
+    fn only_a_secret_start_is_reported() {
+        // Scenario: seul un début de secret est signalé
         let mut redactor = Redactor::new();
-        assert_eq!(redactor.longest_secret_len(), 0, "no secret gives zero");
         redactor
-            .add_secret("s3cr3t")
+            .add_secret("abcdef")
             .expect("six characters are accepted");
-        assert_eq!(redactor.longest_secret_len(), 6, "one secret of six characters");
-        redactor
-            .add_secret("longer-secret")
-            .expect("thirteen characters are accepted");
-        redactor
-            .add_secret("\u{e9}".repeat(7))
-            .expect("seven multi-byte characters are accepted");
         assert_eq!(
-            redactor.longest_secret_len(),
-            13,
-            "the longest is counted in characters, not in bytes"
+            redactor.pending_secret_start("xx abc"),
+            3,
+            "`abc` is a strict prefix of the secret: the pending start is byte 3"
         );
-        let mut accents = Redactor::new();
-        accents
-            .add_secret("\u{e9}".repeat(8))
-            .expect("eight multi-byte characters are accepted");
-        assert_eq!(accents.longest_secret_len(), 8, "eight characters, sixteen bytes");
+        assert_eq!(
+            redactor.pending_secret_start("xx abd"),
+            6,
+            "`abd` is not a prefix of the secret: no suffix is held, the whole text is the length"
+        );
+        assert_eq!(
+            redactor.pending_secret_start("abcdef"),
+            6,
+            "a complete occurrence is not a pending start: it is masked when emitted"
+        );
+        assert_eq!(
+            redactor.pending_secret_start(""),
+            0,
+            "an empty text holds nothing, at byte 0"
+        );
+        assert_eq!(
+            redactor.pending_secret_start("abc"),
+            0,
+            "a text that is itself a strict prefix holds from byte 0"
+        );
+    }
+
+    #[test]
+    fn pending_secret_start_without_secret_reports_the_whole_text() {
+        let redactor = Redactor::new();
+        assert_eq!(
+            redactor.pending_secret_start("anything goes"),
+            13,
+            "no secret is declared, so no suffix is held"
+        );
+    }
+
+    #[test]
+    fn pending_secret_start_reports_bytes_on_character_boundaries() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("\u{e9}".repeat(6))
+            .expect("six characters are accepted");
+        assert_eq!(
+            redactor.pending_secret_start("\u{e9}a\u{e9}"),
+            3,
+            "the `\u{e9}` at the end starts at byte 3 of `\u{e9}a\u{e9}`, not at the character index 2"
+        );
+        assert_eq!(
+            redactor.pending_secret_start("a \u{e9}\u{e9}"),
+            2,
+            "the longest strict-prefix suffix of `a \u{e9}\u{e9}` is `\u{e9}\u{e9}`, from byte 2"
+        );
+    }
+
+    #[test]
+    fn pending_secret_start_keeps_the_longest_suffix() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("aXbcdef")
+            .expect("seven characters are accepted");
+        redactor
+            .add_secret("Ybcdefg")
+            .expect("seven characters are accepted");
+        assert_eq!(
+            redactor.pending_secret_start("aXYbcdef"),
+            2,
+            "the suffix `Ybcdef` (byte 2) is the longest strict prefix, longer than `bcdef` at byte 3"
+        );
+    }
+
+    #[test]
+    fn occurrences_follow_the_masking_scan() {
+        // Scenario: les occurrences suivent le balayage du masquage
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("zabcdef")
+            .expect("seven characters are accepted");
+        redactor
+            .add_secret("abcdef")
+            .expect("six characters are accepted");
+        assert_eq!(
+            redactor.occurrences("zzabcdef abcdef"),
+            [(1, 8), (9, 15)],
+            "the longest secret is masked first and the shorter occurrence it overlaps is not returned, in masking order"
+        );
     }
 }
