@@ -15,7 +15,8 @@ Accepts:
     caractères, pas en octets) est refusée.
   @Redactor::redact: un texte.
   @Redactor::redact_json: une valeur `serde_json::Value`.
-  @Redactor::longest_secret_len (`pub(crate)`, pour le report du masquage des fragments de la boucle de tour) : aucun argument ; rend le nombre de caractères du plus long secret déclaré, zéro s'il n'y en a aucun.
+  @Redactor::pending_secret_start (`pub(crate)`, pour le report du masquage des fragments de la boucle de tour ; remplace `longest_secret_len`) : un texte ; rend la position (en octets, sur une frontière de caractère) du début du plus long suffixe du texte qui est un préfixe strict d'un secret déclaré, ou la longueur du texte s'il n'y en a pas.
+  @Redactor::occurrences (`pub(crate)`, pour la coupe du masquage des fragments de la boucle de tour) : un texte ; rend les intervalles `[début, fin)` en octets des occurrences que @Redactor::redact masque dans le texte, dans l'ordre du balayage : de gauche à droite, le plus long secret d'abord à chaque position, sans recouvrement.
 
 Returns:
   @Redactor::add_secret: `Ok(())` si le secret est retenu ou ignoré (chaîne vide) ; sinon l'erreur ci-dessous.
@@ -85,6 +86,16 @@ Scenario: le Debug cache les secrets
   When formaté avec Debug
   Then le texte ne contient pas `s3cr3t`
 
+Scenario: seul un début de secret est signalé
+  Given le secret `abcdef`
+  When on demande le début en attente de `xx abc`, de `xx abd`, de `abcdef` et de ``
+  Then les positions sont 3, la longueur du texte, la longueur du texte et 0
+
+Scenario: les occurrences suivent le balayage du masquage
+  Given les secrets `zabcdef` et `abcdef`
+  When on demande les occurrences de `zzabcdef abcdef`
+  Then le résultat vaut `[(1, 8), (9, 15)]`, l'occurrence `abcdef` qui chevauche la région masquée `[1, 8)` n'est pas rendue
+
 Scenario: secret vide ignoré
   Given un redactor auquel un secret vide est ajouté
   When on masque `hello`
@@ -115,3 +126,4 @@ Tasks:
   [x] #6 La variante `SecretTooShort` est ajoutée à `SessionError` (`./error.rs`, hors `Owns` de cette spec) : voir `./error.sdd` #4.
       Validé le 2026-10-29 par le développeur principal.
   [x] #P11 Substitution `*redacted secret*` à la place de `***` (Décision du 2026-11-01 (accord du développeur principal)) : constante `MASK` de ./redact.rs, erreur `SecretInPlaceholder` (nouvelle variante de ./error.sdd, Display sans le secret), tous les tests et specs qui attendent `***` mis à jour (redact, audit, run, native, turn, config, title...) ; les Scenarios ci-dessus. Idempotence prouvée par un test.
+  [x] `pending_secret_start` remplace `longest_secret_len` (streaming, 2026-12-23, ../runtime/turn.sdd #8) : test du Scenario d'abord.

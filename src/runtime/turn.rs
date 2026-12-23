@@ -450,27 +450,16 @@ impl<'red> Masker<'red> {
         (!text.is_empty()).then_some(text)
     }
 
-    /// Byte offset up to which the pending text can be emitted: all of it but the last `longest secret - 1` characters,
-    /// moved forward when a secret straddles that offset.
+    /// Byte offset up to which the pending text can be emitted: all of it but the longest suffix that is a strict
+    /// prefix of a declared secret (`Redactor::pending_secret_start`), retreated to the beginning of a complete
+    /// occurrence the cut would otherwise fall inside (`Redactor::occurrences`).
     fn cut(&self) -> usize {
-        let hold = self.redactor.longest_secret_len().saturating_sub(1);
-        let kept_chars = self.pending.chars().count().saturating_sub(hold);
-        self.pending
-            .char_indices()
-            .map(|(offset, _)| offset)
-            .chain(std::iter::once(self.pending.len()))
-            .skip(kept_chars)
-            .find(|&offset| self.splits_cleanly(offset))
-            .unwrap_or(self.pending.len())
-    }
-
-    /// Tells whether masking the text on each side of `offset` gives the same as masking it whole, that is whether no
-    /// secret straddles the offset.
-    fn splits_cleanly(&self, offset: usize) -> bool {
-        self.pending.split_at_checked(offset).is_none_or(|(head, tail)| {
-            format!("{}{}", self.redactor.redact(head), self.redactor.redact(tail))
-                == self.redactor.redact(&self.pending)
-        })
+        let start = self.redactor.pending_secret_start(&self.pending);
+        self.redactor
+            .occurrences(&self.pending)
+            .iter()
+            .find(|&&(begin, end)| begin < start && start < end)
+            .map_or(start, |&(begin, _)| begin)
     }
 }
 
@@ -1500,7 +1489,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
 mod tests {
     use std::collections::{BTreeMap, HashSet, VecDeque};
     use std::pin::Pin;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock, PoisonError};
     use std::time::Duration;
 
@@ -1521,10 +1510,10 @@ mod tests {
     };
     use crate::scratchpad::{Presentation, Scratchpad, ScratchpadEngine, ScratchpadLimits};
     use crate::session::{
-        AgentRef, BoundaryKind, CancelHandle, DiscardCause, EventKind, InMemoryStore, LabelAuthor, Message,
-        ModelSnapshot, NativeTool, Outcome, Reasoning, RecordingSink, Redactor, ReviewState, Segment,
-        SegmentContext, SessionEdits, SessionError, SessionId, SessionResult, SessionState, SessionStore,
-        TaggedValue, ToolCall, TurnId, TurnLock, TurnPermit, review_state,
+        AgentRef, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, InMemoryStore,
+        LabelAuthor, Message, ModelSnapshot, NativeTool, Outcome, Reasoning, RecordingSink, Redactor,
+        ReviewState, Segment, SegmentContext, SessionEdits, SessionError, SessionId, SessionResult,
+        SessionState, SessionStore, TaggedValue, ToolCall, TurnId, TurnLock, TurnPermit, review_state,
     };
 
     // --- doubles -------------------------------------------------------------------------------------------------
@@ -1836,6 +1825,82 @@ mod tests {
         Arc::new(builder.build().expect("the engine must build"))
     }
 
+    /// A sink that calls a hook on every event, just before recording it.
+    struct HookedSink {
+        inner: Arc<RecordingSink>,
+        hook: EventHook,
+    }
+
+    impl EventSink for HookedSink {
+        fn emit(&self, event: Event) {
+            (self.hook)(&event.kind);
+            self.inner.emit(event);
+        }
+    }
+
+    /// The hook of the [`HookedSink`] of the assembly: called on every event, just before it is recorded.
+    type EventHook = Arc<dyn Fn(&EventKind) + Send + Sync>;
+
+    /// The sink hook of the [`DeltaProbe`] tests: notes in `seen` that a delta was observed.
+    fn delta_seen(seen: Arc<AtomicBool>) -> EventHook {
+        Arc::new(move |kind: &EventKind| {
+            if probe_delta(kind) {
+                seen.store(true, Ordering::SeqCst);
+            }
+        })
+    }
+
+    /// The delta kinds the [`DeltaProbe`] observation watches.
+    fn probe_delta(kind: &EventKind) -> bool {
+        matches!(
+            kind,
+            EventKind::TextDelta { .. } | EventKind::ReasoningDelta { .. }
+        )
+    }
+
+    /// A provider that emits two fragments, notes between them whether the loop had already emitted the matching
+    /// delta, then answers. A masker that holds back the stream would not have emitted it yet at that point
+    /// (Scenario: un secret long ne retient pas le flux).
+    struct DeltaProbe {
+        /// Set by the sink hook when the first matching delta arrives.
+        seen: Arc<AtomicBool>,
+        /// Set by the provider between its two fragments: whether `seen` was already true.
+        noted: Arc<AtomicBool>,
+        /// Whether the fragments are reasoning fragments instead of text ones.
+        reasoning: bool,
+    }
+
+    impl DeltaProbe {
+        fn fragment(&self, text: &str) -> InferenceFragment {
+            if self.reasoning {
+                InferenceFragment::Reasoning(text.to_owned())
+            } else {
+                InferenceFragment::Text(text.to_owned())
+            }
+        }
+    }
+
+    impl InferenceProvider for DeltaProbe {
+        fn complete(&self, _request: InferenceRequest) -> impl Future<Output = Reply> + Send {
+            std::future::ready(say("Bonjour, le monde."))
+        }
+
+        fn stream_events<F>(
+            &self,
+            _request: InferenceRequest,
+            mut fragments: F,
+        ) -> impl Future<Output = Reply> + Send
+        where
+            F: FnMut(InferenceFragment) + Send,
+        {
+            fragments(self.fragment("Bonjour, "));
+            self.noted
+                .store(self.seen.load(Ordering::SeqCst), Ordering::SeqCst);
+            fragments(self.fragment("le monde."));
+            std::future::ready(say("Bonjour, le monde."))
+        }
+    }
+
     /// What a test changes in the default assembly.
     struct Options {
         session: &'static str,
@@ -1858,6 +1923,9 @@ mod tests {
         context: SegmentContext,
         /// The context size given to the profile, read back by the `ContextUsage` gauge of the turn loop.
         profile_context: u64,
+        /// A hook called on every event the assembly sink receives, just before it is recorded: the tests that need
+        /// to see an event while the provider is still streaming use it.
+        on_event: Option<EventHook>,
     }
 
     impl Options {
@@ -1879,6 +1947,7 @@ mod tests {
                 reasoning_cap: None,
                 context: segment_context(),
                 profile_context: 100_000,
+                on_event: None,
             }
         }
     }
@@ -1935,7 +2004,15 @@ mod tests {
         }
         let profile = profile.resolve(None).expect("the profile resolves");
         let clock = Arc::clone(&options.clock);
-        let events = Arc::clone(&sink);
+        let plain: Arc<RecordingSink> = Arc::clone(&sink);
+        let events: Arc<dyn EventSink> = if let Some(hook) = options.on_event {
+            Arc::new(HookedSink {
+                inner: Arc::clone(&sink),
+                hook,
+            })
+        } else {
+            plain
+        };
         let mut config = TurnConfig::new(clock, options.redactor, events, root.clone(), options.budget);
         if let Some(overrun) = options.overrun {
             config = config.with_overrun(overrun);
@@ -4760,8 +4837,8 @@ mod tests {
         );
         assert_eq!(
             out.first().map(String::as_str),
-            Some("hell"),
-            "but only after holding back the last five characters"
+            Some("hello "),
+            "but only after holding back the partial prefix `abc`"
         );
     }
 
@@ -4790,6 +4867,158 @@ mod tests {
             stream(&redactor, &["abcdefabcdef!"]).concat(),
             "*redacted secret**redacted secret*!",
             "two secrets in a row"
+        );
+    }
+
+    #[test]
+    fn the_cut_retreats_to_the_start_of_a_complete_occurrence() {
+        // Scenario: la coupe recule au début d'une occurrence complète
+        // Secret `abcabc`, fragments `x abcabc` then `!`.
+        assert_cut_retreats(&["abcabc"], &["x abcabc", "!"], "abcabc");
+        // Secrets `abcdef` and `defghi`, fragments `abcdef` then `ghi`: the whole-text masking masks
+        // only `abcdef`, `defghi` overlaps it without being masked.
+        assert_cut_retreats(&["abcdef", "defghi"], &["abcdef", "ghi"], "abcdef");
+        // Secrets `abcdef` and `abcdefgh`, fragments `abcdef` then `gh`: the whole text is the
+        // occurrence `abcdefgh`, masked in one piece.
+        assert_cut_retreats(&["abcdef", "abcdefgh"], &["abcdef", "gh"], "abcdefgh");
+    }
+
+    #[test]
+    fn nested_secrets_do_not_fool_the_cut() {
+        // Scenario: des secrets imbriqués ne trompent pas la coupe
+        let q = "qwe456";
+        let r = "rty123";
+        let mut redactor = Redactor::new();
+        for secret in [
+            format!("{q}{q}{r}{q}{r}{q}"), // QQRQRQ
+            format!("{r}{q}"),             // RQ
+            format!("{r}{q}{q}{r}{q}"),    // RQQRQ
+            format!("{q}{q}{r}"),          // QQR
+        ] {
+            redactor.add_secret(secret).expect("a secret is accepted");
+        }
+        let fragments = [
+            format!("{r}{r}{r}{q}{q}"), // RRRQQ
+            format!("{r}{q}{q}{r}{q}"), // RQQRQ
+            format!("{q}{r}"),          // QR
+            q.to_owned(),               // Q
+            format!("{q}{r}{r}{q}"),    // QRRQ
+        ];
+        let references: Vec<&str> = fragments.iter().map(String::as_str).collect();
+        let out = stream(&redactor, &references);
+        assert_eq!(
+            out.concat(),
+            redactor.redact(&fragments.concat()),
+            "the concatenation of the deltas equals the masking of the whole text, got {out:?}"
+        );
+    }
+
+    /// Builds a redactor over `secrets`, streams `fragments` through it and asserts the contract of the cut:
+    /// the concatenation of the deltas equals the masking of the whole text, and no delta carries a piece of
+    /// `occurrence` that the substitution cannot explain, so no delta reveals raw material of an occurrence
+    /// the whole-text masking masks.
+    fn assert_cut_retreats(secrets: &[&str], fragments: &[&str], occurrence: &str) {
+        let mut redactor = Redactor::new();
+        for secret in secrets {
+            redactor.add_secret(*secret).expect("a secret is accepted");
+        }
+        let out = stream(&redactor, fragments);
+        assert_eq!(
+            out.concat(),
+            redactor.redact(&fragments.concat()),
+            "the concatenation of the deltas equals the masking of the whole text, got {out:?}"
+        );
+        for delta in &out {
+            assert!(
+                !delta_shows_a_piece_of(delta, occurrence),
+                "the delta `{delta}` carries a piece of the occurrence `{occurrence}` masked by the whole-text masking"
+            );
+        }
+    }
+
+    /// Tells whether `delta` carries a piece of `occurrence` that the substitution `*redacted secret*` does not
+    /// itself contain: a piece the mask letters already cover says nothing about the occurrence, any other
+    /// piece reveals its raw material.
+    fn delta_shows_a_piece_of(delta: &str, occurrence: &str) -> bool {
+        const SUBSTITUTION: &str = "*redacted secret*";
+        occurrence.char_indices().any(|(begin, _)| {
+            let suffix = occurrence.get(begin..).unwrap_or_default();
+            // The prefixes of the suffix starting after its first character are the pieces of `occurrence`
+            // that begin at `begin`; the empty prefix is not a piece.
+            suffix.char_indices().skip(1).any(|(end, _)| {
+                suffix
+                    .get(..end)
+                    .is_some_and(|piece| !SUBSTITUTION.contains(piece) && delta.contains(piece))
+            })
+        })
+    }
+
+    // Scenario: un secret long ne retient pas le flux
+    #[tokio::test]
+    async fn a_long_secret_does_not_hold_the_stream() {
+        let mut redactor = Redactor::new();
+        let secret = "x".repeat(900);
+        redactor.add_secret(secret).expect("a long secret is accepted");
+        let seen = Arc::new(AtomicBool::new(false));
+        let noted = Arc::new(AtomicBool::new(false));
+        let options = Options {
+            redactor,
+            on_event: Some(delta_seen(Arc::clone(&seen))),
+            ..Options::named("t-long-secret")
+        };
+        let (mut runner, parts) = assemble(
+            DeltaProbe {
+                seen: Arc::clone(&seen),
+                noted: Arc::clone(&noted),
+                reasoning: false,
+            },
+            options,
+        );
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert!(
+            noted.load(Ordering::SeqCst),
+            "the first TextDelta was emitted before the second fragment arrived"
+        );
+        assert_eq!(
+            deltas(&parts),
+            ["Bonjour, ", "le monde."],
+            "a long secret holds back nothing that is not a beginning of it"
+        );
+    }
+
+    // Scenario: un secret long ne retient pas le flux (les fragments de raisonnement)
+    #[tokio::test]
+    async fn a_long_secret_does_not_hold_the_reasoning_stream() {
+        let mut redactor = Redactor::new();
+        let secret = "x".repeat(900);
+        redactor.add_secret(secret).expect("a long secret is accepted");
+        let seen = Arc::new(AtomicBool::new(false));
+        let noted = Arc::new(AtomicBool::new(false));
+        let options = Options {
+            redactor,
+            reasoning_cap: Some(1000),
+            on_event: Some(delta_seen(Arc::clone(&seen))),
+            ..Options::named("t-long-secret-reasoning")
+        };
+        let (mut runner, parts) = assemble(
+            DeltaProbe {
+                seen: Arc::clone(&seen),
+                noted: Arc::clone(&noted),
+                reasoning: true,
+            },
+            options,
+        );
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert!(
+            noted.load(Ordering::SeqCst),
+            "the first ReasoningDelta was emitted before the second fragment arrived"
+        );
+        assert_eq!(
+            reasoning_deltas(&parts),
+            ["Bonjour, ", "le monde."],
+            "a long secret holds back nothing that is not a beginning of it"
         );
     }
 

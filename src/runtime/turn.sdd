@@ -108,7 +108,7 @@ Depends on:
 
 Can modify:
   ../session/state.rs: mutateurs `pub(crate)` nécessaires à la boucle (historique, segments, pad, compteurs, signaux), avec leur spec ../session/state.sdd et leurs tests.
-  ../session/redact.rs: `Redactor::longest_secret_len` (`pub(crate)`) pour le report du masquage des fragments, avec sa spec ../session/redact.sdd.
+  ../session/redact.rs: `Redactor::pending_secret_start` et `Redactor::occurrences` (`pub(crate)`) pour le report du masquage des fragments, avec sa spec ../session/redact.sdd.
 
 Scenario: réponse sans outil
   Given un fournisseur scripté qui répond « bonjour »
@@ -194,6 +194,21 @@ Scenario: outil inconnu
   Given un fournisseur qui demande un outil `inconnu`
   When run_turn s'exécute
   Then le modèle reçoit un résultat d'erreur qui nomme l'outil et le tour continue
+
+Scenario: un secret long ne retient pas le flux
+  Given un secret de 900 caractères déclaré au @Redactor et un fournisseur qui émet `Bonjour, ` puis `le monde.`, aucun n'étant un début du secret
+  When le tour s'exécute
+  Then le premier `TextDelta` vaut `Bonjour, ` et est émis avant l'arrivée du second fragment ; il en va de même pour les fragments de raisonnement
+
+Scenario: la coupe recule au début d'une occurrence complète
+  Given les secrets `abcabc` (fragments `x abcabc` puis `!`), puis `abcdef` et `defghi` (fragments `abcdef` puis `ghi`), puis `abcdef` et `abcdefgh` (fragments `abcdef` puis `gh`)
+  When les fragments sont masqués en flux
+  Then aucun delta ne porte un morceau d'une occurrence masquée par le masquage du texte entier, et la concaténation des deltas égale ce masquage
+
+Scenario: des secrets imbriqués ne trompent pas la coupe
+  Given avec Q = `qwe456` et R = `rty123` les secrets QQRQRQ, RQ, RQQRQ et QQR, et les fragments RRRQQ, RQQRQ, QR, Q, QRRQ (lettres développées)
+  When ils sont masqués en flux
+  Then la concaténation des deltas égale le masquage du texte entier
 
 Scenario: secret absent des sorties
   Given un secret déclaré au @Redactor et un modèle qui le répète, y compris coupé entre deux fragments
@@ -431,3 +446,5 @@ Tasks:
       Validé le 2026-12-21 par Claude Sonnet via `claude-validate` (PASS) : mesures @Clock, réessais, TTFT, cumuls, débit et absence si `inference_ms` nul conformes ; finalisation `Failed` sans signaux ni sauvegarde sur `SessionError` de `drive`, sans `TurnLeaseLost` si le bail est perdu simultanément, selon décisions du développeur principal ; `scripts/check` complet vert (1715 tests).
   [x] #19 Issue #49 — dans ./turn.rs uniquement, émettre `ContextUsage` après chaque réponse et `ContextCompacted` après compaction réussie ; écrire d'abord le Scenario de jauge.
       Validé le 2026-12-21 par Claude Sonnet via `claude-validate` (PASS) : émission après `record_usage`, valeurs `used`/`max`/`estimated`, compaction réussie seulement et absence sur échec/annulation conformes ; ordre `ContextUsage` → `ContextCompacted` → `ContextUsage` confirmé par le développeur principal ; `scripts/check` complet vert.
+  [x] #8 Report du masquage (2026-12-23, précise #4) : ne retenir que le suffixe qui est un préfixe strict d'un secret (`Redactor::pending_secret_start`), jamais `longueur - 1` caractères d'office. La coupe ne tombe jamais à l'intérieur d'une occurrence complète : elle recule à son début. Constaté chez l'hôte : un jeton de 917 caractères retenait toute réponse plus courte jusqu'à la fin. Tests d'abord (Scenario « un secret long ne retient pas le flux » ; les Scenario de secret coupé restent verts). Version 0.7.4.
+  [x] #9 (validation du 2026-12-23) : la coupe se décide sur les OCCURRENCES, pas en comparant des chaînes masquées (deux masquages partiels peuvent coïncider avec le masquage entier alors que la coupe traverse une occurrence). Occurrences parcourues comme le fait @Redactor::redact (de gauche à droite, le plus long secret d'abord, sans recouvrement) ; si l'une vérifie `début < coupe < fin`, la coupe vaut son début. `splits_cleanly` disparaît. Tests d'abord (les deux Scenarios, vus échouer au moins pour le second). Puis version 0.7.4 (Cargo.toml, Cargo.lock, et le CHANGELOG s'il existe).
