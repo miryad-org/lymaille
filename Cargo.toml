@@ -1,6 +1,6 @@
 [package]
 name = "lymaille"
-version = "0.7.4"
+version = "0.7.5"
 edition = "2024"
 rust-version = "1.95.0"
 description = "Library to run an LLM as a durable work agent: persistent sessions, a Rhai scratchpad, lazily discovered toolsets."

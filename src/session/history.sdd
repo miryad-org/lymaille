@@ -12,6 +12,7 @@ Exposes:
   @Message
   @DiscardCause
   @ToolCall
+  @ToolOutcome
   @Reasoning
   @History
 
@@ -19,7 +20,7 @@ Accepts:
   @History::push: un @Message et l'@Timestamp de son ajout.
   @History::push_user_during_turn: le texte d'un message utilisateur reçu pendant un tour et l'@Timestamp de son ajout.
   @Message: `System`, `User`, `Assistant` (texte, @Reasoning optionnel, @ToolCall), `ToolResult` (identifiant d'appel, nom de tool, contenu
-    tel que reçu par le modèle, taille d'origine si tronqué), `Boundary` (@BoundaryKind) et `Discarded` (@DiscardCause, @Reasoning optionnel).
+    tel que reçu par le modèle, taille d'origine si tronqué, @ToolOutcome facultatif : durée d'exécution et texte d'échec masqué, pour la relecture seule), `Boundary` (@BoundaryKind) et `Discarded` (@DiscardCause, @Reasoning optionnel).
     Chaque variante porte un instant optionnel (@Timestamp), posé par les API d'ajout et lu par un accesseur en lecture seul.
   @DiscardCause: `Empty` (réponse sans texte ni appel d'outil) ou `Truncated` (réponse coupée par la limite de sortie, sans texte ni appel d'outil) ; se sérialise en `empty` et `truncated`.
   @ToolCall: identifiant, nom du tool, arguments JSON.
@@ -55,6 +56,8 @@ Depends on:
   serde_json
 
 Can modify:
+  ./mod.rs — ré-export de @ToolOutcome
+  ../lib.rs — ré-export de @ToolOutcome
   ../runtime/turn.rs: les trois `match` exhaustifs sur @Message (estimation de caractères, décompte des appels et du raisonnement) reçoivent une branche `Discarded` qui compte zéro ; rien d'autre (la logique de la réponse vide est dans ../runtime/turn.sdd #9).
   ../context/replay.rs: branche `Discarded` sans raisonnement à renvoyer, avec sa spec ../context/replay.sdd et ses tests.
   ../context/strategy.rs: branches `Discarded` du rendu pour le résumeur (rien n'est rendu), avec sa spec ../context/strategy.sdd et ses tests.
@@ -108,7 +111,13 @@ Scenario: un historique sans horodatage se relit
   When il est relu puis sérialisé
   Then aucun message ne porte d'instant et aucun instant n'est écrit
 
+Scenario: l'issue d'un appel est conservée et facultative
+  Given un état écrit sans `outcome`, puis un résultat d'outil portant une durée et une erreur
+  When ils sont relus
+  Then le premier se relit sans `outcome`, le second à l'identique ; `outcome` ne part jamais dans la requête au modèle
+
 Tasks:
+  [x] #152-miryad-core : `ToolResult` porte un champ facultatif `outcome { duration_ms, error }` (absent des états déjà persistés, qui restent lisibles : `serde(default)` et non sérialisé quand absent ; `Message::tool_result` inchangé, un bâtisseur `with_outcome` l'ajoute). `error` est le texte d'échec masqué, absent quand l'appel a réussi. Tests d'abord : aller-retour avec et sans, lecture d'un état ancien.
   [x] #5 `miryad-org/lymaille#26` (lot 0.5.0, `agent-sessions/session#FR-19`, `AC-17`) : tests des deux Scenarios d'horodatage ci-dessus vus échouer, puis implémentation — instant optionnel sur chaque variante de @Message (accesseur en lecture, écriture réservée aux API d'ajout), @Timestamp ajouté aux signatures de @History::push et @History::push_user_during_turn (rupture assumée pour la 0.5.0, même famille que @SessionState::new qui prend déjà un @Timestamp). La version de format est portée par ./format.sdd #4 ; les mutateurs de ../session/state.sdd #12 prennent l'instant en argument.
       Validé le 2026-12-01 (validator, mutants tués sur skip_serializing_if, transmission d'instant et strip de requête ; scripts/check complet vert, 1562 tests). Part hors périmètre régularisée ici sur décision du développeur, à la manière de ../runtime/turn.sdd #12 : la rupture de signature a forcé des adaptations de compilation sans aucune décision de comportement dans ../session/title.rs (un motif `Message::User { content, .. }` en production, six appels de test horodatés), ../agents/summarizer.rs et ./config.rs (appels et motifs de test uniquement). Deux points acceptés par le développeur le 2026-12-01 : le mutant survivant du `skip_serializing_if` porté par la seule variante @Message::System (aucun chemin de production n'empile de System horodaté dans un historique, les variantes sont traitées uniformément) ; « écriture réservée aux API d'ajout » tenue par l'API et la discipline interne (mutateur privé `stamp`, @Message::at() lecture seule), le compilateur ne pouvant interdire la construction par littérale de variante sur une énumération à champs publics.
   [x] #4 Variante `Discarded` et type @DiscardCause (lot 0.2-A1, `agent-sessions/session#FR-16`) : tests puis implémentation. Une variante ajoutée à une énumération `#[non_exhaustive]` de la crate oblige les `match` internes à la traiter : ils sont listés dans les specs de ../runtime/turn.sdd, ../context/strategy.sdd, ../context/replay.sdd, ../agents/inference.sdd et ../agents/rig.sdd.

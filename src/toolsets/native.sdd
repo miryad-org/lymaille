@@ -149,7 +149,20 @@ Scenario: sans la feature, le tool n'a pas d'argument de recherche
   When la définition du tool `skill` est lue
   Then elle ne déclare ni `query` ni `limit`, et le tool se comporte comme avant
 
+Scenario: la règle du point-virgule est celle de Rhai
+  Given le skill intégré et la description de `rhai_pad`
+  When on exécute `1 + 1; 2 + 2`, `1 + 1 2 + 2`, `if true { 1 } 2 + 2`, `fn f() { 3 } f()` et `let a = if true { 1 } else { 2 } a`
+  Then ils donnent 4, une erreur, 4, 3 et une erreur (un `if` employé comme expression exige son `;`), et les deux textes disent exactement cela (la phrase de ../runtime/definition.sdd, mot pour mot dans le skill)
+
+Scenario: l'événement d'un skill dit ce qui a été exécuté
+  Given le tool `skill` sans la feature `embedder`
+  When il est appelé avec `query`
+  Then l'événement porte `form: "list"`, comme la réponse rendue
+
 Tasks:
+  [x] 0.7.5 corrections de validation : règle du `;` exacte dans le skill ; `form` dérivée de ce qui est exécuté. Tests d'abord.
+  [x] #50 Le skill intégré `rhai-pad` énonce la règle du `;` (obligatoire entre deux instructions, omis seulement après la dernière expression, dont la valeur est rendue), vérifiée par un script comme les autres affirmations ; test d'abord.
+  [x] #51 `SkillTool` implémente `NativeTool::event` (../session/native_tool.sdd) : forme `list` sans argument, `search` avec `query`, `load` avec `name` (et `document`) ; `result` porte le texte rendu pour `list` et `search`, rien pour `load` ; `error` porte le texte d'erreur. Test d'abord.
   [x] #5 Les quatre pièges de Rhai dans le corps du skill intégré `rhai-pad` (lot 0.2-B3, `agent-sessions/scratchpad#FR-9`, `AC-14`, `miryad-org/lymaille#3`) : le Scenario « les pièges de Rhai … sont vrais » d'abord (rouge faute du texte), puis le texte, dans l'ordre fixé par `Must`. Le texte reste en anglais et chaque affirmation s'exécute (`built_in_claims_hold_in_the_scratchpad` est étendu ou doublé d'un test voisin). Le gabarit du skill ne change pas de forme.
       Validé le 2026-11-04 (validator, après un FAIL d'abord : la demie-affirmation « backtick ordinaire entre guillemets » est exécutée à son tour et discriminante ; ordre du Must respecté, les quatre pièges exécutés avec le verdict annoncé, mutants sans survivant).  [x] #1 Tests puis implémentation, vérifié le 2026-10-30.
       Livré le 2026-10-30 (implémentation, à valider par le développeur principal). Écarts et choix posés, à relire :

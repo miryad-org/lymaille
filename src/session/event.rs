@@ -33,6 +33,28 @@ pub enum EventKind {
     Script(ScriptRecord),
     /// An MCP call was made.
     McpCall(McpRecord),
+    /// A call of the `skill` tool. Carries the form of the call, its arguments and its outcome: the rendered text of a
+    /// `list` or a `search`, nothing for a `load`, or the text of an error. Every text is masked and bounded, as the
+    /// texts of a [`ScriptRecord`].
+    SkillCall {
+        /// Form of the call: `list`, `search` or `load`.
+        form: String,
+        /// Text of the query of a `search` form.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        query: Option<String>,
+        /// Name of the skill of a `load` form.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Name of the annex document of a `load` form.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        document: Option<String>,
+        /// Rendered text of a `list` or a `search` call. Absent for a `load` and for a failed call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result: Option<String>,
+        /// Text of the error of a failed call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     /// A reconnection to an MCP server is attempted after a loss of the connection. One event per attempt. Carries the role
     /// of the server, never an argument nor a secret.
     McpReconnect {
@@ -291,13 +313,14 @@ mod tests {
     use crate::clock::Timestamp;
     use crate::session::{EventSink as _, Outcome, RunId, SessionId, TurnId};
 
-    /// Names of the twenty-four variants of [`EventKind`], in the order of [`one_of_each_kind`].
-    const ALL_VARIANTS: [&str; 24] = [
+    /// Names of the twenty-five variants of [`EventKind`], in the order of [`one_of_each_kind`].
+    const ALL_VARIANTS: [&str; 25] = [
         "TokenUsage",
         "TodoChanged",
         "MemoryChanged",
         "Script",
         "McpCall",
+        "SkillCall",
         "McpReconnect",
         "TargetOpened",
         "Overrun",
@@ -363,6 +386,18 @@ mod tests {
         ))
     }
 
+    /// A call of the `skill` tool: a search that answered.
+    fn skill_call_sample() -> EventKind {
+        EventKind::SkillCall {
+            form: "search".to_owned(),
+            query: Some("deploy".to_owned()),
+            name: None,
+            document: None,
+            result: Some("- deploy (score 1.0000): Deploy to production".to_owned()),
+            error: None,
+        }
+    }
+
     /// One event of each kind, with the name of its variant, so that a test can check that none is left out.
     fn one_of_each_kind() -> Vec<(&'static str, EventKind)> {
         vec![
@@ -383,6 +418,7 @@ mod tests {
             ),
             ("Script", script_sample()),
             ("McpCall", mcp_call_sample()),
+            ("SkillCall", skill_call_sample()),
             ("McpReconnect", reconnect_sample()),
             ("TargetOpened", target_opened_sample()),
             ("Overrun", EventKind::Overrun { elapsed_ms: 90_000 }),
@@ -497,6 +533,7 @@ mod tests {
             EventKind::MemoryChanged { .. } => "MemoryChanged",
             EventKind::Script(_) => "Script",
             EventKind::McpCall(_) => "McpCall",
+            EventKind::SkillCall { .. } => "SkillCall",
             EventKind::McpReconnect { .. } => "McpReconnect",
             EventKind::TargetOpened { .. } => "TargetOpened",
             EventKind::Overrun { .. } => "Overrun",
@@ -571,7 +608,7 @@ mod tests {
         let kinds = one_of_each_kind();
         assert!(
             kinds.iter().map(|(name, _)| *name).eq(ALL_VARIANTS),
-            "the samples must cover each of the twenty-four variants of EventKind, in order"
+            "the samples must cover each of the twenty-five variants of EventKind, in order"
         );
         for (name, kind) in &kinds {
             assert_eq!(
@@ -644,6 +681,45 @@ mod tests {
             back, json,
             "the variant and its fields must keep their contract names, json was {back}"
         );
+    }
+
+    #[test]
+    fn skill_call_json_name_is_stable() {
+        // Tâche (event.sdd #51) : la variante `SkillCall` porte un nom JSON stable et fait l'aller-retour ; les
+        // optionnels absents sont omis du JSON.
+        let samples = serde_json::json!([
+            {
+                "session": "session-1",
+                "at": 17,
+                "kind": {
+                    "SkillCall": {
+                        "form": "search",
+                        "query": "deploy",
+                        "result": "- deploy (score 1.0000): Deploy to production"
+                    }
+                }
+            },
+            {
+                "session": "session-1",
+                "at": 18,
+                "kind": {
+                    "SkillCall": {
+                        "form": "load",
+                        "name": "deploy",
+                        "document": "queries"
+                    }
+                }
+            }
+        ]);
+        for sample in samples.as_array().expect("the samples are a list") {
+            let event: Event =
+                serde_json::from_value(sample.clone()).expect("a SkillCall event deserializes");
+            let back = serde_json::to_value(&event).expect("the SkillCall event serializes");
+            assert_eq!(
+                back, *sample,
+                "the variant and its fields must keep their contract names, and the absent optionals must be omitted, json was {back}"
+            );
+        }
     }
 
     /// Statistics of a completed turn, with the optional values present and one attempt without a text fragment.

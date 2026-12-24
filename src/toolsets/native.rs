@@ -17,7 +17,7 @@ use super::{ResolvedContext, SessionMeta, Skill, ToolsetsError, ToolsetsResult, 
 #[cfg(feature = "embedder")]
 use crate::modules::{ModulesError, SemanticIndex};
 use crate::scratchpad::{ScratchpadLimits, ScratchpadResult, limits_notice, truncate_middle};
-use crate::session::{CancelHandle, NativeTool, Redactor};
+use crate::session::{CancelHandle, EventKind, NativeTool, Redactor};
 
 /// Name of the built-in skill that teaches the `rhai_pad` tool: the one reserved skill name, refused by toolsets and by
 /// assembly (`agent-sessions/toolsets#FR-18`, `miryad-org/lymaille#24`). It is the name [`builtin_rhai_pad_skill`] gives, from this
@@ -36,7 +36,7 @@ const BUILTIN_DESCRIPTION: &str = "Run a Rhai script in this session's scratchpa
 const BUILTIN_BODY: &str = "Use `rhai_pad` to run one Rhai script in this session's scratchpad.
 
 How a call works:
-- The result is the value of the last statement; a final `;` does not hide it (`1 + 1;` gives 2). A `let`, a loop, an `if` without `else` that is not taken, a `fn` definition and `print(...)` give `()`: end the script with the variable you want to read.
+- The result is the value of the last statement. Statements are separated by `;` (none needed after the `}` of an `if`, `for`, `while` or `fn` statement); the last expression needs none either, and its value is returned. A final `;` does not hide it (`1 + 1;` gives 2). A `let`, a loop, an `if` without `else` that is not taken, a `fn` definition and `print(...)` give `()`: end the script with the variable you want to read.
 - `let` variables and `fn` definitions persist to the next call of this session.
 - Text printed with `print` comes back before the result.
 - Call the functions of a module as `module::function(arguments)`.
@@ -498,6 +498,41 @@ impl NativeTool for SkillTool {
             Box::pin(std::future::ready(outcome))
         }
     }
+
+    /// Reports the call: the form that was actually executed (`search` with a `query` when the tool searches, `load`
+    /// with a `name`, `list` otherwise), the arguments as given — already masked by the turn loop — and the outcome
+    /// as rendered text for a `list` or a `search`, or as an error text. A `load` carries no rendered text
+    /// (`native.sdd #51`). Without the `embedder` feature a `query` is not read, the call is a `list`
+    /// (Scenario « l'événement d'un skill dit ce qui a été exécuté »).
+    fn event(&self, arguments: &Value, outcome: Result<&str, &str>) -> Option<EventKind> {
+        let argument = |key: &str| arguments.get(key).and_then(Value::as_str);
+        let query = argument("query").map(str::to_owned);
+        let name = argument("name").map(str::to_owned);
+        let document = argument("document").map(str::to_owned);
+        #[cfg(feature = "embedder")]
+        let form = if arguments.get("query").is_some() {
+            "search"
+        } else if name.is_some() {
+            "load"
+        } else {
+            "list"
+        };
+        #[cfg(not(feature = "embedder"))]
+        let form = if name.is_some() { "load" } else { "list" };
+        let (result, error) = match outcome {
+            Ok(rendered) if form != "load" => (Some(rendered.to_owned()), None),
+            Ok(_) => (None, None),
+            Err(message) => (None, Some(message.to_owned())),
+        };
+        Some(EventKind::SkillCall {
+            form: form.to_owned(),
+            query,
+            name,
+            document,
+            result,
+            error,
+        })
+    }
 }
 
 /// Definition of the `skill` tool when a semantic index is provided: the same description, with the `query` and `limit`
@@ -565,7 +600,7 @@ mod tests {
         Capabilities, PresentedSkill, RunEnv, RunOutcome, RunStatus, Scratchpad, ScratchpadEngine,
         ScratchpadLimits,
     };
-    use crate::session::{CancelHandle, NativeTool, Redactor};
+    use crate::session::{CancelHandle, EventKind, NativeTool, Redactor};
     use crate::toolsets::{
         ContextLevel, ResolvedContext, SessionMeta, Skill, Toolset, ToolsetContext, ToolsetsError, assemble,
     };
@@ -1251,6 +1286,88 @@ mod tests {
         );
     }
 
+    // Tâche (native.sdd #51) : `SkillTool` implémente `NativeTool::event` : forme `list` sans argument, `search` avec
+    // `query`, `load` avec `name` (et `document`) ; `result` porte le texte rendu pour `list` et `search`, rien pour
+    // `load` ; `error` porte le texte d'erreur.
+    #[test]
+    fn the_skill_tool_reports_the_list_and_search_forms() {
+        let tool = tool();
+        let native: &dyn NativeTool = &tool;
+        assert_eq!(
+            native.event(&json!({}), Ok("la liste")),
+            Some(EventKind::SkillCall {
+                form: "list".to_owned(),
+                query: None,
+                name: None,
+                document: None,
+                result: Some("la liste".to_owned()),
+                error: None,
+            }),
+            "no argument gives the list form, with its rendered text"
+        );
+        // With the `embedder` feature a `query` is searched; without it the query is not read and the call is a
+        // `list` (Scenario « l'événement d'un skill dit ce qui a été exécuté », tested in `without_feature_tests`).
+        #[cfg(feature = "embedder")]
+        assert_eq!(
+            native.event(&json!({"query": "deploy"}), Ok("- deploy (score 1.0000)")),
+            Some(EventKind::SkillCall {
+                form: "search".to_owned(),
+                query: Some("deploy".to_owned()),
+                name: None,
+                document: None,
+                result: Some("- deploy (score 1.0000)".to_owned()),
+                error: None,
+            }),
+            "a query gives the search form, with its query and its rendered text"
+        );
+    }
+
+    // Tâche (native.sdd #51) : `load` avec `name` (et `document`), sans texte rendu ; `error` porte le texte d'erreur.
+    #[test]
+    fn the_skill_tool_reports_the_load_form_and_the_failures() {
+        let tool = tool();
+        let native: &dyn NativeTool = &tool;
+        assert_eq!(
+            native.event(
+                &json!({"name": "deploy", "document": "queries"}),
+                Ok("PromQL text")
+            ),
+            Some(EventKind::SkillCall {
+                form: "load".to_owned(),
+                query: None,
+                name: Some("deploy".to_owned()),
+                document: Some("queries".to_owned()),
+                result: None,
+                error: None,
+            }),
+            "a name and a document give the load form, without a rendered text"
+        );
+        assert_eq!(
+            native.event(&json!({"name": "deploy"}), Ok("le corps")),
+            Some(EventKind::SkillCall {
+                form: "load".to_owned(),
+                query: None,
+                name: Some("deploy".to_owned()),
+                document: None,
+                result: None,
+                error: None,
+            }),
+            "a name alone gives the load form, without a document"
+        );
+        assert_eq!(
+            native.event(&json!({"name": "nope"}), Err("unknown skill name")),
+            Some(EventKind::SkillCall {
+                form: "load".to_owned(),
+                query: None,
+                name: Some("nope".to_owned()),
+                document: None,
+                result: None,
+                error: Some("unknown skill name".to_owned()),
+            }),
+            "a failed call keeps the form of the call and carries its error text"
+        );
+    }
+
     #[test]
     fn skill_definition_is_a_flat_definition_with_the_canonical_description() {
         let definition = skill_definition();
@@ -1382,6 +1499,119 @@ mod tests {
             let refused = run(&pad, script).await;
             assert_ne!(refused.status(), RunStatus::Ok, "this call fails: {script}");
         }
+    }
+
+    // Scenario: chaque affirmation du skill intégré sur le scratchpad est vraie (la règle du `;`)
+    //
+    // native.sdd #50: the built-in skill states the semicolon rule, in the words of ../runtime/definition.sdd, and it
+    // is checked by running scripts like the other claims.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn built_in_semicolon_rule_holds_in_the_scratchpad() {
+        let body = builtin().body().to_owned();
+        assert!(
+            body.contains(
+                "Statements are separated by `;` (none needed after the `}` of an `if`, `for`, `while` or `fn` statement); the last expression needs none either, and its value is returned."
+            ),
+            "the skill states the `;` rule, in the words of ../runtime/definition.sdd: {body}"
+        );
+        let pad = pad(&[], &context());
+        let separated = run(&pad, "1 + 1; 2 + 2").await;
+        assert_eq!(
+            separated.status(),
+            RunStatus::Ok,
+            "the script with `;` between its two statements runs: {}",
+            separated.text()
+        );
+        assert_eq!(
+            separated.text().trim(),
+            "4",
+            "the value of the last statement is returned: {}",
+            separated.text()
+        );
+        let unseparated = run(&pad, "1 + 1 2 + 2").await;
+        assert_ne!(
+            unseparated.status(),
+            RunStatus::Ok,
+            "without `;` the two statements are refused: {}",
+            unseparated.text()
+        );
+        let last_expression = run(&pad, "40 + 2").await;
+        assert_eq!(
+            last_expression.text().trim(),
+            "42",
+            "the last expression alone needs no `;` and gives its value: {}",
+            last_expression.text()
+        );
+    }
+
+    // Scenario: la règle du point-virgule est celle de Rhai
+    //
+    // The four scripts give the values the scenario announces, and the skill states the sentence of
+    // ../runtime/definition.sdd, verbatim. The description side of « les deux textes disent exactement cela » is
+    // tested in ../runtime/definition.rs: toolsets does not depend on runtime (native.sdd `Depends on`).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_semicolon_rule_is_the_one_of_rhai() {
+        let body = builtin().body().to_owned();
+        assert!(
+            body.contains(
+                "Statements are separated by `;` (none needed after the `}` of an `if`, `for`, `while` or `fn` statement); the last expression needs none either, and its value is returned."
+            ),
+            "the skill states the sentence of ../runtime/definition.sdd, verbatim: {body}"
+        );
+        let pad = pad(&[], &context());
+        let separated = run(&pad, "1 + 1; 2 + 2").await;
+        assert_eq!(
+            separated.status(),
+            RunStatus::Ok,
+            "`1 + 1; 2 + 2` runs: {}",
+            separated.text()
+        );
+        assert_eq!(
+            separated.text().trim(),
+            "4",
+            "`1 + 1; 2 + 2` gives 4: {}",
+            separated.text()
+        );
+        let unseparated = run(&pad, "1 + 1 2 + 2").await;
+        assert_ne!(
+            unseparated.status(),
+            RunStatus::Ok,
+            "`1 + 1 2 + 2` is an error: {}",
+            unseparated.text()
+        );
+        let after_if = run(&pad, "if true { 1 } 2 + 2").await;
+        assert_eq!(
+            after_if.status(),
+            RunStatus::Ok,
+            "`if true {{ 1 }} 2 + 2` runs, no `;` after the closing `}}` of `if`: {}",
+            after_if.text()
+        );
+        assert_eq!(
+            after_if.text().trim(),
+            "4",
+            "`if true {{ 1 }} 2 + 2` gives 4: {}",
+            after_if.text()
+        );
+        let if_expression = run(&pad, "let a = if true { 1 } else { 2 } a").await;
+        assert_ne!(
+            if_expression.status(),
+            RunStatus::Ok,
+            "an `if` used as an expression still needs its `;`: {}",
+            if_expression.text()
+        );
+        let after_fn = run(&pad, "fn f() { 3 } f()").await;
+        assert_eq!(
+            after_fn.status(),
+            RunStatus::Ok,
+            "`fn f() {{ 3 }} f()` runs, no `;` after the closing `}}` of `fn`: {}",
+            after_fn.text()
+        );
+        assert_eq!(
+            after_fn.text().trim(),
+            "3",
+            "`fn f() {{ 3 }} f()` gives 3: {}",
+            after_fn.text()
+        );
     }
 
     // Scenario: skill appelé comme tool natif (le skill rhai-pad est lisible par le tool, et ses affirmations sur le tool existent)
@@ -1790,7 +2020,7 @@ mod without_feature_tests {
 
     use super::{SkillTool, skill_definition};
     use crate::scratchpad::ScratchpadLimits;
-    use crate::session::{CancelHandle, NativeTool, Redactor};
+    use crate::session::{CancelHandle, EventKind, NativeTool, Redactor};
     use crate::toolsets::{ContextLevel, SessionMeta, Skill, ToolsetContext, builtin_rhai_pad_skill};
 
     fn tool() -> SkillTool {
@@ -1846,5 +2076,38 @@ mod without_feature_tests {
         let listed = native.call(&json!({}), &cancel).await;
         let queried = native.call(&json!({"query": "deploy"}), &cancel).await;
         assert_eq!(queried, listed, "without the feature the query is not read");
+    }
+
+    // Scenario: l'événement d'un skill dit ce qui a été exécuté
+    //
+    // Without the `embedder` feature a `query` is not read: the tool lists, and the event carries the form that was
+    // actually executed, `list`, as the rendered response.
+    #[tokio::test]
+    async fn the_skill_event_says_what_was_executed() {
+        let tool = tool();
+        let native: &dyn NativeTool = &tool;
+        let cancel = CancelHandle::new();
+        let listed = native.call(&json!({}), &cancel).await.expect("the list is given");
+        let queried = native
+            .call(&json!({"query": "deploy"}), &cancel)
+            .await
+            .expect("the query is not read, the call lists");
+        assert_eq!(
+            queried, listed,
+            "the rendered response of a `query` call is the list"
+        );
+        let event = native.event(&json!({"query": "deploy"}), Ok(queried.as_str()));
+        assert_eq!(
+            event,
+            Some(EventKind::SkillCall {
+                form: "list".to_owned(),
+                query: Some("deploy".to_owned()),
+                name: None,
+                document: None,
+                result: Some(queried),
+                error: None,
+            }),
+            "the event carries the form that was executed, as the rendered response"
+        );
     }
 }

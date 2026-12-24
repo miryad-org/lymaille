@@ -78,6 +78,40 @@ impl ToolCall {
     }
 }
 
+/// The outcome of a tool call: its wall duration and its masked failure text.
+///
+/// The turn loop records it on the result of every completed call. It is absent from the states persisted before
+/// this field, which stay readable.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ToolOutcome {
+    duration_ms: u64,
+    /// The masked failure text, when the call did not succeed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl ToolOutcome {
+    /// Builds an outcome from the wall duration of the call in milliseconds and its masked failure text, when the
+    /// call did not succeed.
+    #[must_use]
+    pub const fn new(duration_ms: u64, error: Option<String>) -> Self {
+        Self { duration_ms, error }
+    }
+
+    /// Returns the wall duration of the call, in milliseconds.
+    #[must_use]
+    pub const fn duration_ms(&self) -> u64 {
+        self.duration_ms
+    }
+
+    /// Returns the masked failure text of the call, when it did not succeed.
+    #[must_use]
+    pub fn error(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+}
+
 /// Why a response was discarded by the turn loop (`agent-sessions/session#FR-16`). Serializes as `empty` and
 /// `truncated`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,6 +171,10 @@ pub enum Message {
         content: String,
         /// Length in characters of the output before truncation, when it was truncated.
         original_chars: Option<u64>,
+        /// The outcome of the call: its duration and its masked failure text, recorded by the turn loop.
+        /// Absent from the states persisted before this field.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        outcome: Option<ToolOutcome>,
         /// The instant of the message's addition, when an adding api set one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<Timestamp>,
@@ -198,7 +236,7 @@ impl Message {
     }
 
     /// Builds the result of a tool call. `original_chars` is the length of the output before truncation, when it was
-    /// truncated.
+    /// truncated. The outcome is added by [`Message::with_outcome`].
     #[must_use]
     pub fn tool_result<I: Into<String>, T: Into<String>, C: Into<String>>(
         call_id: I,
@@ -211,8 +249,22 @@ impl Message {
             tool: tool.into(),
             content: content.into(),
             original_chars,
+            outcome: None,
             at: None,
         }
+    }
+
+    /// Adds the outcome of the tool call to a tool result, as the turn loop records it. A message that is not a tool
+    /// result is returned unchanged.
+    #[must_use]
+    pub fn with_outcome(mut self, outcome: ToolOutcome) -> Self {
+        if let Self::ToolResult {
+            outcome: recorded, ..
+        } = &mut self
+        {
+            *recorded = Some(outcome);
+        }
+        self
     }
 
     /// Builds a segment boundary.
@@ -328,7 +380,7 @@ impl History {
 mod tests {
     use serde_json::json;
 
-    use super::{DiscardCause, History, Message, Reasoning, Timestamp, ToolCall};
+    use super::{DiscardCause, History, Message, Reasoning, Timestamp, ToolCall, ToolOutcome};
     use crate::session::{SessionError, SessionResult};
 
     fn read_file_call(id: &str) -> ToolCall {
@@ -633,6 +685,95 @@ mod tests {
             *original_chars,
             Some(5000),
             "the original size of 5000 characters must be kept"
+        );
+    }
+
+    // Task #152-miryad-core (src/session/history.sdd): round trip with an outcome
+    #[test]
+    fn a_tool_result_round_trips_with_its_outcome() {
+        let mut history = History::new();
+        history.push(
+            Message::tool_result("call-1", "rhai_pad", "the script failed", None)
+                .with_outcome(ToolOutcome::new(120, Some("the script failed".to_owned()))),
+            Timestamp::from_millis(1),
+        );
+
+        let json = serde_json::to_string(&history).expect("a history serializes");
+        let back: History = serde_json::from_str(&json).expect("a serialized history deserializes");
+
+        assert_eq!(back, history, "the history must be identical after a round trip");
+        let [only] = back.messages() else {
+            panic!("the history must hold the single tool result");
+        };
+        let Message::ToolResult {
+            outcome: Some(outcome),
+            ..
+        } = only
+        else {
+            panic!("the tool result must come back with its outcome");
+        };
+        assert_eq!(
+            outcome.duration_ms(),
+            120,
+            "the round trip must keep the duration of the call"
+        );
+        assert_eq!(
+            outcome.error(),
+            Some("the script failed"),
+            "the round trip must keep the masked failure text"
+        );
+        assert!(
+            json.contains("\"outcome\""),
+            "an outcome must be written when it is present, got {json}"
+        );
+    }
+
+    // Task #152-miryad-core (src/session/history.sdd): a successful call records no error, and none is written
+    #[test]
+    fn a_successful_outcome_writes_no_error() {
+        let mut history = History::new();
+        history.push(
+            Message::tool_result("call-1", "rhai_pad", "5", None).with_outcome(ToolOutcome::new(30, None)),
+            Timestamp::from_millis(1),
+        );
+
+        let json = serde_json::to_string(&history).expect("a history serializes");
+        let back: History = serde_json::from_str(&json).expect("a serialized history deserializes");
+
+        assert_eq!(back, history, "the history must be identical after a round trip");
+        assert!(
+            json.contains("\"duration_ms\":30"),
+            "the duration must be written, got {json}"
+        );
+        assert!(
+            !json.contains("\"error\""),
+            "no error may be written for a successful call, got {json}"
+        );
+    }
+
+    // Task #152-miryad-core (src/session/history.sdd): a history written before the outcome reads back, and writes
+    // no outcome
+    #[test]
+    fn a_history_written_without_outcomes_reads_back() {
+        let saved = r#"[{"role":"tool_result","call_id":"call-1","tool":"rhai_pad","content":"5","original_chars":null}]"#;
+        let history: History = serde_json::from_str(saved)
+            .expect("a history written before the outcome must read under the current version");
+
+        let [only] = history.messages() else {
+            panic!("the history must hold the single tool result");
+        };
+        let Message::ToolResult { outcome, .. } = only else {
+            panic!("the message must be a tool result");
+        };
+        assert!(
+            outcome.is_none(),
+            "a tool result written before the outcome must read without one"
+        );
+
+        let json = serde_json::to_string(&history).expect("the reread history serializes");
+        assert!(
+            !json.contains("outcome"),
+            "no outcome may be written where none was read, got {json}"
         );
     }
 }

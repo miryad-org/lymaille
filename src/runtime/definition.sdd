@@ -18,9 +18,9 @@ Returns:
 
 Must:
   Le texte de `description` est celui-ci, en anglais puisqu'il parle au modèle :
-    Run one Rhai script in this session's persistent scratchpad. Returns what the script printed, then the value of its last statement. `let` variables and `fn` definitions persist between calls; closures and function pointers work within a session but are lost when it is restored (define a `fn` for anything you must keep), `const` does not exist, and a `fn` cannot see scope variables (pass arguments; read the toolset context with `session_context()`). Presented modules are called as `module::function(args)`. Discovery built-ins: `vars()`, `modules()`, `functions("name")`, `toolsets()`, `skills()`, `find("words")`, `rules()`. Output over the cap is cut in the middle: keep results in variables and extract with the `fmt_*` functions. Errors come back as text: fix the script and call again. Read the `rhai-pad` skill with the `skill` tool before your first script.
+    Run one Rhai script in this session's persistent scratchpad. Returns what the script printed, then the value of its last statement. Statements are separated by `;` (none needed after the `}` of an `if`, `for`, `while` or `fn` statement); the last expression needs none either, and its value is returned. `let` variables and `fn` definitions persist between calls; closures and function pointers work within a session but are lost when it is restored (define a `fn` for anything you must keep), `const` does not exist, and a `fn` cannot see scope variables (pass arguments; read the toolset context with `session_context()`). Presented modules are called as `module::function(args)`. Discovery built-ins: `vars()`, `modules()`, `functions("name")`, `toolsets()`, `skills()`, `find("words")`, `rules()`. Output over the cap is cut in the middle: keep results in variables and extract with the `fmt_*` functions. Errors come back as text: fix the script and call again. Read the `rhai-pad` skill with the `skill` tool before your first script.
   Le texte de `description` du paramètre `script` est : `The Rhai script to run.`
-  Chaque affirmation de la description se vérifie en exécutant le script qu'elle décrit, comme celles du skill intégré (../toolsets/native.sdd) ; la `description` tient en moins de 350 tokens estimés au ratio par défaut de @Budget (borne relevée le 2026-10-31 ; elle en fait environ 311) ; la définition complète, schéma compris, en fait environ 417 et n'est pas bornée.
+  Chaque affirmation de la description se vérifie en exécutant le script qu'elle décrit, comme celles du skill intégré (../toolsets/native.sdd) ; la `description` tient en moins de 420 tokens estimés au ratio par défaut de @Budget (borne relevée le 2026-12-24 pour la règle du `;`, mesurée exactement : un modèle qui l'ignore perd un appel entier).
   La définition est constante : deux appels rendent la même valeur. Aucune E/S, aucune panique.
 
 Depends on:
@@ -38,4 +38,5 @@ Scenario: chaque affirmation de la description est vraie
   Then chacune se vérifie
 
 Tasks:
+  [x] #50 La description dit que `;` sépare deux instructions (phrase ajoutée au texte ci-dessus) ; test d'abord : l'affirmation se vérifie en exécutant un script avec et sans `;`.
   [x] #1 Tests puis implémentation, déclaration dans ./mod.rs et ré-export dans ../lib.rs.
