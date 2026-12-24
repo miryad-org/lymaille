@@ -21,8 +21,8 @@ use crate::scratchpad::{RunEnv, RunStatus, Scratchpad, truncate_middle};
 use crate::session::{
     Backoff, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History, Message,
     NativeTool, Outcome, Reasoning, Redactor, RunSignals, Segment, SegmentContext, SessionEdits,
-    SessionError, SessionResult, SessionState, SessionStore, SleepOutcome, TokenCounters, ToolCall, TurnGate,
-    TurnId, TurnLock,
+    SessionError, SessionResult, SessionState, SessionStore, SleepOutcome, TokenCounters, ToolCall,
+    ToolOutcome, TurnGate, TurnId, TurnLock,
 };
 
 /// Name of the native tool that runs a script in the scratchpad of the session.
@@ -592,8 +592,8 @@ fn segment_messages(history: &History) -> &[Message] {
     messages.get(start..).unwrap_or_default()
 }
 
-/// The same message without its addition instant. The instant is not message content: it never enters a request to
-/// the model (`agent-sessions/session#FR-19`).
+/// The same message without its addition instant, and without the outcome a tool result carries: neither is message
+/// content, neither ever enters a request to the model (`agent-sessions/session#FR-19`, `turn.sdd #152`).
 fn without_instant(message: &Message) -> Message {
     match message {
         Message::System { content, .. } => Message::system(content),
@@ -616,6 +616,22 @@ fn without_instant(message: &Message) -> Message {
     }
 }
 
+/// The same JSON value with every string bounded by [`truncate_middle`] under `cap` characters, as the texts of an
+/// event are (`turn.sdd 0.7.5`). Keys are left as they are: they are argument names the tool reads back, not texts.
+fn bounded_arguments(value: &Value, cap: usize) -> Value {
+    match value {
+        Value::String(text) => Value::String(truncate_middle(text, cap).text().to_owned()),
+        Value::Array(items) => Value::Array(items.iter().map(|item| bounded_arguments(item, cap)).collect()),
+        Value::Object(entries) => Value::Object(
+            entries
+                .iter()
+                .map(|(key, item)| (key.clone(), bounded_arguments(item, cap)))
+                .collect(),
+        ),
+        other @ (Value::Null | Value::Bool(_) | Value::Number(_)) => other.clone(),
+    }
+}
+
 /// Whole milliseconds of `duration`, saturating.
 fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
@@ -635,6 +651,8 @@ struct ToolOutput {
     text: String,
     original_chars: Option<u64>,
     cancelled: bool,
+    /// The outcome the loop records on the result (`turn.sdd #152`), when the call ran and produced one.
+    outcome: Option<ToolOutcome>,
 }
 
 impl ToolOutput {
@@ -643,6 +661,7 @@ impl ToolOutput {
             text,
             original_chars: None,
             cancelled: false,
+            outcome: None,
         }
     }
 }
@@ -1379,6 +1398,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                     text: CANCELLED_RESULT.to_owned(),
                     original_chars: None,
                     cancelled: true,
+                    outcome: None,
                 }
             } else {
                 // The wall time of the call, measured once around it: nested calls, such as an MCP call inside a
@@ -1397,7 +1417,11 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             };
             cancelled = cancelled || output.cancelled;
             self.apply_session_edits();
-            let result = Message::tool_result(masked.id(), masked.name(), output.text, output.original_chars);
+            let mut result =
+                Message::tool_result(masked.id(), masked.name(), output.text, output.original_chars);
+            if let Some(outcome) = output.outcome {
+                result = result.with_outcome(outcome);
+            }
             self.tokens.added(self.tokens.estimate(message_chars(&result)));
             self.state.push_message(result, self.config.clock.now());
         }
@@ -1432,7 +1456,15 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         if name == RHAI_PAD_TOOL {
             return match arguments.get("script").and_then(Value::as_str) {
                 Some(script) => self.run_script(run, script).await,
-                None => ToolOutput::error(MISSING_SCRIPT.to_owned()),
+                // The call ran nothing, but it is a recorded failure: the result carries the outcome of the missing
+                // script, so a relecture renders the failure like the direct call (`turn.sdd 0.7.5`). An unknown tool
+                // records no outcome: it is not a call of any tool.
+                None => ToolOutput {
+                    text: MISSING_SCRIPT.to_owned(),
+                    original_chars: None,
+                    cancelled: false,
+                    outcome: Some(ToolOutcome::new(0, Some(MISSING_SCRIPT.to_owned()))),
+                },
             };
         }
         match self.natives.get(name) {
@@ -1441,26 +1473,62 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         }
     }
 
+    /// The render cap of the budget, as the `usize` bound [`truncate_middle`] takes: every text the loop renders or
+    /// records is bounded by this same cap (`turn.sdd 0.7.5`).
+    fn render_cap(&self) -> usize {
+        usize::try_from(self.config.budget.render_cap_chars()).unwrap_or(usize::MAX)
+    }
+
     /// Runs a native tool under the cancellation of the turn: its text, or its error text, is masked by the redactor, then
     /// capped by the render cap of the budget, as the output of a script is. A turn cancelled during the call ends it.
+    /// The event the tool renders for the finished call is emitted once, failure included, with the arguments masked and
+    /// the outcome as the rendered text (`turn.sdd #51`).
     async fn run_native(&self, tool: &dyn NativeTool, arguments: &Value, run: &TurnRun) -> ToolOutput {
+        // The wall duration of the call, measured around it: a call cancelled during the run records no outcome, the
+        // tool produced no result (`turn.sdd #152`).
+        let started = self.config.clock.now();
         let Some(result) = run.cancel.guard(tool.call(arguments, &run.cancel.merged)).await else {
             return ToolOutput {
                 text: CANCELLED_RESULT.to_owned(),
                 original_chars: None,
                 cancelled: true,
+                outcome: None,
             };
         };
-        let (Ok(text) | Err(text)) = result;
+        let duration_ms = self
+            .config
+            .clock
+            .now()
+            .as_millis()
+            .saturating_sub(started.as_millis());
+        let (text, failed) = match result {
+            Ok(text) => (text, false),
+            Err(text) => (text, true),
+        };
         let masked = self.config.redactor.redact(&text);
-        let cap = usize::try_from(self.config.budget.render_cap_chars()).unwrap_or(usize::MAX);
+        let cap = self.render_cap();
         let rendered = truncate_middle(&masked, cap);
+        // The arguments of the event are masked, then bounded by the same cap, so no text of the event carries more
+        // than the render cap allows (`turn.sdd 0.7.5`).
+        let masked_arguments = bounded_arguments(&self.config.redactor.redact_json(arguments), cap);
+        let outcome = if failed {
+            Err(rendered.text())
+        } else {
+            Ok(rendered.text())
+        };
+        if let Some(kind) = tool.event(&masked_arguments, outcome) {
+            self.emitter.emit(kind);
+        }
         ToolOutput {
             text: rendered.text().to_owned(),
             original_chars: rendered
                 .truncated()
                 .then(|| u64::try_from(rendered.original_chars()).unwrap_or(u64::MAX)),
             cancelled: false,
+            outcome: Some(ToolOutcome::new(
+                duration_ms,
+                failed.then(|| rendered.text().to_owned()),
+            )),
         }
     }
 
@@ -1481,6 +1549,16 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                 .truncated()
                 .then(|| u64::try_from(outcome.record().original_len).unwrap_or(u64::MAX)),
             cancelled: matches!(outcome.status(), RunStatus::Cancelled),
+            // The error of the record is masked but never cut there; the outcome the loop records is bounded by the
+            // render cap of the budget, like every other text it renders (`turn.sdd 0.7.5`).
+            outcome: Some(ToolOutcome::new(
+                outcome.record().duration_ms,
+                outcome
+                    .record()
+                    .error
+                    .as_deref()
+                    .map(|error| truncate_middle(error, self.render_cap()).text().to_owned()),
+            )),
         }
     }
 }
@@ -1512,8 +1590,9 @@ mod tests {
     use crate::session::{
         AgentRef, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, InMemoryStore,
         LabelAuthor, Message, ModelSnapshot, NativeTool, Outcome, Reasoning, RecordingSink, Redactor,
-        ReviewState, Segment, SegmentContext, SessionEdits, SessionError, SessionId, SessionResult,
-        SessionState, SessionStore, TaggedValue, ToolCall, TurnId, TurnLock, TurnPermit, review_state,
+        ReviewState, ScriptRecord, Segment, SegmentContext, SessionEdits, SessionError, SessionId,
+        SessionResult, SessionState, SessionStore, TaggedValue, ToolCall, ToolOutcome, TurnId, TurnLock,
+        TurnPermit, review_state,
     };
 
     // --- doubles -------------------------------------------------------------------------------------------------
@@ -2136,6 +2215,19 @@ mod tests {
                     return None;
                 };
                 Some(text)
+            })
+            .collect()
+    }
+
+    /// The `Script` audit records of the emitted events, in order (`turn.sdd #152`).
+    fn script_records(parts: &Parts) -> Vec<ScriptRecord> {
+        kinds(parts)
+            .into_iter()
+            .filter_map(|kind| {
+                let EventKind::Script(record) = kind else {
+                    return None;
+                };
+                Some(record)
             })
             .collect()
     }
@@ -3393,6 +3485,12 @@ mod tests {
             content.contains("inconnu"),
             "the error names the tool, got {content}"
         );
+        // Task (turn.sdd 0.7.5): an unknown tool runs nothing, so its result records no outcome.
+        let recorded = recorded_outcomes(&runner);
+        assert!(
+            recorded.iter().all(|(_, outcome)| outcome.is_none()),
+            "an unknown tool records no outcome: {recorded:?}"
+        );
     }
 
     // Scenario: outil inconnu (rhai_pad sans argument script)
@@ -3572,6 +3670,296 @@ mod tests {
         }
     }
 
+    /// A native tool of the tests that reports its calls, as the `skill` tool does (`native.sdd #51`): its event carries
+    /// the form derived from the arguments and the outcome as result or error.
+    struct Observing {
+        name: &'static str,
+        failure: Option<String>,
+    }
+
+    impl Observing {
+        fn new(name: &'static str) -> Arc<Self> {
+            Arc::new(Self { name, failure: None })
+        }
+
+        /// A tool that answers its `text` argument, or fails with `text`.
+        fn broken(name: &'static str, failure: &str) -> Arc<Self> {
+            Arc::new(Self {
+                name,
+                failure: Some(failure.to_owned()),
+            })
+        }
+    }
+
+    impl NativeTool for Observing {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn definition(&self) -> Value {
+            json!({"name": self.name, "description": "a test tool", "parameters": {"type": "object"}})
+        }
+
+        fn call<'call>(
+            &'call self,
+            arguments: &'call Value,
+            _cancel: &'call CancelHandle,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'call>> {
+            if let Some(failure) = &self.failure {
+                return Box::pin(std::future::ready(Err(failure.clone())));
+            }
+            let text = arguments
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            Box::pin(std::future::ready(Ok(text)))
+        }
+
+        fn event(&self, arguments: &Value, outcome: Result<&str, &str>) -> Option<EventKind> {
+            let (result, error) = match outcome {
+                Ok(text) => (Some(text.to_owned()), None),
+                Err(text) => (None, Some(text.to_owned())),
+            };
+            Some(EventKind::SkillCall {
+                form: if arguments.get("query").is_some() {
+                    "search"
+                } else {
+                    "list"
+                }
+                .to_owned(),
+                query: arguments.get("query").and_then(Value::as_str).map(str::to_owned),
+                name: arguments.get("name").and_then(Value::as_str).map(str::to_owned),
+                document: None,
+                result,
+                error,
+            })
+        }
+    }
+
+    /// The `SkillCall` events of the recorded kinds, in emission order.
+    fn skill_calls(kinds: &[EventKind]) -> Vec<EventKind> {
+        kinds
+            .iter()
+            .filter(|kind| matches!(kind, EventKind::SkillCall { .. }))
+            .cloned()
+            .collect()
+    }
+
+    // Tâche (turn.sdd #51) : après l'appel d'un tool natif, la boucle émet l'événement rendu par
+    // `NativeTool::event`, une fois par appel, échec compris ; aucun événement pour un tool qui rend `None`.
+    #[tokio::test]
+    async fn a_native_tool_call_emits_its_event_once() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            call_tool("c1", "obs", json!({"text": "a", "name": "deploy"})),
+            say("done"),
+        ]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-native-event"));
+        assert!(
+            runner.with_native_tool(Observing::new("obs")).is_ok(),
+            "the native tool is registered"
+        );
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let recorded = kinds(&parts);
+        let calls = skill_calls(&recorded);
+        assert_eq!(calls.len(), 1, "one event per call: {recorded:?}");
+        let Some(EventKind::SkillCall {
+            form,
+            name,
+            result,
+            error,
+            ..
+        }) = calls.first().cloned()
+        else {
+            panic!("the loop emits the event the tool rendered")
+        };
+        assert_eq!(form, "list", "the event carries the form of the call");
+        assert_eq!(
+            name.as_deref(),
+            Some("deploy"),
+            "the event carries the masked arguments"
+        );
+        assert_eq!(
+            result.as_deref(),
+            Some("a"),
+            "the event carries the rendered text"
+        );
+        assert_eq!(error, None, "a successful call carries no error");
+    }
+
+    // Tâche (turn.sdd #51) : aucun événement pour un tool qui rend `None`
+    #[tokio::test]
+    async fn a_native_tool_that_renders_no_event_emits_nothing() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            call_tool("c1", "echo", json!({"text": "a"})),
+            say("done"),
+        ]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-native-noevent"));
+        assert!(
+            runner.with_native_tool(Native::echo("echo")).is_ok(),
+            "the native tool is registered"
+        );
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let recorded = kinds(&parts);
+        assert!(
+            skill_calls(&recorded).is_empty(),
+            "a tool that renders `None` emits no event: {recorded:?}"
+        );
+    }
+
+    // Tâche (turn.sdd #51) : une fois par appel, échec compris
+    #[tokio::test]
+    async fn a_failed_native_call_emits_its_event() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            call_tool("c1", "obs", json!({})),
+            say("done"),
+        ]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-native-event-failed"));
+        assert!(
+            runner
+                .with_native_tool(Observing::broken("obs", "it broke"))
+                .is_ok(),
+            "the native tool is registered"
+        );
+        let output = run(&mut runner, "go").await;
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "the turn goes on after the error"
+        );
+        let recorded = kinds(&parts);
+        let calls = skill_calls(&recorded);
+        assert_eq!(calls.len(), 1, "the failure is reported once: {recorded:?}");
+        let Some(EventKind::SkillCall { result, error, .. }) = calls.first().cloned() else {
+            panic!("the loop emits the event of the failed call")
+        };
+        assert_eq!(result, None, "a failed call carries no result");
+        assert_eq!(
+            error.as_deref(),
+            Some("it broke"),
+            "the failure carries its error text"
+        );
+    }
+
+    // Tâche (turn.sdd #51) : l'événement porte les arguments et l'issue déjà masqués et bornés
+    #[tokio::test]
+    async fn a_native_event_carries_no_secret() {
+        let mut redactor = Redactor::new();
+        redactor.add_secret("tok-123456").expect("secret");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            call_tool(
+                "c1",
+                "obs",
+                json!({"text": "Bearer tok-123456", "name": "tok-123456"}),
+            ),
+            say("done"),
+        ]));
+        let options = Options {
+            redactor,
+            ..Options::named("t-native-event-secret")
+        };
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options);
+        assert!(
+            runner.with_native_tool(Observing::new("obs")).is_ok(),
+            "the native tool is registered"
+        );
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let recorded = kinds(&parts);
+        assert!(
+            !format!("{recorded:?}").contains("tok-123456"),
+            "no secret in the events: {recorded:?}"
+        );
+        let calls = skill_calls(&recorded);
+        let Some(EventKind::SkillCall { name, result, .. }) = calls.first().cloned() else {
+            panic!("the loop emits the event the tool rendered")
+        };
+        assert_eq!(
+            result.as_deref(),
+            Some("Bearer *redacted secret*"),
+            "the rendered text of the event is masked"
+        );
+        assert_eq!(
+            name.as_deref(),
+            Some("*redacted secret*"),
+            "the arguments of the event are masked"
+        );
+    }
+
+    // Scenario: l'événement d'un tool natif est borné et masqué
+    //
+    // Task (turn.sdd 0.7.5): every text of the event, the arguments of the call included, and the `outcome.error` the
+    // loop records on the result are masked and bounded by the render cap of the budget.
+    #[tokio::test]
+    async fn the_native_event_is_bounded_and_masked() {
+        let mut redactor = Redactor::new();
+        redactor.add_secret("tok-123456").expect("secret");
+        // An argument of several thousands of characters that holds the secret in its middle.
+        let long = format!("{}tok-123456{}", "x".repeat(3000), "y".repeat(50));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            call_tool("c1", "obs", json!({"query": long})),
+            say("done"),
+        ]));
+        let options = Options {
+            redactor,
+            budget: Budget::new(100_000, 100, 1000, 200),
+            ..Options::named("t-native-event-bounded")
+        };
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options);
+        assert!(
+            runner
+                .with_native_tool(Observing::broken("obs", "tok-123456"))
+                .is_ok(),
+            "the native tool is registered"
+        );
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+
+        let recorded = kinds(&parts);
+        assert!(
+            !format!("{recorded:?}").contains("tok-123456"),
+            "no secret in the events: {recorded:?}"
+        );
+        let calls = skill_calls(&recorded);
+        let Some(EventKind::SkillCall { query, error, .. }) = calls.first().cloned() else {
+            panic!("the loop emits the event the tool rendered")
+        };
+        let query = query.expect("the event carries the argument text");
+        assert!(
+            query.chars().count() <= 200,
+            "the argument text of the event is bounded by the render cap: {} characters",
+            query.chars().count()
+        );
+        let event_error = error.expect("the failed call carries its error text");
+        assert_eq!(
+            event_error, "*redacted secret*",
+            "the error of the event is the masked failure"
+        );
+        assert!(
+            event_error.chars().count() <= 200,
+            "the error of the event is bounded by the render cap"
+        );
+
+        let Some(outcome) = recorded_outcomes(&runner)
+            .into_iter()
+            .find(|(call_id, _)| call_id == "c1")
+            .and_then(|(_, outcome)| outcome)
+        else {
+            panic!("the result records an outcome");
+        };
+        assert_eq!(
+            outcome.error(),
+            Some("*redacted secret*"),
+            "the recorded error is the masked failure"
+        );
+        assert!(
+            outcome.error().is_some_and(|text| text.chars().count() <= 200),
+            "the recorded error is bounded by the render cap"
+        );
+    }
+
     /// The contents of the tool results of the history, in order.
     fn tool_results(
         runner: &TurnRunner<impl InferenceProvider, Strategy, Arc<InMemoryStore>>,
@@ -3580,6 +3968,26 @@ mod tests {
             .into_iter()
             .filter_map(tool_result_parts)
             .map(|(_, _, content)| content)
+            .collect()
+    }
+
+    /// The `(call_id, outcome)` of every tool result of the history, in order. The outcome is the one the loop
+    /// recorded on the result (`turn.sdd #152`), read from the raw history: `roles` strips it, as a request to the
+    /// model strips it.
+    fn recorded_outcomes(
+        runner: &TurnRunner<impl InferenceProvider, Strategy, Arc<InMemoryStore>>,
+    ) -> Vec<(String, Option<ToolOutcome>)> {
+        runner
+            .state()
+            .history()
+            .messages()
+            .iter()
+            .filter_map(|message| {
+                let Message::ToolResult { call_id, outcome, .. } = message else {
+                    return None;
+                };
+                Some((call_id.clone(), outcome.clone()))
+            })
             .collect()
     }
 
@@ -3635,6 +4043,250 @@ mod tests {
             tool_results(&runner),
             vec!["it broke".to_owned()],
             "the error text is the result"
+        );
+    }
+
+    // Task #152-miryad-core (src/runtime/turn.sdd): the loop records on every `rhai_pad` result the duration and
+    // the masked error, as the `Script` event carries them, so a relecture renders them like the direct call.
+    #[tokio::test]
+    async fn a_script_result_records_its_outcome() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("c1", "throw \"oops\""),
+            run_script("c2", "1 + 1"),
+            say("done"),
+        ]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-outcome-script"));
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+
+        let recorded = recorded_outcomes(&runner);
+        let failed = recorded
+            .iter()
+            .find(|(call_id, _)| call_id == "c1")
+            .and_then(|(_, outcome)| outcome.as_ref());
+        let Some(failed) = failed else {
+            panic!("the failed script must record an outcome");
+        };
+        let ok = recorded
+            .iter()
+            .find(|(call_id, _)| call_id == "c2")
+            .and_then(|(_, outcome)| outcome.as_ref());
+        let Some(ok) = ok else {
+            panic!("the successful script must record an outcome");
+        };
+
+        let records = script_records(&parts);
+        assert_eq!(records.len(), 2, "one Script event per call");
+        let failed_record = records
+            .iter()
+            .find(|record| record.script == "throw \"oops\"")
+            .expect("the failed script has a Script event");
+        assert!(
+            failed.error().is_some(),
+            "a failed script records its masked error"
+        );
+        assert_eq!(
+            failed.error(),
+            failed_record.error.as_deref(),
+            "the recorded error is the masked error of the Script event"
+        );
+        assert_eq!(
+            failed.duration_ms(),
+            failed_record.duration_ms,
+            "the recorded duration is the duration of the Script event"
+        );
+        let ok_record = records
+            .iter()
+            .find(|record| record.script == "1 + 1")
+            .expect("the successful script has a Script event");
+        assert_eq!(ok.error(), None, "a successful script records no error");
+        assert_eq!(
+            ok.duration_ms(),
+            ok_record.duration_ms,
+            "the recorded duration is the duration of the Script event"
+        );
+    }
+
+    // Task #152-miryad-core (src/runtime/turn.sdd): the loop records on every native tool result the wall duration
+    // of the call and its masked error when it failed.
+    #[tokio::test]
+    async fn a_native_tool_result_records_its_outcome() {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            call_tool("c1", "tick", json!({})),
+            call_tool("c2", "broken", json!({})),
+            say("done"),
+        ]));
+        let mut options = Options::named("t-outcome-native");
+        options.clock = Arc::clone(&clock);
+        let (mut runner, _parts) = assemble(Arc::clone(&provider), options);
+        assert!(
+            runner
+                .with_native_tool(Arc::new(ToolTick {
+                    name: "tick",
+                    clock: Arc::clone(&clock),
+                    by: Duration::from_millis(250),
+                }))
+                .is_ok(),
+            "the ticking tool is registered"
+        );
+        assert!(
+            runner
+                .with_native_tool(Native::failing("broken", "it broke"))
+                .is_ok(),
+            "the failing tool is registered"
+        );
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+
+        let recorded = recorded_outcomes(&runner);
+        let tick = recorded
+            .iter()
+            .find(|(call_id, _)| call_id == "c1")
+            .and_then(|(_, outcome)| outcome.as_ref());
+        let Some(tick) = tick else {
+            panic!("the successful native call must record an outcome");
+        };
+        assert_eq!(
+            tick.duration_ms(),
+            250,
+            "the outcome carries the wall duration of the call"
+        );
+        assert_eq!(tick.error(), None, "a successful native tool records no error");
+        let broken = recorded
+            .iter()
+            .find(|(call_id, _)| call_id == "c2")
+            .and_then(|(_, outcome)| outcome.as_ref());
+        let Some(broken) = broken else {
+            panic!("the failed native call must record an outcome");
+        };
+        assert_eq!(
+            broken.error(),
+            Some("it broke"),
+            "a failed native tool records its masked error"
+        );
+    }
+
+    // Task #152-miryad-core (src/runtime/turn.sdd): the outcome survives the save and the reload, so a relecture
+    // renders the failure and the duration like the direct call.
+    #[tokio::test]
+    async fn the_outcome_survives_the_save_and_the_reload() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("c1", "throw \"oops\""),
+            say("done"),
+        ]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-outcome-save"));
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert!(
+            runner
+                .state()
+                .history()
+                .messages()
+                .iter()
+                .any(|message| matches!(message, Message::ToolResult { outcome: Some(_), .. })),
+            "the loop recorded an outcome on the tool result"
+        );
+
+        let saved = parts
+            .store
+            .load(runner.state().id())
+            .await
+            .expect("the store loads")
+            .expect("the state is saved at the end of the turn");
+        assert_eq!(
+            saved.history(),
+            runner.state().history(),
+            "the reloaded history keeps the outcome the loop recorded"
+        );
+    }
+
+    // Scenario: un appel sans script est un échec enregistré
+    //
+    // Task (turn.sdd 0.7.5): the result of a `rhai_pad` call without a `script` argument carries an `outcome` whose
+    // error says the script is missing, and the reread of the history keeps it.
+    #[tokio::test]
+    async fn a_call_without_script_records_a_failure_outcome() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            call_tool("c1", RHAI_PAD_TOOL, json!({"code": "1"})),
+            say("ok"),
+        ]));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-no-script-outcome"));
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn continues");
+
+        let saved = parts
+            .store
+            .load(runner.state().id())
+            .await
+            .expect("the store loads")
+            .expect("the state is saved at the end of the turn");
+        let outcome = saved
+            .history()
+            .messages()
+            .iter()
+            .find_map(|message| match message {
+                Message::ToolResult { call_id, outcome, .. } if call_id == "c1" => Some(outcome),
+                Message::System { .. }
+                | Message::User { .. }
+                | Message::Assistant { .. }
+                | Message::ToolResult { .. }
+                | Message::Boundary { .. }
+                | Message::Discarded { .. } => None,
+            })
+            .expect("the reloaded history holds the result of the call");
+        let Some(outcome) = outcome else {
+            panic!("the result of a call without script records an outcome");
+        };
+        let error = outcome
+            .error()
+            .expect("the outcome of a call without script carries an error");
+        assert!(
+            error.contains("script"),
+            "the error says the script is missing: {error}"
+        );
+    }
+
+    // Task (turn.sdd 0.7.5): the `outcome.error` the loop records on a failed script is bounded by the render cap of
+    // the budget, masked like the error of the Script record; the cut leaves its notice, which only a text over the
+    // cap gets.
+    #[tokio::test]
+    async fn a_failed_script_records_a_bounded_outcome_error() {
+        let mut redactor = Redactor::new();
+        redactor.add_secret("tok-123456").expect("secret");
+        let script = format!("throw \"Bearer tok-123456 {}\"", "x".repeat(3000));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("c1", &script),
+            say("done"),
+        ]));
+        let options = Options {
+            redactor,
+            ..Options::named("t-script-error-bound")
+        };
+        let (mut runner, _parts) = assemble(Arc::clone(&provider), options);
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+
+        let Some(outcome) = recorded_outcomes(&runner)
+            .into_iter()
+            .find(|(call_id, _)| call_id == "c1")
+            .and_then(|(_, outcome)| outcome)
+        else {
+            panic!("the failed script records an outcome");
+        };
+        let error = outcome.error().expect("the failed script records its error");
+        assert!(
+            !error.contains("tok-123456"),
+            "the recorded error is masked: {error}"
+        );
+        assert!(
+            error.chars().count() <= 1000,
+            "the recorded error is bounded by the render cap: {} characters",
+            error.chars().count()
+        );
+        assert!(
+            error.contains("output truncated"),
+            "the cut leaves its notice: {error}"
         );
     }
 

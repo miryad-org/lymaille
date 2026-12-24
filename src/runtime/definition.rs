@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use super::RHAI_PAD_TOOL;
 
 /// Description of the tool, read by the model. It is in English because it speaks to the model.
-const DESCRIPTION: &str = r#"Run one Rhai script in this session's persistent scratchpad. Returns what the script printed, then the value of its last statement. `let` variables and `fn` definitions persist between calls; closures and function pointers work within a session but are lost when it is restored (define a `fn` for anything you must keep), `const` does not exist, and a `fn` cannot see scope variables (pass arguments; read the toolset context with `session_context()`). Presented modules are called as `module::function(args)`. Discovery built-ins: `vars()`, `modules()`, `functions("name")`, `toolsets()`, `skills()`, `find("words")`, `rules()`. Output over the cap is cut in the middle: keep results in variables and extract with the `fmt_*` functions. Errors come back as text: fix the script and call again. Read the `rhai-pad` skill with the `skill` tool before your first script."#;
+const DESCRIPTION: &str = r#"Run one Rhai script in this session's persistent scratchpad. Returns what the script printed, then the value of its last statement. Statements are separated by `;` (none needed after the `}` of an `if`, `for`, `while` or `fn` statement); the last expression needs none either, and its value is returned. `let` variables and `fn` definitions persist between calls; closures and function pointers work within a session but are lost when it is restored (define a `fn` for anything you must keep), `const` does not exist, and a `fn` cannot see scope variables (pass arguments; read the toolset context with `session_context()`). Presented modules are called as `module::function(args)`. Discovery built-ins: `vars()`, `modules()`, `functions("name")`, `toolsets()`, `skills()`, `find("words")`, `rules()`. Output over the cap is cut in the middle: keep results in variables and extract with the `fmt_*` functions. Errors come back as text: fix the script and call again. Read the `rhai-pad` skill with the `skill` tool before your first script."#;
 
 /// Description of the `script` parameter, read by the model.
 const SCRIPT_DESCRIPTION: &str = "The Rhai script to run.";
@@ -279,19 +279,51 @@ mod tests {
         );
     }
 
-    // Scenario: la définition est complète et stable (borne de 350 tokens estimés, mesurée sur la description)
+    // Scenario: la définition est complète et stable (borne de 420 tokens estimés, mesurée sur la description)
     //
-    // The spec's bound (350 estimated tokens at 2.5 characters per token) is checked on the description, which the spec
-    // itself measures (about 311 tokens). The whole serialized definition is about 417 tokens with its schema: the bound
-    // does not hold for it with the verbatim text. This is an open question for the lead developer, see the report.
+    // The spec's bound (420 estimated tokens at 2.5 characters per token, raised on 2026-12-24 for the `;` rule) is
+    // checked on the description, which the spec itself measures.
     #[test]
-    fn the_description_stays_under_350_estimated_tokens() {
+    fn the_description_stays_under_420_estimated_tokens() {
         let chars = u64::try_from(description().chars().count()).expect("a length fits in u64");
         let ratio = NonZeroU64::new(2500).expect("the ratio is not zero");
         let tokens = estimate_tokens(chars, ratio, 0);
         assert!(
-            tokens < 350,
+            tokens < 420,
             "the description is {chars} characters, {tokens} estimated tokens at 2.5 characters per token"
+        );
+    }
+
+    // Scenario: chaque affirmation de la description est vraie (la règle du `;`, definition.sdd #50)
+    //
+    // The description states that `;` separates two statements, and the claim is checked by running a script with and
+    // without it, like every other claim of the description.
+    #[tokio::test]
+    async fn the_description_states_the_semicolon_rule() {
+        states(
+            &description(),
+            "Statements are separated by `;` (none needed after the `}` of an `if`, `for`, `while` or `fn` statement); the last expression needs none either, and its value is returned.",
+        );
+        let pad = pad(Presentation::new(), ScratchpadLimits::new());
+        let separated = run(&pad, "1 + 1; 2 + 2").await;
+        assert_eq!(
+            separated.status(),
+            RunStatus::Ok,
+            "the script with `;` between its two statements runs: {}",
+            separated.text()
+        );
+        assert_eq!(
+            separated.text().trim(),
+            "4",
+            "the value of the last statement is returned: {}",
+            separated.text()
+        );
+        let unseparated = run(&pad, "1 + 1 2 + 2").await;
+        assert_ne!(
+            unseparated.status(),
+            RunStatus::Ok,
+            "without `;` the two statements are refused: {}",
+            unseparated.text()
         );
     }
 

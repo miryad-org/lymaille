@@ -16,6 +16,7 @@ Accepts:
   @NativeTool::call: les arguments de l'appel (une valeur JSON) et le @CancelHandle du tour ; asynchrone (futur boxé `Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>`, sans macro : le trait reste utilisable en objet dynamique).
 
 Returns:
+  @NativeTool::event: l'événement à émettre pour un appel terminé, à partir de ses arguments et de son issue ; méthode à implémentation par défaut qui rend `None` (un tool natif n'est observable que s'il le choisit).
   @NativeTool::name: le nom du tool tel que le modèle l'appelle.
   @NativeTool::definition: la définition du tool pour la requête d'inférence : un objet JSON `name`, `description`, `parameters` (schéma JSON), de forme plate comme celle de `rhai_pad`.
   @NativeTool::call: le texte rendu au modèle, ou le texte d'une erreur que la boucle de tour rend au modèle comme résultat d'outil (jamais une panique).
@@ -35,5 +36,6 @@ Scenario: un tool natif de test répond par son nom et sa définition
   Then elle porte `name`, `description` et `parameters`, et `name` vaut celui que rend `name()`
 
 Tasks:
+  [x] #51 Méthode `event` à défaut `None` ; test d'abord.
   [x] #1 Tests puis implémentation, déclaration dans ./mod.rs et ré-export dans ../lib.rs.
   [x] #2 `NativeTool::call` asynchrone avec le @CancelHandle du tour (Décision du 2026-10-31 (accord du développeur principal)) : adapter le trait, l'implémentation de @SkillTool (futur prêt) et le routage de ../runtime/turn.sdd (`run_native` attend l'appel, sous l'annulation du tour) ; tests de l'existant inchangés en comportement.
