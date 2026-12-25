@@ -357,9 +357,24 @@ Scenario: le repli complete émet le raisonnement final
   Then le `TextDelta` `Bonjour` précède un unique `ReasoningDelta` `penser`, sans duplication
 
 Scenario: TurnStats porte les mesures du tour
-  Given une horloge manuelle : première tentative de 0 à 200 ms avec premier texte à 100 ms et usage 100/20, outil de 200 à 250 ms, seconde tentative de 250 à 300 ms sans texte et usage 50/10, fin du tour à 350 ms
+  Given une horloge manuelle : première tentative de 0 à 200 ms avec premier texte à 100 ms et usage rapporté 100/20, outil de 200 à 250 ms, seconde tentative de 250 à 300 ms sans fragment et usage rapporté 50/10, fin du tour à 350 ms
   When run_turn s'exécute
-  Then un `TurnStats` précède `TurnEnded` avec `elapsed_ms` 350, `inference_ms` 250, `tools_ms` 50, `steps` 2, `prompt_tokens` 150, `completion_tokens` 30, `reasoning_tokens` absent, `ttft_ms` `[100, None]`, `mean_ttft_ms` 100 et `tokens_per_second_milli` 120
+  Then un `TurnStats` précède `TurnEnded` avec `elapsed_ms` 350, `inference_ms` 250, `tools_ms` 50, `steps` 2, `prompt_tokens` 150, `completion_tokens` 30, `reasoning_tokens` absent, `ttft_ms` `[100, None]`, `mean_ttft_ms` 100 et `tokens_per_second_milli` 200000
+
+Scenario: le débit de décodage part du premier fragment de raisonnement
+  Given une horloge manuelle : une tentative de 0 à 3000 ms, premier fragment `Reasoning` à 2000 ms, premier texte à 2500 ms, usage rapporté 4000/100, profil sans `reasoning_events`
+  When run_turn s'exécute
+  Then `TurnStats` porte `tokens_per_second_milli` 100000 et `ttft_ms` `[2500]`
+
+Scenario: le débit ignore une tentative sans usage rapporté
+  Given une horloge manuelle : une tentative avec texte à 100 ms, terminée à 1100 ms, dont la réponse n'a pas d'usage
+  When run_turn s'exécute
+  Then `TurnStats` porte `tokens_per_second_milli` absent
+
+Scenario: le débit ignore une réponse arrivée d'un bloc
+  Given une horloge manuelle : une tentative avec premier texte à 1000 ms, terminée à 1049 ms, usage rapporté 100/40
+  When run_turn s'exécute
+  Then `TurnStats` porte `tokens_per_second_milli` absent
 
 Scenario: TurnStats est aussi émis sur annulation
   Given un tour annulé après `TurnStarted`
@@ -371,7 +386,7 @@ Scenario: TurnStats est aussi émis sur erreur permanente
   When run_turn se termine `Failed`
   Then un `TurnStats` est émis avant `TurnEnded`
 
-Scenario: TurnStats omet le débit sans durée d'inférence
+Scenario: TurnStats omet le débit sans durée de décodage
   Given une horloge manuelle qui n'avance pas pendant une tentative qui rapporte des jetons de complétion
   When run_turn se termine
   Then `TurnStats` porte `tokens_per_second_milli` absent
@@ -427,6 +442,7 @@ Scenario: l'événement d'un tool natif est borné et masqué
   Then chaque texte de l'événement (arguments compris) et `outcome.error` sont masqués et bornés par le plafond de rendu de la @Budget
 
 Tasks:
+  [x] 0.7.6 débit de décodage (../session/event.sdd, `tokens_per_second_milli`) : les quatre Scenario « TurnStats porte les mesures du tour » et « le débit … », tests d'abord.
   [x] 0.7.5 corrections de validation : `outcome` sur l'appel sans `script` ; arguments texte de l'événement natif bornés (`truncate_middle`, même plafond) ; `outcome.error` borné de même,
     script compris ; tests de masquage et de borne d'abord. Un tool INCONNU ne porte pas d'`outcome` (rien n'a été exécuté).
   [x] #152-miryad-core : la boucle enregistre `outcome` (durée de l'exécution, erreur masquée) sur le résultat de chaque appel `rhai_pad` et de tool natif, pour qu'une relecture rende échec et durée comme le direct. Après les tâches de ../session/history.sdd ; test d'abord.

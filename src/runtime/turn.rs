@@ -317,9 +317,20 @@ struct Stats {
     reasoning_tokens: Option<u64>,
     /// Time to first text of each started attempt, `None` when the attempt received no text fragment.
     ttft_ms: Vec<Option<u64>>,
+    /// Decode window of the attempt in progress: milliseconds between its first generated fragment and the end of
+    /// the call, `None` when the attempt received no fragment. Held until the usage of the attempt is recorded.
+    pending_decode_ms: Option<u64>,
+    /// Completion tokens the server reported for the attempts retained for the decode rate.
+    decoded_tokens: u64,
+    /// Decode time of the retained attempts, in milliseconds.
+    decode_ms: u64,
 }
 
 impl Stats {
+    /// Decode window below which an attempt is not retained for the decode rate: the provider did not really
+    /// stream and the rate would be absurd (`src/session/event.sdd`).
+    const MIN_DECODE_MS: u64 = 50;
+
     /// Notes one started attempt of the main runner and its duration, retries included.
     const fn note_attempt(&mut self, inference_ms: u64) {
         self.steps = self.steps.saturating_add(1);
@@ -329,6 +340,26 @@ impl Stats {
     /// Notes the time to first text of one started attempt, `None` when it received no text fragment.
     fn note_ttft(&mut self, ttft_ms: Option<u64>) {
         self.ttft_ms.push(ttft_ms);
+    }
+
+    /// Notes the decode window of one attempt, replacing the window of the previous attempt: milliseconds between
+    /// its first generated fragment (`Text` or `Reasoning`) and the end of the call, `None` when the attempt
+    /// received no fragment.
+    const fn note_decode(&mut self, decode_ms: Option<u64>) {
+        self.pending_decode_ms = decode_ms;
+    }
+
+    /// Notes the completion tokens the server reported for the attempt whose decode window is pending: the attempt
+    /// is retained for the decode rate when its window reaches [`Stats::MIN_DECODE_MS`], and its tokens and its
+    /// window join the rate. The pending window is consumed either way.
+    const fn note_reported_completion(&mut self, completion: u64) {
+        let Some(window) = self.pending_decode_ms.take() else {
+            return;
+        };
+        if window >= Self::MIN_DECODE_MS {
+            self.decoded_tokens = self.decoded_tokens.saturating_add(completion);
+            self.decode_ms = self.decode_ms.saturating_add(window);
+        }
     }
 
     /// Adds the wall time of one tool call.
@@ -348,8 +379,8 @@ impl Stats {
     }
 
     /// Builds the `TurnStats` event of the turn: the mean of the present `ttft_ms` values rounded down, absent when
-    /// none is present, and the rate `completion_tokens * 1000 / inference_ms` rounded down, absent when
-    /// `inference_ms` is zero.
+    /// none is present, and the decode rate `decoded_tokens * 1_000_000 / decode_ms` rounded down with saturating
+    /// arithmetic, absent when no attempt was retained for the rate (`src/session/event.sdd`).
     fn event(&self, turn: TurnId, elapsed_ms: u64) -> EventKind {
         let mean_ttft_ms = {
             let present: Vec<u64> = self.ttft_ms.iter().filter_map(|value| *value).collect();
@@ -357,11 +388,11 @@ impl Stats {
             let total: u64 = present.iter().copied().fold(0, u64::saturating_add);
             (count > 0).then(|| total.checked_div(count).unwrap_or(0))
         };
-        let tokens_per_second_milli = (self.inference_ms > 0)
+        let tokens_per_second_milli = (self.decode_ms > 0)
             .then(|| {
-                self.completion_tokens
-                    .saturating_mul(1000)
-                    .checked_div(self.inference_ms)
+                self.decoded_tokens
+                    .saturating_mul(1_000_000)
+                    .checked_div(self.decode_ms)
             })
             .flatten();
         EventKind::TurnStats {
@@ -1192,19 +1223,30 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         // Time to first text of the attempt: the first raw `Text` fragment, even when the masking holds it back
         // (`agent-sessions/session#FR-22`).
         let mut ttft: Option<u64> = None;
+        // Time of the first generated fragment of the attempt, `Text` or `Reasoning`, even when the masking holds
+        // it back or the profile disables the reasoning events: the decode rate counts from there
+        // (`src/session/event.sdd`).
+        let mut first_fragment: Option<u64> = None;
         let call = self
             .provider
             .stream_events(request, |fragment: InferenceFragment| match fragment {
                 InferenceFragment::Text(text) => {
-                    if ttft.is_none() {
+                    if ttft.is_none() && first_fragment.is_none() {
                         let now = clock.now().as_millis().saturating_sub(call_started.as_millis());
                         ttft = Some(now);
+                        first_fragment = Some(now);
+                    } else if ttft.is_none() {
+                        ttft = Some(clock.now().as_millis().saturating_sub(call_started.as_millis()));
                     }
                     if let Some(text) = masker.push(&text) {
                         emitter.emit(EventKind::TextDelta { turn, text });
                     }
                 }
                 InferenceFragment::Reasoning(text) => {
+                    if first_fragment.is_none() {
+                        first_fragment =
+                            Some(clock.now().as_millis().saturating_sub(call_started.as_millis()));
+                    }
                     if let Some(masked) = reasoning_masker.as_mut().and_then(|held| held.push(&text)) {
                         emit_reasoning(emitter, turn, cap, sent, &masked);
                     }
@@ -1212,8 +1254,18 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             });
         let Some(result) = run.cancel.guard(call).await else {
             run.stats.note_ttft(ttft);
+            run.stats.note_decode(None);
             return Attempt::Cancelled;
         };
+        // Decode window of the attempt: from its first generated fragment to the end of the call
+        // (`src/session/event.sdd`).
+        let decode_ms = first_fragment.map(|at| {
+            clock
+                .now()
+                .as_millis()
+                .saturating_sub(call_started.as_millis())
+                .saturating_sub(at)
+        });
         match result {
             Ok(response) => {
                 if let Some(text) = masker.finish() {
@@ -1223,10 +1275,12 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                     emit_reasoning(emitter, turn, cap, sent, &masked);
                 }
                 run.stats.note_ttft(ttft);
+                run.stats.note_decode(decode_ms);
                 Attempt::Response(response)
             }
             Err(error) => {
                 run.stats.note_ttft(ttft);
+                run.stats.note_decode(decode_ms);
                 Attempt::Error(error)
             }
         }
@@ -1248,6 +1302,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
 
     /// Updates the token accounting with the usage of a response, reported or estimated, and accumulates the values
     /// of the `TokenUsage` event it emits, plus the reasoning tokens the server reported (`agent-sessions/session#FR-22`).
+    /// Only a reported usage retains the attempt for the decode rate (`src/session/event.sdd`).
     fn record_usage(&mut self, run: &mut TurnRun, response: &InferenceResponse, estimated_prompt: u64) {
         self.tokens
             .record(&self.agent, response.usage(), estimated_prompt);
@@ -1270,6 +1325,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         );
         self.emitter.emit(EventKind::TokenUsage { prompt, completion });
         run.stats.note_usage(prompt, completion);
+        if let Some(reported) = response.usage() {
+            run.stats.note_reported_completion(reported.completion());
+        }
         if let Some(reported) = response.usage().and_then(|usage| usage.reasoning()) {
             run.stats.note_reasoning(reported);
         }
@@ -7149,8 +7207,120 @@ mod tests {
         );
         assert_eq!(
             tokens_per_second_milli,
-            Some(120),
-            "30 completion tokens over 250 ms of inference"
+            Some(200_000),
+            "20 decoded tokens over the 100 ms that follow the first text fragment of the first attempt"
+        );
+    }
+
+    // Scenario: le débit de décodage part du premier fragment de raisonnement
+    #[tokio::test]
+    async fn decode_rate_starts_at_the_first_reasoning_fragment() {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let options = Options {
+            clock: Arc::clone(&clock),
+            ..Options::named("t-stats-decode-reasoning")
+        };
+        let provider = Timed::new(
+            Arc::clone(&clock),
+            vec![TimedStep {
+                fragments: vec![
+                    (2000, InferenceFragment::Reasoning("penser".to_owned())),
+                    (500, InferenceFragment::Text("Bonjour".to_owned())),
+                ],
+                tail_ms: 500,
+                reply: Ok(InferenceResponse::new(
+                    Message::assistant("Bonjour", None, Vec::new()),
+                    Some(ReportedUsage::new(4000, 100)),
+                )),
+            }],
+        );
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let Some(EventKind::TurnStats {
+            tokens_per_second_milli,
+            ttft_ms,
+            ..
+        }) = turn_stats(&parts)
+        else {
+            panic!("the turn emits its TurnStats");
+        };
+        assert_eq!(
+            tokens_per_second_milli,
+            Some(100_000),
+            "100 decoded tokens over the 1000 ms that follow the first reasoning fragment"
+        );
+        assert_eq!(
+            ttft_ms,
+            vec![Some(2500)],
+            "the time to first text still waits for the first text fragment"
+        );
+    }
+
+    // Scenario: le débit ignore une tentative sans usage rapporté
+    #[tokio::test]
+    async fn decode_rate_ignores_an_attempt_without_reported_usage() {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let options = Options {
+            clock: Arc::clone(&clock),
+            ..Options::named("t-stats-decode-no-usage")
+        };
+        let provider = Timed::new(
+            Arc::clone(&clock),
+            vec![TimedStep {
+                fragments: vec![(100, InferenceFragment::Text("Bonjour".to_owned()))],
+                tail_ms: 1000,
+                reply: say("Bonjour"),
+            }],
+        );
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let Some(EventKind::TurnStats {
+            tokens_per_second_milli,
+            ..
+        }) = turn_stats(&parts)
+        else {
+            panic!("the turn emits its TurnStats");
+        };
+        assert_eq!(
+            tokens_per_second_milli, None,
+            "an attempt whose usage was not reported is not retained for the rate"
+        );
+    }
+
+    // Scenario: le débit ignore une réponse arrivée d'un bloc
+    #[tokio::test]
+    async fn decode_rate_ignores_a_response_that_arrived_in_one_block() {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let options = Options {
+            clock: Arc::clone(&clock),
+            ..Options::named("t-stats-decode-block")
+        };
+        let provider = Timed::new(
+            Arc::clone(&clock),
+            vec![TimedStep {
+                fragments: vec![(1000, InferenceFragment::Text("Bonjour".to_owned()))],
+                tail_ms: 49,
+                reply: Ok(InferenceResponse::new(
+                    Message::assistant("Bonjour", None, Vec::new()),
+                    Some(ReportedUsage::new(100, 40)),
+                )),
+            }],
+        );
+        let (mut runner, parts) = assemble(provider, options);
+        let output = run(&mut runner, "hello").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let Some(EventKind::TurnStats {
+            tokens_per_second_milli,
+            ..
+        }) = turn_stats(&parts)
+        else {
+            panic!("the turn emits its TurnStats");
+        };
+        assert_eq!(
+            tokens_per_second_milli, None,
+            "a decode window below 50 ms means the provider did not really stream"
         );
     }
 
@@ -7194,9 +7364,9 @@ mod tests {
         assert_single_stats_before_turn_ended(&parts);
     }
 
-    // Scenario: TurnStats omet le débit sans durée d'inférence
+    // Scenario: TurnStats omet le débit sans durée de décodage
     #[tokio::test]
-    async fn turn_stats_omits_the_rate_without_inference_duration() {
+    async fn turn_stats_omits_the_rate_without_decode_duration() {
         let reported = Ok(InferenceResponse::new(
             Message::assistant("done", None, Vec::new()),
             Some(ReportedUsage::new(10, 50)),
@@ -7219,10 +7389,7 @@ mod tests {
             inference_ms, 0,
             "the manual clock never advanced during the attempt"
         );
-        assert_eq!(
-            tokens_per_second_milli, None,
-            "no rate without inference duration"
-        );
+        assert_eq!(tokens_per_second_milli, None, "no rate without a decode window");
     }
 
     // Must: steps et inference_ms comprennent les réessais du runner principal, et la moyenne de ttft_ms
