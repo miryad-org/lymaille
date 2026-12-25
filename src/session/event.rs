@@ -177,8 +177,10 @@ pub enum EventKind {
     /// `completion_tokens` accumulate the values of the `TokenUsage` events of the turn; `reasoning_tokens`
     /// accumulates only the reported values. `ttft_ms` holds one entry per attempt, `null` when the attempt received
     /// no text fragment; `mean_ttft_ms` is the mean of the present values, rounded down. `tokens_per_second_milli`
-    /// is `completion_tokens * 1000 / inference_ms` rounded down with saturating arithmetic, or absent when
-    /// `inference_ms` is zero.
+    /// is the decode rate in milli-tokens per second (41.5 tokens/s = 41500): the completion tokens the server
+    /// reported for the retained attempts, over the time from their first generated fragment to the end of the
+    /// call, rounded down with saturating arithmetic. An attempt is retained when the server reported its usage and
+    /// its decode time reaches 50 ms; the field is absent when no attempt is retained.
     TurnStats {
         /// Rank of the turn in its session.
         turn: TurnId,
@@ -204,8 +206,10 @@ pub enum EventKind {
         /// Mean of the present values of `ttft_ms`, rounded down. Absent when no attempt received a text fragment.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mean_ttft_ms: Option<u64>,
-        /// Tokens per second, `completion_tokens * 1000 / inference_ms` rounded down with saturating arithmetic.
-        /// Absent when `inference_ms` is zero.
+        /// Decode rate in milli-tokens per second: the completion tokens the server reported for the retained
+        /// attempts, over the time from their first generated fragment to the end of the call, rounded down with
+        /// saturating arithmetic. An attempt is retained when the server reported its usage and its decode time
+        /// reaches 50 ms. Absent when no attempt is retained.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tokens_per_second_milli: Option<u64>,
     },
@@ -735,7 +739,7 @@ mod tests {
             reasoning_tokens: Some(80),
             ttft_ms: vec![Some(210), None],
             mean_ttft_ms: Some(210),
-            tokens_per_second_milli: Some(94),
+            tokens_per_second_milli: Some(41_500),
         }
     }
 
@@ -775,7 +779,7 @@ mod tests {
                     "reasoning_tokens": 80,
                     "ttft_ms": [210, null],
                     "mean_ttft_ms": 210,
-                    "tokens_per_second_milli": 94,
+                    "tokens_per_second_milli": 41500,
                 }
             }
         });
