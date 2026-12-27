@@ -25,7 +25,8 @@ Hors périmètre : images produites par le modèle ; images rendues par un outil
 - **FR-6 - MUST:** Au rejeu vers un modèle qui ne voit pas (changement de profil), chaque image est remplacée par une mention textuelle fixe.
 - **FR-7 - MUST:** Le compactage, le résumé et le titre ne reçoivent que la mention textuelle ; seules les images des derniers tours sont renvoyées au
   modèle.
-- **FR-8 - MUST:** Aucune erreur, trace ni événement ne porte les octets d'une image.
+- **FR-8 - MUST:** Aucune erreur, trace ni événement de la librairie ne porte les octets d'une image. La trace `TRACE` de `rig-core` (corps des requêtes) est
+  du ressort du filtre de l'hôte.
 
 ## Décisions
 

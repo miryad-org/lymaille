@@ -17,14 +17,19 @@ Must:
   Contrôles à la soumission, avant tout appel au modèle, à tout rangement et à tout événement, dans cet ordre : profil déclaré `vision` ; port d'images
   fourni par l'hôte ; chaque image non vide, d'au plus @MAX_IMAGE_BYTES, et dont les premiers octets correspondent à son type déclaré. Chaque refus a un
   identifiant d'erreur stable et distinct ; aucun ne porte d'octet. La session n'est alors pas modifiée. Aucune limite de nombre.
-  Une image n'est renvoyée au modèle que si le message qui la porte est l'un des @KEPT_IMAGE_TURNS derniers messages de l'utilisateur ; au-delà, ou si le
+  Sans aucune image, `run_turn_with_images` se comporte comme `run_turn` : aucun contrôle de vision ni de port.
+  La fenêtre compte des TOURS, pas des messages : un tour achevé est un message d'assistant sans appel d'outil et au texte non vide. Les images d'un
+  message partent tant qu'au plus un tour achevé le suit (le sien et le suivant, @KEPT_IMAGE_TURNS) ; les messages déposés en cours de tour et les rappels
+  de la boucle ne comptent pas, et les images du tour courant ne sont jamais retirées par la fenêtre. Un tour annulé ou en échec ne compte pas. Au-delà, ou si le
   profil du tour ne voit pas, la requête porte une mention `[image]` par image à la suite du texte. La référence reste dans l'historique.
   Une relecture par le port qui échoue donne la mention `[image indisponible]` à la place de cette image, un avertissement `tracing` sans octet ni
   identifiant d'image, et le tour continue.
   Compactage, résumé et titre ne reçoivent que le texte suivi d'une mention `[image]` par référence, jamais d'octet (../context/strategy.sdd, ../agents/summarizer.sdd, ./title.sdd).
-  L'estimation de jetons compte 4 000 caractères par image réellement envoyée.
+  L'estimation de jetons compte 4 000 caractères par image réellement envoyée, y compris à l'ADMISSION du message (contrôle de taille, décision de
+  compacter, jetons ajoutés) : une demande trop grosse compacte avant que le message soit posé, ou est refusée.
   Un sous-agent délégué et un message déposé dans l'`UserInbox` en cours de tour ne portent pas d'image.
-  Aucune erreur, trace, événement ni `Debug` ne porte les octets d'une image.
+  Aucune erreur, trace de `lymaille`, événement ni `Debug` de `lymaille` ne porte les octets d'une image. La dépendance `rig-core` journalise le corps des
+  requêtes au niveau `TRACE` (images comme texte) : le rustdoc de `run_turn_with_images` le dit à l'hôte, qui règle ce filtre.
 
 Depends on:
   ./history.sdd, ./error.sdd, `serde`, `thiserror`, `tracing`.
@@ -53,5 +58,31 @@ Scenario: rien ne change sans image
   Then il est identique octet pour octet, et un message sans image ne porte aucun champ `images`
 
 Tasks:
+  [ ] #3 0.8.0 corrections de validation (fenêtre en tours, admission, liste vide, tests) ; tests d'abord.
   [ ] #1 0.8.0 module et trait, `Message::User::images`, `ModelProfile::vision` ; tests d'abord.
   [ ] #2 0.8.0 tour avec images, requête au fournisseur (rig), compactage, résumé, titre, estimation ; après #1 ; tests d'abord.
+
+Scenario: zéro image
+  Given un profil sans vision et un hôte sans port
+  When `run_turn_with_images` est appelé avec une liste vide
+  Then le tour se déroule comme `run_turn`
+
+Scenario: les messages en cours de tour ne chassent pas l'image
+  Given deux messages déjà en attente dans la boîte de l'utilisateur au début d'un tour avec image
+  When la première requête est observée
+  Then elle porte les octets de l'image
+
+Scenario: l'admission compte les images
+  Given un contexte presque plein, où le texte seul tient mais pas le texte et ses images
+  When un tour avec images est lancé
+  Then le compactage a lieu avant que le message soit posé, et la requête du message porte ses images
+
+Scenario: refus au second fichier
+  Given une liste de deux images dont la seconde est invalide
+  When un tour est lancé
+  Then refus, aucun rangement
+
+Scenario: changement de profil
+  Given une session à images, reprise sous un profil qui ne voit pas, puis sans port sous un profil qui voit
+  When un tour en texte est lancé
+  Then la requête porte `[image]` dans le premier cas, `[image indisponible]` dans le second, sans octet
