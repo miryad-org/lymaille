@@ -9,7 +9,7 @@ use std::sync::{Mutex, PoisonError};
 use serde_json::Value;
 
 use crate::agents::ResolvedProfile;
-use crate::session::{Message, Reasoning};
+use crate::session::{ImageData, Message, Reasoning};
 
 /// Class of an inference error, which tells the turn loop what to do with it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,10 +114,14 @@ impl InferenceError {
     }
 }
 
-/// Request of one inference call: resolved profile, system prompt, messages, tool definitions as JSON, and the reasoning
-/// to replay.
+/// Request of one inference call: resolved profile, system prompt, messages, tool definitions as JSON, the reasoning
+/// to replay, and the image bytes to send.
 ///
 /// The reasoning is a list parallel to `messages`: entry `i` is the reasoning to send back with message `i`, or nothing.
+/// The image bytes are parallel to `messages` like the reasoning: entry `i` holds the bytes of the images of message
+/// `i` to send, in the order of its references, and is empty by default (`agent-sessions/vision#FR-1`). A provider
+/// writes a mention for any reference without bytes.
+///
 /// It is owned, so that the request can cross tasks and be recorded by a test provider.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -127,10 +131,11 @@ pub struct InferenceRequest {
     messages: Vec<Message>,
     tools: Vec<Value>,
     reasoning: Vec<Option<Reasoning>>,
+    images: Vec<Vec<ImageData>>,
 }
 
 impl InferenceRequest {
-    /// Builds a request from its parts.
+    /// Builds a request from its parts. The image bytes are empty; [`InferenceRequest::with_images`] sets them.
     #[must_use]
     pub const fn new(
         profile: ResolvedProfile,
@@ -145,7 +150,16 @@ impl InferenceRequest {
             messages,
             tools,
             reasoning,
+            images: Vec::new(),
         }
+    }
+
+    /// Sets the bytes of the images to send, parallel to the messages: entry `i` holds the bytes of the images of
+    /// message `i`, in the order of its references (`agent-sessions/vision#FR-1`).
+    #[must_use]
+    pub fn with_images(mut self, images: Vec<Vec<ImageData>>) -> Self {
+        self.images = images;
+        self
     }
 
     /// Returns the resolved profile, which carries the sampling parameters.
@@ -176,6 +190,13 @@ impl InferenceRequest {
     #[must_use]
     pub fn reasoning(&self) -> &[Option<Reasoning>] {
         &self.reasoning
+    }
+
+    /// Returns the bytes of the images to send, parallel to the messages: entry `i` holds the bytes of the images of
+    /// message `i`, in the order of its references.
+    #[must_use]
+    pub fn images(&self) -> &[Vec<ImageData>] {
+        &self.images
     }
 }
 
@@ -561,7 +582,7 @@ mod tests {
         InferenceRequest, InferenceResponse, ReportedUsage, ScriptedProvider, classify_status,
     };
     use crate::agents::{ModelProfile, ResolvedProfile};
-    use crate::session::{DiscardCause, Message, Reasoning};
+    use crate::session::{DiscardCause, ImageData, ImageMediaType, ImageRef, Message, Reasoning};
 
     fn profile() -> ResolvedProfile {
         ModelProfile::new(
@@ -1062,6 +1083,73 @@ mod tests {
             reasoned,
             answer("text"),
             "a response without the reasoning must differ"
+        );
+    }
+
+    // Must: `InferenceRequest` porte, par message et dans l'ordre comme `reasoning`, les octets des images à
+    // envoyer (vide par défaut)
+    #[test]
+    fn the_request_carries_the_image_bytes_per_message() {
+        let messages = vec![Message::user("un"), Message::user("deux")];
+        let built = InferenceRequest::new(
+            profile(),
+            "system".to_owned(),
+            messages,
+            Vec::new(),
+            vec![None, None],
+        );
+        assert!(
+            built.images().is_empty(),
+            "a request built without images carries none"
+        );
+        let png = ImageData::new(ImageMediaType::Png, b"\x89PNG\r\n\x1a\n-fake".to_vec());
+        let sent = built.with_images(vec![vec![png.clone()], Vec::new()]);
+        let expected = vec![vec![png], Vec::new()];
+        assert_eq!(
+            sent.images(),
+            expected.as_slice(),
+            "entry `i` holds the image bytes of message `i`, in order"
+        );
+        assert_eq!(
+            sent.images().len(),
+            sent.messages().len(),
+            "the image bytes are parallel to the messages, like the reasoning"
+        );
+        assert_eq!(
+            sent,
+            sent.clone(),
+            "a request carrying image bytes clones and compares like any other"
+        );
+    }
+
+    // Must (agent-sessions/vision#FR-8): le Debug d'une requête ne porte jamais les octets d'une image
+    #[test]
+    fn the_debug_of_a_request_hides_the_image_bytes() {
+        let bytes = vec![0xDEu8, 0xAD, 0xBE, 0xEF];
+        let png = ImageData::new(ImageMediaType::Png, bytes.clone());
+        let request = InferenceRequest::new(
+            profile(),
+            "system".to_owned(),
+            vec![Message::user_with_images(
+                "voici",
+                vec![ImageRef::new(
+                    "img-1",
+                    ImageMediaType::Png,
+                    u64::try_from(bytes.len()).expect("a test size fits in 64 bits"),
+                )],
+            )],
+            Vec::new(),
+            vec![None],
+        )
+        .with_images(vec![vec![png]]);
+        let shown = format!("{request:?}");
+        assert!(
+            !shown.contains("[222, 173, 190, 239]") && !shown.contains("3q2+7w=="),
+            "the debug must never show the bytes of an image, got {shown}"
+        );
+        assert!(
+            shown.contains("Png"),
+            "the debug shows the declared media type, got {shown}"
         );
     }
 

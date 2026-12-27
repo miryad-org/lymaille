@@ -8,6 +8,9 @@
 use std::fmt;
 use std::sync::Arc;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use rig_core::completion::message::{ImageMediaType as RigImageMediaType, UserContent as RigUserContent};
 use rig_core::completion::{CompletionRequest, Message as RigMessage, ToolDefinition};
 use rig_core::error::{ErrorDetail, ErrorReport, MalformedToolInput, transient_transport};
 use rig_core::http_client::{self, HttpClientExt as _, Method, NoBody, Request};
@@ -21,7 +24,7 @@ use super::{
     DetectedModel, ErrorClass, FinishReason, InferenceError, InferenceFragment, InferenceProvider,
     InferenceRequest, InferenceResponse, ReportedUsage, ResolvedProfile, classify_status,
 };
-use crate::session::{Message, Reasoning, ToolCall};
+use crate::session::{IMAGE_MENTION, ImageData, ImageMediaType, ImageRef, Message, Reasoning, ToolCall};
 
 /// Name of the `rig` dialect used for every server. It is the emitter `rig` seals the replayed reasoning with: with any
 /// other name `rig` silently drops the field.
@@ -303,7 +306,8 @@ fn build_request(request: &InferenceRequest) -> Result<CompletionRequest, Infere
     }
     for (index, message) in request.messages().iter().enumerate() {
         let reasoning = request.reasoning().get(index).and_then(Option::as_ref);
-        if let Some(converted) = convert_message(message, reasoning, profile.model())? {
+        let images: &[ImageData] = request.images().get(index).map(Vec::as_slice).unwrap_or_default();
+        if let Some(converted) = convert_message(message, reasoning, images, profile.model())? {
             history.push(converted);
         }
     }
@@ -323,15 +327,21 @@ fn build_request(request: &InferenceRequest) -> Result<CompletionRequest, Infere
 }
 
 /// Converts one message of the history. A boundary, a discarded message, or an assistant message with nothing to
-/// send, gives nothing.
+/// send, gives nothing. `images` holds the bytes the request sends for the images of a user message, in the order of
+/// its references.
 fn convert_message(
     message: &Message,
     reasoning: Option<&Reasoning>,
+    images: &[ImageData],
     model: &str,
 ) -> Result<Option<RigMessage>, InferenceError> {
     Ok(match message {
         Message::System { content, .. } => Some(RigMessage::system(content.as_str())),
-        Message::User { content, .. } => Some(RigMessage::user(content.as_str())),
+        Message::User {
+            content,
+            images: references,
+            ..
+        } => Some(convert_user(content, references, images)),
         Message::Assistant {
             content, tool_calls, ..
         } => convert_assistant(content, tool_calls, reasoning, model)?,
@@ -347,6 +357,47 @@ fn convert_message(
         )),
         Message::Boundary { .. } | Message::Discarded { .. } => None,
     })
+}
+
+/// Converts a user message: its text, then one image part in base64 per image whose bytes the request carries, with
+/// its type. A reference whose bytes the request does not carry gives the textual mention after the text
+/// (`agent-sessions/vision#FR-6`). A message without any image keeps the single text block of the text-only path.
+fn convert_user(content: &str, references: &[ImageRef], images: &[ImageData]) -> RigMessage {
+    let mut text = content.to_owned();
+    let mut image_parts = Vec::new();
+    for (index, _reference) in references.iter().enumerate() {
+        if let Some(data) = images.get(index) {
+            image_parts.push(RigUserContent::image_base64(
+                STANDARD.encode(data.bytes()),
+                Some(rig_media_type(data.media_type())),
+                None,
+            ));
+        } else {
+            if !text.is_empty() {
+                text.push(' ');
+            }
+            text.push_str(IMAGE_MENTION);
+        }
+    }
+    if image_parts.is_empty() {
+        return RigMessage::user(text);
+    }
+    let mut parts = Vec::new();
+    if !text.is_empty() {
+        parts.push(RigUserContent::text(text));
+    }
+    parts.extend(image_parts);
+    RigMessage::User { content: parts }
+}
+
+/// The media type `rig` names for an image media type of the library. The match is exhaustive in this crate: a media
+/// type added later breaks the build here until its `rig` name is given, so an image is never sent with a guessed type.
+const fn rig_media_type(media_type: ImageMediaType) -> RigImageMediaType {
+    match media_type {
+        ImageMediaType::Png => RigImageMediaType::PNG,
+        ImageMediaType::Jpeg => RigImageMediaType::JPEG,
+        ImageMediaType::Webp => RigImageMediaType::WEBP,
+    }
 }
 
 /// Converts an assistant message. The reasoning is replayed only when `model` emitted it, sealed with the dialect name.
@@ -570,7 +621,11 @@ mod tests {
         DetectedModel, ErrorClass, FinishReason, InferenceError, InferenceFragment, InferenceProvider as _,
         InferenceRequest, ModelProfile, ResolvedProfile, SamplingParams,
     };
-    use crate::session::{BoundaryKind, DiscardCause, Message, Reasoning};
+    use crate::session::{
+        BoundaryKind, DiscardCause, ImageData, ImageMediaType, ImageRef, Message, Reasoning,
+    };
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
     use rig_core::streaming::Transcript;
 
     /// What the fake server answers to every request.
@@ -1596,6 +1651,151 @@ mod tests {
         }
     }
 
+    // Must: un message de l'utilisateur avec octets d'images donne une partie texte et une partie image en base64
+    // par image, avec son type
+    #[tokio::test]
+    async fn a_user_message_with_image_bytes_sends_text_and_image_parts() {
+        let png_bytes = b"\x89PNG\r\n\x1a\n-fake-png".to_vec();
+        let webp_bytes = b"RIFF\x00\x00\x00\x00WEBP-fake".to_vec();
+        let request = InferenceRequest::new(
+            profile(None),
+            String::new(),
+            vec![Message::user_with_images(
+                "voici",
+                vec![
+                    ImageRef::new(
+                        "img-0",
+                        ImageMediaType::Png,
+                        u64::try_from(png_bytes.len()).expect("a test size fits in 64 bits"),
+                    ),
+                    ImageRef::new(
+                        "img-1",
+                        ImageMediaType::Webp,
+                        u64::try_from(webp_bytes.len()).expect("a test size fits in 64 bits"),
+                    ),
+                ],
+            )],
+            Vec::new(),
+            vec![None],
+        )
+        .with_images(vec![vec![
+            ImageData::new(ImageMediaType::Png, png_bytes.clone()),
+            ImageData::new(ImageMediaType::Webp, webp_bytes.clone()),
+        ]]);
+        let server = fake(stream_reply(&[delta(&json!({"content": "ok"}))])).await;
+        let _response = complete(&server, request)
+            .await
+            .expect("the request with images succeeds");
+        let body = server.seen().first().expect("a request was recorded").json();
+        let content = &body["messages"][0]["content"];
+        assert!(
+            content.is_array(),
+            "a message carrying images gives a content array, got {body}"
+        );
+        assert_eq!(
+            content[0],
+            json!({"type": "text", "text": "voici"}),
+            "the text part comes first: {body}"
+        );
+        assert_eq!(
+            content[1],
+            json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:image/png;base64,{}", STANDARD.encode(&png_bytes)),
+                    "detail": "auto",
+                }
+            }),
+            "the first image is sent in base64 with its type: {body}"
+        );
+        assert_eq!(
+            content[2],
+            json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:image/webp;base64,{}", STANDARD.encode(&webp_bytes)),
+                    "detail": "auto",
+                }
+            }),
+            "the second image is sent in base64 with its type: {body}"
+        );
+    }
+
+    // Must: une référence sans octets donne la mention de ../session/image.sdd à la suite du texte
+    #[tokio::test]
+    async fn a_reference_without_bytes_gives_the_mention_after_the_text() {
+        let request = InferenceRequest::new(
+            profile(None),
+            String::new(),
+            vec![Message::user_with_images(
+                "voici",
+                vec![ImageRef::new("img-0", ImageMediaType::Png, 10)],
+            )],
+            Vec::new(),
+            vec![None],
+        );
+        let server = fake(stream_reply(&[delta(&json!({"content": "ok"}))])).await;
+        let _response = complete(&server, request)
+            .await
+            .expect("the request with a reference succeeds");
+        let body = server.seen().first().expect("a request was recorded").json();
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!("voici [image]"),
+            "a reference without bytes gives the mention after the text: {body}"
+        );
+    }
+
+    // Must: les octets partis et les mentions suivent l'ordre des références
+    #[tokio::test]
+    async fn bytes_and_mentions_follow_the_order_of_the_references() {
+        let png_bytes = b"\x89PNG\r\n\x1a\n-fake-png".to_vec();
+        let request = InferenceRequest::new(
+            profile(None),
+            String::new(),
+            vec![Message::user_with_images(
+                "voici",
+                vec![
+                    ImageRef::new(
+                        "img-0",
+                        ImageMediaType::Png,
+                        u64::try_from(png_bytes.len()).expect("a test size fits in 64 bits"),
+                    ),
+                    ImageRef::new("img-1", ImageMediaType::Png, 10),
+                ],
+            )],
+            Vec::new(),
+            vec![None],
+        )
+        .with_images(vec![vec![ImageData::new(ImageMediaType::Png, png_bytes.clone())]]);
+        let server = fake(stream_reply(&[delta(&json!({"content": "ok"}))])).await;
+        let _response = complete(&server, request)
+            .await
+            .expect("the request with images succeeds");
+        let body = server.seen().first().expect("a request was recorded").json();
+        let content = &body["messages"][0]["content"];
+        assert!(
+            content.is_array(),
+            "a message carrying images gives a content array, got {body}"
+        );
+        assert_eq!(
+            content[0],
+            json!({"type": "text", "text": "voici [image]"}),
+            "the mention of the reference without bytes follows the text: {body}"
+        );
+        assert_eq!(
+            content[1],
+            json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": format!("data:image/png;base64,{}", STANDARD.encode(&png_bytes)),
+                    "detail": "auto",
+                }
+            }),
+            "the reference with bytes gives its image part: {body}"
+        );
+    }
+
     // Test de non-régression (../session/history.sdd #4, ./rig.sdd #R4) : un message écarté ne donne aucun message
     // `rig`, comme une frontière.
     #[test]
@@ -1603,15 +1803,20 @@ mod tests {
         let reasoning = Reasoning::new("qwen-test", "a thought kept for the audit");
         let discarded = Message::discarded(DiscardCause::Truncated, Some(reasoning.clone()));
         assert!(
-            convert_message(&discarded, Some(&reasoning), "qwen-test")
+            convert_message(&discarded, Some(&reasoning), &[], "qwen-test")
                 .expect("converting a discarded message cannot fail")
                 .is_none(),
             "a discarded message must convert to nothing, whatever the reasoning given"
         );
         assert!(
-            convert_message(&Message::boundary(BoundaryKind::Compaction), None, "qwen-test")
-                .expect("converting a boundary cannot fail")
-                .is_none(),
+            convert_message(
+                &Message::boundary(BoundaryKind::Compaction),
+                None,
+                &[],
+                "qwen-test"
+            )
+            .expect("converting a boundary cannot fail")
+            .is_none(),
             "the boundary converts to nothing, the reference behaviour"
         );
     }
