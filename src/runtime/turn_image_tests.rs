@@ -1,4 +1,5 @@
-//! Tests of the turn with images: the Scenario « deux tours puis la mention » and the image Musts of the request
+//! Tests of the turn with images: the Scenarios « deux tours puis la mention », « une image refusée par le
+//! fournisseur ne bloque pas » and « un appel d'outil ne chasse pas l'image », and the image Musts of the request
 //! construction of `src/session/image.sdd` (the failed read-back, the estimation), through `TurnRunner`
 //! (`src/runtime/turn.sdd`).
 
@@ -8,9 +9,11 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::super::{TurnConfig, TurnRunner, context_chars, messages_chars};
+    use serde_json::json;
+
+    use super::super::{RHAI_PAD_TOOL, TurnConfig, TurnRunner, context_chars, messages_chars};
     use crate::agents::{
-        InferenceError, InferenceProvider, InferenceRequest, InferenceResponse, ModelProfile,
+        ErrorClass, InferenceError, InferenceProvider, InferenceRequest, InferenceResponse, ModelProfile,
     };
     use crate::clock::{ManualClock, Timestamp};
     use crate::context::{
@@ -21,7 +24,7 @@ mod tests {
         AgentRef, BoundaryKind, CancelHandle, EventKind, EventSink, History, IMAGE_UNAVAILABLE_MENTION,
         ImageData, ImageError, ImageMediaType, ImageRef, ImageStore, InMemoryStore, MAX_IMAGE_BYTES, Message,
         ModelSnapshot, Outcome, RecordingSink, Redactor, SegmentContext, SessionError, SessionId,
-        SessionResult, SessionState,
+        SessionResult, SessionState, ToolCall,
     };
 
     // --- doubles -------------------------------------------------------------------------------------------------
@@ -182,6 +185,65 @@ mod tests {
                 Message::assistant("bonjour", None, Vec::new()),
                 None,
             )))
+        }
+    }
+
+    /// A provider that records every request and fails every request that carries image bytes: the turn that submits
+    /// an image fails, and the request of the next one must carry no byte anymore.
+    struct ImageRefusingProvider {
+        requests: Arc<Mutex<Vec<InferenceRequest>>>,
+    }
+
+    impl InferenceProvider for ImageRefusingProvider {
+        fn complete(
+            &self,
+            request: InferenceRequest,
+        ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send {
+            let carries_image = request.images().iter().any(|bytes| !bytes.is_empty());
+            self.requests
+                .lock()
+                .expect("the test recorder lock is not poisoned")
+                .push(request);
+            if carries_image {
+                return std::future::ready(Err(InferenceError::new(
+                    ErrorClass::Permanent,
+                    "the provider refuses every request that carries an image".to_owned(),
+                )));
+            }
+            std::future::ready(Ok(InferenceResponse::new(
+                Message::assistant("bonjour", None, Vec::new()),
+                None,
+            )))
+        }
+    }
+
+    /// A provider that records every request: its first call answers a text with a `rhai_pad` tool call, every later
+    /// call answers a fixed text.
+    struct ToolThenTextProvider {
+        requests: Arc<Mutex<Vec<InferenceRequest>>>,
+        calls: AtomicUsize,
+    }
+
+    impl InferenceProvider for ToolThenTextProvider {
+        fn complete(
+            &self,
+            request: InferenceRequest,
+        ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send {
+            self.requests
+                .lock()
+                .expect("the test recorder lock is not poisoned")
+                .push(request);
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            let message = if call == 0 {
+                Message::assistant(
+                    "je regarde",
+                    None,
+                    vec![ToolCall::new("c1", RHAI_PAD_TOOL, json!({"script": "1"}))],
+                )
+            } else {
+                Message::assistant("bonjour", None, Vec::new())
+            };
+            std::future::ready(Ok(InferenceResponse::new(message, None)))
         }
     }
 
@@ -1111,5 +1173,129 @@ mod tests {
             portless_requests[0].images().iter().all(Vec::is_empty),
             "no image byte enters the request without a port"
         );
+    }
+
+    // Scenario (src/session/image.sdd): une image refusée par le fournisseur ne bloque pas — un fournisseur qui
+    // échoue sur toute requête portant une image : le tour qui soumet l'image échoue, puis un tour en texte porte la
+    // référence sans octet (le fournisseur écrit alors la mention `[image]`) et s'achève. L'image d'un tour resté
+    // sans réponse ne repart pas.
+    #[tokio::test]
+    async fn a_provider_refusal_of_an_image_does_not_block_the_session() {
+        let images = Arc::new(RecordingImageStore::default());
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        let provider = ImageRefusingProvider {
+            requests: Arc::clone(&recorder),
+        };
+        let (mut runner, _sink) =
+            assemble_with("s-provider-refusal", true, Some(Arc::clone(&images)), provider);
+        let cancel = CancelHandle::new();
+
+        let first = runner
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &cancel)
+            .await
+            .expect("a provider failure is an outcome of the turn, not an error");
+        assert_eq!(
+            first.outcome(),
+            Outcome::Failed,
+            "the provider refuses every request that carries image bytes: the submitting turn fails"
+        );
+
+        let second = runner
+            .run_turn("suite", &cancel)
+            .await
+            .expect("the text turn must succeed");
+        assert_eq!(
+            second.outcome(),
+            Outcome::Valid,
+            "the turn after the refusal ends valid: a provider refusal does not block the session"
+        );
+
+        let requests = recorder
+            .lock()
+            .expect("the test recorder lock is not poisoned")
+            .clone();
+        assert_eq!(requests.len(), 2, "each turn calls the model once");
+
+        let (first_references, first_bytes) = images_of(&requests[0]);
+        assert_eq!(
+            first_references.len(),
+            1,
+            "the first request keeps the image reference"
+        );
+        assert_eq!(
+            first_bytes.len(),
+            1,
+            "the submitting turn sends the bytes: the provider refuses them"
+        );
+
+        let (second_references, second_bytes) = images_of(&requests[1]);
+        assert_eq!(
+            second_references.len(),
+            1,
+            "the second request keeps the reference: the provider writes the mention `[image]`"
+        );
+        assert!(
+            second_bytes.is_empty(),
+            "the second request carries no image byte: the image of a turn left without an answer never leaves again"
+        );
+    }
+
+    // Scenario (src/session/image.sdd): un appel d'outil ne chasse pas l'image — un tour avec image dont la première
+    // réponse porte du texte et un appel d'outil, puis le tour suivant : toutes les requêtes des deux tours portent
+    // les octets. Un appel d'outil n'ajoute pas un tour achevé, et le tour suivant suit exactement un tour achevé.
+    #[tokio::test]
+    async fn a_tool_call_does_not_evict_the_image() {
+        let images = Arc::new(RecordingImageStore::default());
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        let provider = ToolThenTextProvider {
+            requests: Arc::clone(&recorder),
+            calls: AtomicUsize::new(0),
+        };
+        let (mut runner, _sink) = assemble_with(
+            "s-tool-call-keeps-the-image",
+            true,
+            Some(Arc::clone(&images)),
+            provider,
+        );
+        let cancel = CancelHandle::new();
+
+        let first = runner
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &cancel)
+            .await
+            .expect("the turn with an image must succeed");
+        assert_eq!(
+            first.outcome(),
+            Outcome::Valid,
+            "the turn whose tool call is answered ends valid"
+        );
+        let second = runner
+            .run_turn("suite", &cancel)
+            .await
+            .expect("the second turn must succeed");
+        assert_eq!(second.outcome(), Outcome::Valid, "the second turn ends valid");
+
+        let requests = recorder
+            .lock()
+            .expect("the test recorder lock is not poisoned")
+            .clone();
+        assert_eq!(
+            requests.len(),
+            3,
+            "the first turn makes two iterations, the second one request"
+        );
+        for (index, request) in requests.iter().enumerate() {
+            let (references, bytes) = images_of(request);
+            assert_eq!(references.len(), 1, "request {index} keeps the image reference");
+            assert_eq!(
+                bytes.len(),
+                1,
+                "request {index} carries the bytes: a tool call is not a completed turn, and the next turn follows exactly one"
+            );
+            assert_eq!(
+                bytes[0].bytes(),
+                png(),
+                "request {index} sends the bytes read back by the port"
+            );
+        }
     }
 }
