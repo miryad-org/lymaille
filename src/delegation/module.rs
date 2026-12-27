@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use rhai::serde::{from_dynamic, to_dynamic};
-use rhai::{Array, Dynamic, EvalAltResult, ImmutableString, Map, Module, Position};
+use rhai::{Array, Dynamic, EvalAltResult, FuncRegistration, ImmutableString, Map, Module, Position};
 use serde_json::Value;
 use tokio::runtime::Handle;
 use vynil_core::rt::block_on;
@@ -94,15 +94,21 @@ pub fn delegate_module<L: SubagentLauncher>(
         },
     );
     let start_on_target = Arc::clone(&shared);
-    let _start_on_target = module.set_native_fn(
-        "start",
-        move |name: ImmutableString,
-              task: ImmutableString,
-              target: ImmutableString|
-              -> Result<String, Box<EvalAltResult>> {
-            start_on_target.start(name.as_str(), task.as_str(), Some(target.as_str()))
-        },
-    );
+    let _start_on_target = FuncRegistration::new("start")
+        .with_comments([
+            "/// Starts a run of an allowed sub-agent on `task`. `target` designates where the sub-agent works; the",
+            "/// target is defined by the host: its launcher authorizes it, and a run on a target the host does not",
+            "/// authorize is refused before anything is registered.",
+        ])
+        .set_into_module(
+            &mut module,
+            move |name: ImmutableString,
+                  task: ImmutableString,
+                  target: ImmutableString|
+                  -> Result<String, Box<EvalAltResult>> {
+                start_on_target.start(name.as_str(), task.as_str(), Some(target.as_str()))
+            },
+        );
     let status = Arc::clone(&shared);
     let _status = module.set_native_fn(
         "status",
@@ -1446,6 +1452,51 @@ mod tests {
             launcher.targets(),
             vec![Some("dev".to_owned())],
             "the launch request carries the target"
+        );
+    }
+
+    // Scenario: la cible est documentée
+    #[test]
+    fn the_target_is_documented_in_the_metadata_of_the_module() {
+        let rig = rig(&["reviewer"]);
+        let counter = Arc::new(LocalCounter::new());
+        let engine = delegate_engine(
+            main_agent(&["reviewer"]),
+            &rig.registry,
+            limiter_over(&counter, 8),
+        );
+        let generated = engine
+            .gen_fn_metadata_to_json(false)
+            .expect("the metadata of the functions generates");
+        let metadata: Value = serde_json::from_str(&generated).expect("the metadata is JSON");
+        let functions = metadata["modules"]["delegate"]["functions"]
+            .as_array()
+            .expect("the delegate module lists its functions");
+        let starts: Vec<&Value> = functions
+            .iter()
+            .filter(|function| function["name"] == "start")
+            .collect();
+        let on_target = starts
+            .iter()
+            .find(|function| function["numParams"].as_u64() == Some(3))
+            .expect("start takes three arguments");
+        let comments: String = on_target["docComments"]
+            .as_array()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .unwrap_or_default();
+        assert!(
+            comments.contains("target"),
+            "the comment of the three-argument start names the target: {comments}"
+        );
+        assert!(
+            comments.contains("host"),
+            "the comment says the target is defined by the host: {comments}"
         );
     }
 }

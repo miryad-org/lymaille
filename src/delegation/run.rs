@@ -188,8 +188,8 @@ impl RunHandle {
 /// What the main session persists about a run that is not concluded: the run, its sub-agent and the session of the
 /// sub-agent, which a restore needs to report the interruption.
 ///
-/// A record may also carry the target the run works on.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// A record may also carry the target the run works on. `Debug` leaves the target out, as it leaves every content out.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RunRecord {
     run: RunId,
@@ -199,6 +199,16 @@ pub struct RunRecord {
     /// when read from a record of an earlier version, and omitted when written when there is none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<String>,
+}
+
+impl fmt::Debug for RunRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RunRecord")
+            .field("run", &self.run)
+            .field("subagent", &self.subagent)
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
 }
 
 impl RunRecord {
@@ -438,8 +448,10 @@ impl<L: SubagentLauncher> RunRegistry<L> {
     }
 
     /// Starts a run of `subagent` on `task` that resumes the saved `session` of an interrupted run, under a child of
-    /// `cancel`. The run takes the target carried by the restored record, when it has one. The restored run is consumed:
-    /// it is no longer listed by [`RunRegistry::records`], and its session cannot be resumed again.
+    /// `cancel`. The run takes the target carried by the restored record, when it has one, after the launcher
+    /// authorizes it again. The restored run is consumed: it is no longer listed by [`RunRegistry::records`], and its
+    /// session cannot be resumed again. A refusal of the target leaves the restored run untouched: no number is taken,
+    /// nothing is emitted, and it stays listed.
     ///
     /// # Errors
     ///
@@ -488,8 +500,24 @@ impl<L: SubagentLauncher> RunRegistry<L> {
             Start::Fresh(target) => (None, target),
             Start::Resume(session) => (Some(session), None),
         };
-        // The target is authorized before anything is registered: a refusal leaves no run behind.
-        let authorized = authorized_target(&*self.launcher, subagent, designated.as_deref())?;
+        // The target is authorized before anything is registered: a refusal leaves no run behind. A resumed run re-asks
+        // the authorization of the target its record holds: the resumption is checked first, then the authorization is
+        // asked outside the lock of the table, and the checks are redone under the same lock as the consumption, so a
+        // refusal leaves the restored run untouched: no number taken, no event emitted, still listed.
+        let authorized = match resume.as_ref() {
+            None => authorized_target(&*self.launcher, subagent, designated.as_deref())?,
+            Some(session) => {
+                let saved = {
+                    let table = self.lock()?;
+                    let taken = check_resumable(&table, subagent, session)?;
+                    table
+                        .entries
+                        .get(&taken)
+                        .and_then(|restored| restored.target.clone())
+                };
+                authorized_target(&*self.launcher, subagent, saved.as_deref())?
+            }
+        };
         let collector = Arc::new(ResultCollector::new(subagent, &schema, corrections)?);
         let child = cancel.child();
         let resumed = resume.is_some();
@@ -504,16 +532,6 @@ impl<L: SubagentLauncher> RunRegistry<L> {
                 let session = session_of(&self.reporter.parent, &run)?;
                 (run, session, None)
             };
-            // A resumed run takes the target of the record it restores; a fresh run takes the authorized one.
-            let entry_target = taken.as_ref().map_or_else(
-                || authorized,
-                |taken| {
-                    table
-                        .entries
-                        .get(taken)
-                        .and_then(|restored| restored.target.clone())
-                },
-            );
             let entry = Arc::new(Entry {
                 run: run.clone(),
                 subagent: subagent.to_owned(),
@@ -523,7 +541,9 @@ impl<L: SubagentLauncher> RunRegistry<L> {
                 collector: Arc::clone(&collector),
                 cancel: child.clone(),
                 done: watch::channel(false).0,
-                target: entry_target,
+                // A resumed run keeps the target of the record it restores; a fresh run takes the designated one: both
+                // are the authorized target computed above.
+                target: authorized,
             });
             if let Some(taken) = taken {
                 let _was_pending = table.pending.remove(&taken);
@@ -755,9 +775,9 @@ impl<L: SubagentLauncher> RunRegistry<L> {
     }
 }
 
-/// The target a fresh run works on, authorized by the launcher (`agent-sessions/delegation#FR-19`): an empty or blank
-/// target is refused, and so is any target the launcher does not authorize. The refusal carries no content: the target
-/// never appears in the error.
+/// The target a run works on, authorized by the launcher (`agent-sessions/delegation#FR-19`): an empty or blank
+/// target is refused, and so is any target the launcher does not authorize. Any refusal of the launcher, whatever
+/// its error, is rendered as [`DelegationError::Launch`]: the target never appears in an error message.
 fn authorized_target<L: SubagentLauncher>(
     launcher: &L,
     subagent: &str,
@@ -768,7 +788,8 @@ fn authorized_target<L: SubagentLauncher>(
         Some(target) if target.trim().is_empty() => Err(DelegationError::Launch),
         Some(target) => launcher
             .authorize_target(subagent, target)
-            .map(|()| Some(target.to_owned())),
+            .map(|()| Some(target.to_owned()))
+            .map_err(|_refused| DelegationError::Launch),
     }
 }
 
@@ -3714,5 +3735,365 @@ mod tests {
             "no run exists after the refusals"
         );
         assert_eq!(launcher.launches(), 0, "the launcher is never launched");
+    }
+
+    /// How a launcher answers an authorization request, for the target tests of the resume.
+    #[derive(Clone, Copy)]
+    enum Verdict {
+        /// Authorizes only the targets of its allowed list.
+        List,
+        /// Authorizes every request, empty and blank targets included.
+        Every,
+        /// Refuses every request with an error that carries the target.
+        Carrying,
+    }
+
+    /// Launcher double that records every authorization request it receives, as (sub-agent name, target), and answers as
+    /// its verdict says. Its runs wait for the cancellation of their caller, as `awaiting` does in `Scripted`.
+    struct Asking {
+        verdict: Verdict,
+        allowed: Vec<String>,
+        asked: Mutex<Vec<(String, String)>>,
+        launches: AtomicUsize,
+    }
+
+    impl Asking {
+        fn new(verdict: Verdict, allowed: &[&str]) -> Self {
+            Self {
+                verdict,
+                allowed: allowed.iter().map(|name| (*name).to_owned()).collect(),
+                asked: Mutex::new(Vec::new()),
+                launches: AtomicUsize::new(0),
+            }
+        }
+
+        fn launches(&self) -> usize {
+            self.launches.load(Ordering::SeqCst)
+        }
+
+        fn asked(&self) -> Vec<(String, String)> {
+            lock(&self.asked).clone()
+        }
+    }
+
+    impl SubagentLauncher for Asking {
+        fn launch(
+            &self,
+            request: LaunchRequest,
+        ) -> impl Future<Output = Result<SubagentOutcome, DelegationError>> + Send {
+            let _before = self.launches.fetch_add(1, Ordering::SeqCst);
+            async move {
+                request.cancel().cancelled().await;
+                Err(DelegationError::Launch)
+            }
+        }
+
+        fn authorize_target(&self, subagent: &str, target: &str) -> DelegationResult<()> {
+            lock(&self.asked).push((subagent.to_owned(), target.to_owned()));
+            match self.verdict {
+                Verdict::List => self
+                    .allowed
+                    .iter()
+                    .any(|allowed| allowed == target)
+                    .then_some(())
+                    .ok_or(DelegationError::Launch),
+                Verdict::Every => Ok(()),
+                // A refusal whose text carries the target: the registry must render it as its own fixed refusal.
+                Verdict::Carrying => Err(DelegationError::UnknownSubagent {
+                    name: target.to_owned(),
+                }),
+            }
+        }
+    }
+
+    /// A registry of `names` over the launcher `launcher`, reporting to `sink`, for the target tests of the resume.
+    fn asking_registry(
+        launcher: Arc<Asking>,
+        names: &[&str],
+        sink: Arc<RecordingSink>,
+    ) -> RunRegistry<Asking> {
+        let shared: Arc<dyn EventSink> = sink;
+        RunRegistry::new(
+            launcher,
+            declared(names),
+            shared,
+            Arc::new(ManualClock::new(Timestamp::from_millis(1_000))),
+            Arc::new(EventHub::new()),
+            main_session(),
+        )
+        .expect("the answer schema compiles")
+    }
+
+    /// A record of `run`, run by `subagent` in `session`, on `target`.
+    fn targeted_record(run: &str, subagent: &str, session: &str, target: Option<&str>) -> RunRecord {
+        RunRecord::with_target(
+            run_id(run),
+            subagent.to_owned(),
+            SessionId::new(session).expect("a non-empty text makes a session identifier"),
+            target.map(str::to_owned),
+        )
+    }
+
+    // Scenario: droit retiré entre l'enregistrement et la reprise
+    #[tokio::test]
+    async fn a_right_withdrawn_between_the_record_and_the_resume_is_refused() {
+        let granted = Arc::new(Asking::new(Verdict::List, &["prod"]));
+        let first = asking_registry(
+            Arc::clone(&granted),
+            &["awaiting"],
+            Arc::new(RecordingSink::new()),
+        );
+        let caller = CancelHandle::new();
+        let started = first
+            .start("awaiting", "task", &caller, Some("prod"))
+            .expect("the target is authorized while the right holds");
+        let records = first.records().expect("records");
+        let [record] = records.as_slice() else {
+            panic!("one run is in progress, so one record is persisted");
+        };
+        assert_eq!(record.target(), Some("prod"), "the record carries the target");
+        let session = record.session().clone();
+
+        // The right is withdrawn: the new launcher authorizes only `dev`.
+        let withdrawn = Arc::new(Asking::new(Verdict::List, &["dev"]));
+        let second_sink = Arc::new(RecordingSink::new());
+        let second = asking_registry(Arc::clone(&withdrawn), &["awaiting"], Arc::clone(&second_sink));
+        second.restore(records).expect("the record is restored");
+        let emitted = second_sink.events().len();
+        let resumed_caller = CancelHandle::new();
+        let refused = second.resume("awaiting", "task", &resumed_caller, &session);
+        let error = refused.err();
+        assert!(
+            matches!(error, Some(DelegationError::Launch)),
+            "the resume of a target the launcher no longer authorizes is refused"
+        );
+        let message = error.map(|error| error.to_string()).expect("the refusal");
+        assert!(
+            !message.contains("prod"),
+            "the refusal carries no target: {message}"
+        );
+        assert_eq!(withdrawn.launches(), 0, "the launcher is never launched");
+        assert_eq!(
+            second.run_counter().expect("the counter is read"),
+            1,
+            "the refused resume takes no number"
+        );
+        assert_eq!(
+            second_sink.events().len(),
+            emitted,
+            "the refusal emits nothing beyond the restore"
+        );
+        let still = second.records().expect("records");
+        let [kept] = still.as_slice() else {
+            panic!("the restored run stays listed after the refusal");
+        };
+        assert_eq!(kept.run().as_str(), "run-1", "the restored run stays listed");
+        assert_eq!(kept.target(), Some("prod"), "the record keeps its target");
+
+        // A blank target is never resumed, whatever the launcher.
+        let lenient = Arc::new(Asking::new(Verdict::Every, &[]));
+        let third = asking_registry(
+            Arc::clone(&lenient),
+            &["awaiting"],
+            Arc::new(RecordingSink::new()),
+        );
+        let blank = targeted_record("run-1", "awaiting", "session-1", Some("   "));
+        let blank_session = blank.session().clone();
+        third.restore(vec![blank]).expect("the record is restored");
+        let blank_refused = third.resume("awaiting", "task", &CancelHandle::new(), &blank_session);
+        assert!(
+            matches!(blank_refused, Err(DelegationError::Launch)),
+            "a blank target is never resumed"
+        );
+        assert!(
+            lenient.asked().is_empty(),
+            "the blank target is refused before the launcher is asked"
+        );
+        assert_eq!(
+            third.records().expect("records").len(),
+            1,
+            "the restored run stays listed after the refusal"
+        );
+
+        caller.cancel();
+        let _stopped = bounded_wait(&first, started.run()).await;
+    }
+
+    // Scenario: la cible reste hors des textes (a refusal of the launcher never carries the target)
+    #[tokio::test]
+    async fn a_refusal_of_the_launcher_never_reaches_the_caller() {
+        let carrying = Arc::new(Asking::new(Verdict::Carrying, &[]));
+        let registry = asking_registry(
+            Arc::clone(&carrying),
+            &["awaiting"],
+            Arc::new(RecordingSink::new()),
+        );
+        let refused = registry.start("awaiting", "task", &CancelHandle::new(), Some("prod"));
+        let error = refused.err();
+        assert!(
+            matches!(error, Some(DelegationError::Launch)),
+            "any refusal of the launcher is rendered as a launch failure"
+        );
+        let message = error.map(|refusal| refusal.to_string()).expect("the refusal");
+        assert!(
+            !message.contains("prod"),
+            "the refusal carries no target: {message}"
+        );
+        assert!(
+            registry.records().expect("records").is_empty(),
+            "no run exists after the refusal"
+        );
+        assert_eq!(carrying.launches(), 0, "the launcher is never launched");
+        assert_eq!(
+            registry.run_counter().expect("the counter is read"),
+            0,
+            "the refused start takes no number"
+        );
+
+        // The same on a resume: the restored record keeps its target and stays listed.
+        let record = targeted_record("run-1", "awaiting", "session-1", Some("prod"));
+        let session = record.session().clone();
+        registry.restore(vec![record]).expect("the record is restored");
+        let resume_refused = registry.resume("awaiting", "task", &CancelHandle::new(), &session);
+        let resume_error = resume_refused.err();
+        assert!(
+            matches!(resume_error, Some(DelegationError::Launch)),
+            "the resume of a refused target is a launch failure"
+        );
+        let resume_message = resume_error
+            .map(|refusal| refusal.to_string())
+            .expect("the refusal");
+        assert!(
+            !resume_message.contains("prod"),
+            "the refusal carries no target: {resume_message}"
+        );
+        let still = registry.records().expect("records");
+        let [kept] = still.as_slice() else {
+            panic!("the restored run stays listed after the refusal");
+        };
+        assert_eq!(kept.run().as_str(), "run-1", "the restored run stays listed");
+    }
+
+    // Scenario: la cible reste hors des textes (empty and blank targets are refused despite the authorization)
+    #[tokio::test]
+    async fn an_empty_or_blank_target_is_refused_even_when_the_launcher_allows_it() {
+        let lenient = Arc::new(Asking::new(Verdict::Every, &[]));
+        let registry = asking_registry(
+            Arc::clone(&lenient),
+            &["awaiting"],
+            Arc::new(RecordingSink::new()),
+        );
+        for target in [Some(""), Some("   ")] {
+            let refused = registry.start("awaiting", "task", &CancelHandle::new(), target);
+            assert!(
+                matches!(refused, Err(DelegationError::Launch)),
+                "the target {target:?} is refused"
+            );
+        }
+        assert!(
+            lenient.asked().is_empty(),
+            "the blank targets are refused before the launcher is asked"
+        );
+        assert!(
+            registry.records().expect("records").is_empty(),
+            "no run exists after the refusals"
+        );
+
+        // A restored blank target is never resumed either.
+        let record = targeted_record("run-1", "awaiting", "session-1", Some("  "));
+        let session = record.session().clone();
+        registry.restore(vec![record]).expect("the record is restored");
+        let refused = registry.resume("awaiting", "task", &CancelHandle::new(), &session);
+        assert!(
+            matches!(refused, Err(DelegationError::Launch)),
+            "a blank target is never resumed"
+        );
+        assert!(
+            lenient.asked().is_empty(),
+            "the blank target is refused before the launcher is asked"
+        );
+        assert_eq!(
+            registry.records().expect("records").len(),
+            1,
+            "the restored run stays listed after the refusal"
+        );
+    }
+
+    // Scenario: la cible reste hors des textes (authorize_target receives the name of the sub-agent)
+    #[tokio::test]
+    async fn authorize_target_receives_the_name_of_the_subagent() {
+        let launcher = Arc::new(Asking::new(Verdict::List, &["dev"]));
+        let registry = asking_registry(
+            Arc::clone(&launcher),
+            &["awaiting"],
+            Arc::new(RecordingSink::new()),
+        );
+        let caller = CancelHandle::new();
+        let handle = registry
+            .start("awaiting", "task", &caller, Some("dev"))
+            .expect("the target is authorized");
+        assert_eq!(
+            launcher.asked(),
+            vec![("awaiting".to_owned(), "dev".to_owned())],
+            "the start asks the authorization with the name of the sub-agent"
+        );
+        let records = registry.records().expect("records");
+        let [record] = records.as_slice() else {
+            panic!("one run is in progress, so one record is persisted");
+        };
+        let session = record.session().clone();
+        let second = asking_registry(
+            Arc::clone(&launcher),
+            &["awaiting"],
+            Arc::new(RecordingSink::new()),
+        );
+        second
+            .restore(vec![record.clone()])
+            .expect("the record is restored");
+        let resumed_caller = CancelHandle::new();
+        let resumed = second
+            .resume("awaiting", "task", &resumed_caller, &session)
+            .expect("the resume re-asks the authorization of the record");
+        assert_eq!(
+            launcher.asked(),
+            vec![
+                ("awaiting".to_owned(), "dev".to_owned()),
+                ("awaiting".to_owned(), "dev".to_owned()),
+            ],
+            "the resume asks the authorization of the target of the record, with the name of the sub-agent"
+        );
+        caller.cancel();
+        let _stopped = bounded_wait(&registry, handle.run()).await;
+        resumed_caller.cancel();
+        let _resumed_done = bounded_wait(&second, resumed.run()).await;
+    }
+
+    // Must: le Debug de RunRecord et de LaunchRequest n'écrit pas la cible
+    #[test]
+    fn the_debug_of_a_record_and_of_a_request_leaves_the_target_out() {
+        let record = targeted_record("run-1", "awaiting", "session-1", Some("prod"));
+        let debug = format!("{record:?}");
+        assert!(
+            !debug.contains("prod"),
+            "the Debug of a record never writes the target: {debug}"
+        );
+        let request = LaunchRequest {
+            subagent: "awaiting".to_owned(),
+            task: "task".to_owned(),
+            run: run_id("run-1"),
+            session: SessionId::new("session-1").expect("a non-empty text makes a session identifier"),
+            resumed: false,
+            cancel: CancelHandle::new(),
+            collector: Arc::new(
+                ResultCollector::with_default_corrections("awaiting", &answer_schema())
+                    .expect("the answer schema compiles"),
+            ),
+            target: Some("prod".to_owned()),
+        };
+        let request_debug = format!("{request:?}");
+        assert!(
+            !request_debug.contains("prod"),
+            "the Debug of a request never writes the target: {request_debug}"
+        );
     }
 }
