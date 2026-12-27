@@ -5,7 +5,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use super::{BoundaryKind, SessionError, SessionResult};
+use super::{BoundaryKind, ImageRef, SessionError, SessionResult};
 use crate::clock::Timestamp;
 
 /// Reasoning produced by the model, with the identifier of the provider or model that alone can replay it.
@@ -145,6 +145,9 @@ pub enum Message {
     User {
         /// The text of the message.
         content: String,
+        /// The images attached to the message: references of images stored with the session.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<ImageRef>,
         /// The instant of the message's addition, when an adding api set one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         at: Option<Timestamp>,
@@ -216,6 +219,18 @@ impl Message {
     pub fn user<C: Into<String>>(content: C) -> Self {
         Self::User {
             content: content.into(),
+            images: Vec::new(),
+            at: None,
+        }
+    }
+
+    /// Builds a user message with the images attached to it: references of images stored with the session
+    /// (`agent-sessions/vision#FR-1`).
+    #[must_use]
+    pub fn user_with_images<C: Into<String>>(content: C, images: Vec<ImageRef>) -> Self {
+        Self::User {
+            content: content.into(),
+            images,
             at: None,
         }
     }
@@ -381,7 +396,7 @@ mod tests {
     use serde_json::json;
 
     use super::{DiscardCause, History, Message, Reasoning, Timestamp, ToolCall, ToolOutcome};
-    use crate::session::{SessionError, SessionResult};
+    use crate::session::{ImageMediaType, ImageRef, SessionError, SessionResult};
 
     fn read_file_call(id: &str) -> ToolCall {
         ToolCall::new(id, "read_file", json!({"path": "notes.md"}))
@@ -483,7 +498,7 @@ mod tests {
         );
         let last = history.messages().last();
         assert!(
-            matches!(last, Some(Message::User { content, at })
+            matches!(last, Some(Message::User { content, at, .. })
                 if content == "and also this" && *at == Some(Timestamp::from_millis(3))),
             "the accepted user message must be appended after the result, with the instant of its addition"
         );
@@ -774,6 +789,93 @@ mod tests {
         assert!(
             !json.contains("outcome"),
             "no outcome may be written where none was read, got {json}"
+        );
+    }
+
+    // Scenario (src/session/image.sdd) : rien ne change sans image
+    #[test]
+    fn nothing_changes_without_images() {
+        let saved = r#"[{"role":"user","content":"question"},{"role":"assistant","content":"answer","reasoning":null,"tool_calls":[]}]"#;
+        let history: History = serde_json::from_str(saved)
+            .expect("a history written before images must read under the current version");
+
+        for message in history.messages() {
+            if let Message::User { images, .. } = message {
+                assert!(
+                    images.is_empty(),
+                    "a message read from a history written before images must carry no reference"
+                );
+            }
+        }
+
+        let rewritten = serde_json::to_string(&history).expect("the reread history serializes");
+        assert_eq!(
+            rewritten, saved,
+            "a history written before images must be rewritten byte for byte identically"
+        );
+        assert!(
+            !rewritten.contains("images"),
+            "a message without image must carry no `images` field, got {rewritten}"
+        );
+    }
+
+    // history.sdd (Must) : `user_with_images` construit la message et l'ajout à l'historique conserve les références
+    #[test]
+    fn a_user_message_keeps_the_images_it_carries() {
+        let reference = ImageRef::new("img-1", ImageMediaType::Png, 2048);
+        let mut history = History::new();
+        history.push(
+            Message::user_with_images("look at this capture", vec![reference.clone()]),
+            Timestamp::from_millis(7),
+        );
+
+        let json = serde_json::to_string(&history).expect("a history serializes");
+        assert!(
+            json.contains("\"images\""),
+            "the references must be written when present, got {json}"
+        );
+        let back: History = serde_json::from_str(&json).expect("a serialized history deserializes");
+        assert_eq!(back, history, "the history must be identical after a round trip");
+
+        let [only] = back.messages() else {
+            panic!("the history must hold its single message");
+        };
+        let Message::User { content, images, at } = only else {
+            panic!("the message must be a user message");
+        };
+        assert_eq!(
+            content, "look at this capture",
+            "the text of the message must be kept as given"
+        );
+        assert_eq!(
+            images,
+            &vec![reference],
+            "the references must come back unchanged from the round trip"
+        );
+        assert_eq!(
+            *at,
+            Some(Timestamp::from_millis(7)),
+            "the addition must keep the instant it was given"
+        );
+    }
+
+    // history.sdd (Must) : `images` vide par défaut, omis à l'écriture quand il est vide
+    #[test]
+    fn a_user_message_without_images_writes_no_images_field() {
+        let mut history = History::new();
+        history.push(Message::user("text only"), Timestamp::from_millis(1));
+
+        let json = serde_json::to_string(&history).expect("a history serializes");
+        assert!(
+            !json.contains("images"),
+            "a message without image must not write the `images` key, got {json}"
+        );
+        let Some(Message::User { images, .. }) = history.messages().first() else {
+            panic!("the history must hold its single user message");
+        };
+        assert!(
+            images.is_empty(),
+            "a message built without images must carry none by default"
         );
     }
 }

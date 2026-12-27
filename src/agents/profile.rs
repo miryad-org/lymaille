@@ -166,6 +166,8 @@ pub struct ModelProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     tools: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    vision: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     sampling: Option<SamplingParams>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[cfg_attr(feature = "ts-rs", ts(type = "number"))]
@@ -190,6 +192,7 @@ impl ModelProfile {
             context_size: None,
             max_response: None,
             tools: None,
+            vision: None,
             sampling: None,
             tokenization_hint: None,
             concurrency: None,
@@ -216,6 +219,14 @@ impl ModelProfile {
     #[must_use]
     pub const fn with_tools(mut self, tools: bool) -> Self {
         self.tools = Some(tools);
+        self
+    }
+
+    /// Overrides the vision declaration: whether the model sees images. Without a declaration, it does not see
+    /// them (`agent-sessions/vision#FR-2`).
+    #[must_use]
+    pub const fn with_vision(mut self, vision: bool) -> Self {
+        self.vision = Some(vision);
         self
     }
 
@@ -307,6 +318,7 @@ impl ModelProfile {
             context_size,
             max_response,
             tools,
+            vision: self.vision.unwrap_or(false),
             sampling: self.sampling.clone(),
             tokenization_hint: self.tokenization_hint.unwrap_or(DEFAULT_TOKENIZATION_HINT),
             concurrency: self.concurrency.unwrap_or(NonZeroU64::MIN),
@@ -326,6 +338,7 @@ pub struct ResolvedProfile {
     context_size: u64,
     max_response: u64,
     tools: bool,
+    vision: bool,
     sampling: Option<SamplingParams>,
     tokenization_hint: NonZeroU64,
     concurrency: NonZeroU64,
@@ -368,6 +381,12 @@ impl ResolvedProfile {
     #[must_use]
     pub const fn tools(&self) -> bool {
         self.tools
+    }
+
+    /// Tells whether the model sees images. Without a declaration, it does not (`agent-sessions/vision#FR-2`).
+    #[must_use]
+    pub const fn vision(&self) -> bool {
+        self.vision
     }
 
     /// Returns the sampling parameters, if any.
@@ -690,6 +709,63 @@ mod tests {
         assert_eq!(
             back, with_cap,
             "the round trip of a profile with a reasoning cap must be identical"
+        );
+    }
+
+    // Must (src/agents/profile.sdd) : vision absente, le modèle ne voit pas les images
+    #[test]
+    fn vision_is_off_unless_it_is_declared() {
+        let detected = DetectedModel::new(Some(40_000), None, None);
+        let resolved = profile()
+            .resolve(Some(detected))
+            .expect("the detection gives the context size");
+        assert!(
+            !resolved.vision(),
+            "without a declaration the model does not see images"
+        );
+        let json = serde_json::to_value(profile()).expect("a profile serializes");
+        assert!(
+            json.get("vision").is_none(),
+            "a profile without a vision declaration must omit the `vision` key: {json}"
+        );
+    }
+
+    // Must (src/agents/profile.sdd) : la déclaration de vision est portée par le profil résolu
+    #[test]
+    fn a_declared_vision_reaches_the_resolved_profile() {
+        let detected = DetectedModel::new(Some(40_000), None, None);
+        let declared = profile().with_vision(true);
+        let resolved = declared
+            .resolve(Some(detected))
+            .expect("the detection gives the context size");
+        assert!(
+            resolved.vision(),
+            "a profile declaring vision resolves with vision"
+        );
+        let text = serde_json::to_string(&declared).expect("a profile serializes");
+        assert!(
+            text.contains("\"vision\":true"),
+            "the declaration must be written when present, got {text}"
+        );
+        let back: ModelProfile = serde_json::from_str(&text).expect("a profile deserializes");
+        assert_eq!(
+            back, declared,
+            "the round trip of a profile with a vision declaration must be identical"
+        );
+
+        let refused = profile().with_vision(false);
+        let resolved_refused = refused
+            .resolve(Some(detected))
+            .expect("the detection gives the context size");
+        assert!(
+            !resolved_refused.vision(),
+            "a profile declaring no vision resolves without it"
+        );
+        let json = serde_json::to_value(&refused).expect("a profile serializes");
+        assert_eq!(
+            json.get("vision"),
+            Some(&serde_json::json!(false)),
+            "an explicit `false` declaration must be written as false, got {json}"
         );
     }
 }

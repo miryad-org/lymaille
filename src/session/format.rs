@@ -98,7 +98,7 @@ mod tests {
         let messages = history.messages();
         assert_eq!(messages.len(), 2, "both messages of the 1.0 document must load");
         assert!(
-            matches!(&messages[0], Message::User { content, at: None } if content == "question"),
+            matches!(&messages[0], Message::User { content, at: None, .. } if content == "question"),
             "the user message must reload unchanged, carrying no instant"
         );
         assert!(

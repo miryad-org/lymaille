@@ -1394,7 +1394,7 @@ mod tests {
             .expect("the message is accepted once the result is there");
         assert!(
             matches!(state.history().messages().last(),
-                Some(Message::User { content, at })
+                Some(Message::User { content, at, .. })
                 if content == "late" && *at == Some(Timestamp::from_millis(40))),
             "the accepted message must come after the result, with the instant it was given"
         );

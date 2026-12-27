@@ -93,12 +93,14 @@ pub use scratchpad::{
 pub use secret::{DefaultSecretDetector, SecretDetector};
 pub use session::{
     AgentRef, Backoff, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, FormatVersion,
-    History, InMemoryStore, InspectionTargetRef, Label, LabelAuthor, LabelTarget, Labels, McpInput,
-    McpRecord, Message, ModelSnapshot, NativeTool, NullSink, Outcome, PendingEdits, Provenance, Reasoning,
-    RecordingSink, Redactor, ReviewState, RunId, RunSignals, ScriptInput, ScriptRecord, Segment,
-    SegmentContext, SessionEdits, SessionError, SessionId, SessionKind, SessionResult, SessionState,
-    SessionStore, SleepOutcome, TaggedValue, TokenCounters, ToolCall, ToolOutcome, TurnGate, TurnId,
-    TurnLock, TurnPermit, normalize_title, restore_notices, review_state, unresolved_call_notices,
+    History, IMAGE_MENTION, IMAGE_UNAVAILABLE_MENTION, ImageData, ImageError, ImageMediaType, ImageRef,
+    ImageStore, InMemoryStore, InspectionTargetRef, KEPT_IMAGE_TURNS, Label, LabelAuthor, LabelTarget,
+    Labels, MAX_IMAGE_BYTES, McpInput, McpRecord, Message, ModelSnapshot, NativeTool, NullSink, Outcome,
+    PendingEdits, Provenance, Reasoning, RecordingSink, Redactor, ReviewState, RunId, RunSignals,
+    ScriptInput, ScriptRecord, Segment, SegmentContext, SessionEdits, SessionError, SessionId, SessionKind,
+    SessionResult, SessionState, SessionStore, SleepOutcome, TaggedValue, TokenCounters, ToolCall,
+    ToolOutcome, TurnGate, TurnId, TurnLock, TurnPermit, normalize_title, restore_notices, review_state,
+    unresolved_call_notices,
 };
 pub use tools::{InspectEnv, InspectTool, InspectionHost, session_tool_definitions};
 pub use toolsets::{

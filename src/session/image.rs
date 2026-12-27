@@ -1,0 +1,390 @@
+//! Images attached to a user message: types, bounds, textual mentions, the host port that stores their bytes and the
+//! identifiers of the submission refusals (`dsd/agent-sessions/vision.md`, FR-1 to FR-8). The bytes live outside the
+//! session state: a message carries a reference, and the host port reads the bytes back only when a request is built
+//! (`agent-sessions/vision#DEC-1`).
+
+use serde::{Deserialize, Serialize};
+
+use super::{SessionId, SessionResult};
+
+/// The largest size of one image, in bytes: 4 MiB. An image above this bound is refused at submission
+/// (`agent-sessions/vision#FR-4`).
+pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// The number of last user messages whose images are sent to the model.
+///
+/// An image is sent while its message stays among the last [`KEPT_IMAGE_TURNS`] user messages, then the request
+/// carries its textual mention instead (`agent-sessions/vision#OI-2`).
+pub const KEPT_IMAGE_TURNS: usize = 2;
+
+/// The textual mention that replaces an image the request does not send to the model.
+pub const IMAGE_MENTION: &str = "[image]";
+
+/// The mention that replaces an image whose bytes the store could not read back; the turn continues with it.
+pub const IMAGE_UNAVAILABLE_MENTION: &str = "[image indisponible]";
+
+/// The media type of an image. It serializes as its MIME name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ImageMediaType {
+    /// A PNG image.
+    #[serde(rename = "image/png")]
+    Png,
+    /// A JPEG image.
+    #[serde(rename = "image/jpeg")]
+    Jpeg,
+    /// A WebP image.
+    #[serde(rename = "image/webp")]
+    Webp,
+}
+
+/// An image to submit with a user message: its declared media type and its bytes.
+///
+/// The bytes live outside the session state: the message carries an [`ImageRef`] and the host port ([`ImageStore`])
+/// holds the bytes. `Debug` shows the media type and the size, never the bytes (`agent-sessions/vision#FR-8`).
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ImageData {
+    media_type: ImageMediaType,
+    bytes: Vec<u8>,
+}
+
+impl ImageData {
+    /// Builds image data from its declared media type and its bytes.
+    #[must_use]
+    pub const fn new(media_type: ImageMediaType, bytes: Vec<u8>) -> Self {
+        Self { media_type, bytes }
+    }
+
+    /// Returns the declared media type.
+    #[must_use]
+    pub const fn media_type(&self) -> ImageMediaType {
+        self.media_type
+    }
+
+    /// Returns the bytes of the image.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl std::fmt::Debug for ImageData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageData")
+            .field("media_type", &self.media_type)
+            .field("len", &self.bytes.len())
+            .finish()
+    }
+}
+
+/// The reference of an image stored with the session: the identifier the port gave it, its media type and its size
+/// in bytes. The bytes themselves are not in the session state; the host port holds them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct ImageRef {
+    id: String,
+    media_type: ImageMediaType,
+    bytes: u64,
+}
+
+impl ImageRef {
+    /// Builds a reference from the identifier the store gave the image, its media type and its size in bytes.
+    #[must_use]
+    pub fn new<I: Into<String>>(id: I, media_type: ImageMediaType, bytes: u64) -> Self {
+        Self {
+            id: id.into(),
+            media_type,
+            bytes,
+        }
+    }
+
+    /// Returns the identifier the store gave the image.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Returns the media type of the image.
+    #[must_use]
+    pub const fn media_type(&self) -> ImageMediaType {
+        self.media_type
+    }
+
+    /// Returns the size of the image, in bytes.
+    #[must_use]
+    pub const fn bytes(&self) -> u64 {
+        self.bytes
+    }
+}
+
+/// A refusal at the submission of an image. Each identifier is stable and distinct; none carries the bytes of an
+/// image (`agent-sessions/vision#FR-3`, `FR-4`, `FR-8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ImageError {
+    /// The model profile does not declare vision: its images cannot be sent to it
+    /// (`agent-sessions/vision#FR-3`).
+    #[error("the model profile does not declare vision")]
+    VisionNotDeclared,
+    /// The host provided no image store: the bytes have nowhere to be stored.
+    #[error("the host provided no image store")]
+    StoreUnavailable,
+    /// An image has no byte at all.
+    #[error("an image must not be empty")]
+    EmptyImage,
+    /// An image is above [`MAX_IMAGE_BYTES`] (`agent-sessions/vision#FR-4`).
+    #[error("an image must not exceed the maximum image size")]
+    TooLarge,
+    /// The first bytes of an image do not match its declared media type.
+    #[error("the bytes of an image do not match its declared media type")]
+    MediaTypeMismatch,
+}
+
+/// Storage of the bytes of images, implemented by the host.
+///
+/// The session state keeps [`ImageRef`] only; the bytes live here, and the library reads them back only when it
+/// builds a request (`agent-sessions/vision#DEC-1`). The returned futures are `Send`. The trait is used through a
+/// generic parameter only, never as a trait object.
+pub trait ImageStore: Send + Sync {
+    /// Stores `image` for `session` and returns its reference.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SessionError::Store`] when the host storage fails. The message it carries must not hold the
+    /// bytes of an image.
+    fn put(
+        &self,
+        session: &SessionId,
+        image: &ImageData,
+    ) -> impl Future<Output = SessionResult<ImageRef>> + Send;
+
+    /// Reads back the bytes of `image` of `session`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SessionError::Store`] when the host storage fails. The message it carries must not hold the
+    /// bytes of an image.
+    fn get(
+        &self,
+        session: &SessionId,
+        image: &ImageRef,
+    ) -> impl Future<Output = SessionResult<Vec<u8>>> + Send;
+}
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{
+        IMAGE_MENTION, IMAGE_UNAVAILABLE_MENTION, ImageData, ImageError, ImageMediaType, ImageRef,
+        ImageStore, KEPT_IMAGE_TURNS, MAX_IMAGE_BYTES, SessionId, SessionResult,
+    };
+    use crate::session::SessionError;
+
+    /// A store kept in memory for the tests: it holds the bytes under the identifier the port gave them.
+    #[derive(Default)]
+    struct MemoryImageStore {
+        next: AtomicU64,
+        images: Mutex<BTreeMap<ImageKey, StoredImage>>,
+    }
+
+    /// The key of a stored image: its session and the identifier the port gave it.
+    type ImageKey = (String, String);
+
+    /// What the test store keeps: the declared media type and the bytes.
+    type StoredImage = (ImageMediaType, Vec<u8>);
+
+    impl MemoryImageStore {
+        fn key(session: &SessionId, id: &str) -> ImageKey {
+            (session.as_str().to_owned(), id.to_owned())
+        }
+
+        fn lock(&self) -> std::sync::MutexGuard<'_, BTreeMap<ImageKey, StoredImage>> {
+            self.images.lock().expect("the test store lock is not poisoned")
+        }
+    }
+
+    impl ImageStore for MemoryImageStore {
+        fn put(
+            &self,
+            session: &SessionId,
+            image: &ImageData,
+        ) -> impl Future<Output = SessionResult<ImageRef>> + Send {
+            let id = format!("img-{}", self.next.fetch_add(1, Ordering::Relaxed));
+            let bytes = image.bytes().to_vec();
+            let size = u64::try_from(bytes.len()).expect("a test size fits in 64 bits");
+            let _replaced = self
+                .lock()
+                .insert(Self::key(session, &id), (image.media_type(), bytes));
+            std::future::ready(Ok(ImageRef::new(id, image.media_type(), size)))
+        }
+
+        fn get(
+            &self,
+            session: &SessionId,
+            image: &ImageRef,
+        ) -> impl Future<Output = SessionResult<Vec<u8>>> + Send {
+            let images = self.lock();
+            match images.get(&Self::key(session, image.id())) {
+                Some((_, bytes)) => std::future::ready(Ok(bytes.clone())),
+                None => std::future::ready(Err(SessionError::Store(format!(
+                    "no stored image `{}`",
+                    image.id()
+                )))),
+            }
+        }
+    }
+
+    // Exposes: les types d'un média se sérialisent par leur nom MIME
+    #[test]
+    fn media_types_serialize_as_their_mime_names() {
+        for (media_type, name) in [
+            (ImageMediaType::Png, "image/png"),
+            (ImageMediaType::Jpeg, "image/jpeg"),
+            (ImageMediaType::Webp, "image/webp"),
+        ] {
+            let written = serde_json::to_string(&media_type).expect("a media type serializes");
+            assert_eq!(
+                written,
+                format!("\"{name}\""),
+                "the media type must serialize as its MIME name"
+            );
+            let back: ImageMediaType =
+                serde_json::from_str(&written).expect("a written media type deserializes");
+            assert_eq!(back, media_type, "the round trip must be identical");
+        }
+    }
+
+    // Must: `Debug` ne montre que le type et la taille, jamais les octets
+    #[test]
+    fn the_debug_of_image_data_shows_the_type_and_the_size_only() {
+        let data = ImageData::new(ImageMediaType::Png, b"secret capture pixels".to_vec());
+        let shown = format!("{data:?}");
+        assert!(
+            shown.contains("Png"),
+            "the debug must show the declared media type, got {shown}"
+        );
+        assert!(
+            shown.contains("21"),
+            "the debug must show the size of the image, got {shown}"
+        );
+        assert!(
+            !shown.contains("115"),
+            "the debug must never show the bytes of an image ('s' is byte 115), got {shown}"
+        );
+    }
+
+    // Exposes: `ImageRef` sérialisable (id, media_type, bytes)
+    #[test]
+    fn image_ref_round_trips() {
+        let reference = ImageRef::new("img-1", ImageMediaType::Jpeg, 1234);
+        let written = serde_json::to_string(&reference).expect("a reference serializes");
+        assert_eq!(
+            written, r#"{"id":"img-1","media_type":"image/jpeg","bytes":1234}"#,
+            "the reference must serialize its identifier, its media type and its size"
+        );
+        let back: ImageRef = serde_json::from_str(&written).expect("a written reference deserializes");
+        assert_eq!(back, reference, "the round trip must be identical");
+        assert_eq!(back.id(), "img-1", "the round trip must keep the identifier");
+        assert_eq!(
+            back.media_type(),
+            ImageMediaType::Jpeg,
+            "the round trip must keep the media type"
+        );
+        assert_eq!(back.bytes(), 1234, "the round trip must keep the size");
+    }
+
+    // Exposes: les bornes et les mentions nommées par la spec
+    #[test]
+    fn bounds_and_mentions_match_the_spec() {
+        assert_eq!(
+            MAX_IMAGE_BYTES,
+            4 * 1024 * 1024,
+            "the size bound of one image is 4 MiB"
+        );
+        assert_eq!(KEPT_IMAGE_TURNS, 2, "an image is kept for two user turns");
+        assert_eq!(IMAGE_MENTION, "[image]", "the textual mention is `[image]`");
+        assert_eq!(
+            IMAGE_UNAVAILABLE_MENTION, "[image indisponible]",
+            "the unavailable mention is `[image indisponible]`"
+        );
+    }
+
+    // Must: chaque refus a un identifiant d'erreur stable et distinct, aucun ne porte d'octet
+    #[test]
+    fn error_identifiers_are_stable_and_distinct() {
+        let errors = [
+            (
+                ImageError::VisionNotDeclared,
+                "the model profile does not declare vision",
+            ),
+            (ImageError::StoreUnavailable, "the host provided no image store"),
+            (ImageError::EmptyImage, "an image must not be empty"),
+            (
+                ImageError::TooLarge,
+                "an image must not exceed the maximum image size",
+            ),
+            (
+                ImageError::MediaTypeMismatch,
+                "the bytes of an image do not match its declared media type",
+            ),
+        ];
+        for (error, expected) in &errors {
+            assert_eq!(
+                error.to_string(),
+                *expected,
+                "each refusal keeps its documented wording"
+            );
+        }
+        let texts: Vec<String> = errors.iter().map(|(error, _)| error.to_string()).collect();
+        let distinct: std::collections::BTreeSet<&String> = texts.iter().collect();
+        assert_eq!(
+            distinct.len(),
+            texts.len(),
+            "each refusal identifier must be distinct"
+        );
+    }
+
+    // Exposes: le port rangé et relit les octets ; le futur rendu est Send (partageable entre tâches)
+    #[tokio::test]
+    async fn the_store_stores_and_reads_back_its_bytes() {
+        let store = std::sync::Arc::new(MemoryImageStore::default());
+        let session = SessionId::new("s-1").expect("a non-empty text makes a session identifier");
+        let image = ImageData::new(ImageMediaType::Webp, b"webp bytes".to_vec());
+        let store_for_task = std::sync::Arc::clone(&store);
+        let session_for_task = session.clone();
+        let handle = tokio::spawn(async move {
+            store_for_task
+                .put(&session_for_task, &image)
+                .await
+                .expect("the put must succeed")
+        });
+        let placed = handle.await.expect("the storing task must not panic");
+        assert_eq!(
+            placed.media_type(),
+            ImageMediaType::Webp,
+            "the reference carries the declared media type"
+        );
+        assert_eq!(placed.bytes(), 10, "the reference carries the size of the image");
+        let bytes = store
+            .get(&session, &placed)
+            .await
+            .expect("the stored image must be read back");
+        assert_eq!(bytes, b"webp bytes", "the store reads back the bytes it stored");
+    }
+
+    // Exposes: la relecture d'une référence inconnue échoue par une erreur de stockage
+    #[tokio::test]
+    async fn reading_a_reference_the_store_never_received_fails() {
+        let store = MemoryImageStore::default();
+        let session = SessionId::new("s-1").expect("a non-empty text makes a session identifier");
+        let unknown = ImageRef::new("img-unknown", ImageMediaType::Png, 4);
+        let result = store.get(&session, &unknown).await;
+        assert!(
+            matches!(result, Err(SessionError::Store(_))),
+            "a read of a reference the store never received must fail with a store error, got {result:?}"
+        );
+    }
+}
