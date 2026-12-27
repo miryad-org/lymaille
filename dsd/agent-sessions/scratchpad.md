@@ -248,6 +248,7 @@ Source: user instruction, 2026-10-30
   y compris après restauration de session.
 - **AC-2:** La recherche `find("loki")` rend les fonctions et skills dont le nom ou la documentation contient `loki`,
   limités aux modules de la session.
+  Amendé le 2026-12-27 (user instruction) : sans élément contenant tous les mots, `find` rend ceux qui en contiennent le plus.
 - **AC-3:** Un script qui dépasse la profondeur d'appel autorisée s'arrête avec une erreur rendue au LLM, et un script
   qui dure plus de deux minutes n'est pas interrompu.
 - **AC-4:** Un script dont la valeur finale dépasse le plafond rend un texte tronqué avec avis explicite.
