@@ -58,6 +58,7 @@ Raises:
   @DelegationError::Poisoned: verrou du registre ou du collecteur empoisonné. Une issue illisible ne déclenche pas cette erreur dans `status`, `wait` ou `records` : elle est rendue comme échec à raison fixe (voir Must).
 
 Must:
+  Cible, précisions (validation du 2026-12-27) : la reprise redemande `authorize_target` pour la cible enregistrée (contrôles de reprise, autorisation hors verrou, contrôles refaits, puis consommation) ; un refus ou une cible blanche laisse le run restauré, sans numéro ni événement, et ne reprend jamais sans cible. Toute erreur de `authorize_target` est rendue comme `DelegationError::Launch`. Le `Debug` de `RunRecord` et de `LaunchRequest` n'écrit pas la cible.
   @RunRegistry::start rend le handle immédiatement ; le run s'exécute dans une tâche détachée (`tokio::spawn`) ; à sa fin, `RunEnded` (identifiant et issue) est émis, puis un événement `ended` est notifié à l'@EventHub (source `subagent`, donnée : identifiant du run et statut `valid`, `failed`, `cancelled` ou `interrupted`) pour les watchers ; l'attente par @RunRegistry::wait n'est qu'un sucre au-dessus, réveillée à la fin du run, après `RunEnded` (`agent-sessions/delegation#FR-6`).
   Les événements `RunEnded` et `RunInterrupted` portent l'@SessionId de la session principale (argument de @RunRegistry::new) ; `RunInterrupted` porte le run et la session du sous-agent.
   Issue d'un run terminé par le registre : le registre lit toujours l'issue au travers d'une même fonction, `resolve`, pour `status`, `wait`, `records` et l'événement `RunEnded` : tous disent donc la même chose. Si le collecteur d'un run vivant porte une issue que le registre ne retient pas (ci-dessous), l'issue rendue est l'issue fixe correspondante, calculée à la création du run, jamais la raison brute de l'hôte. Si le collecteur ne peut pas être lu (verrou empoisonné), l'issue rendue est un `Failed` à raison fixe « the outcome of the run could not be read ». Si le collecteur est déjà conclu, son issue fait foi ; sinon, si le @CancelHandle du run est annulé, l'issue est `Cancelled` quelle que soit la valeur rendue par le lanceur ; sinon, un lanceur qui rend `Err` ou une issue qui n'est ni `Cancelled` ni `Failed` (`Interrupted` compris, réservé à la restauration) donne `Failed` avec une raison fixe. Ajout du lot D6.
@@ -317,6 +318,7 @@ Scenario: une liste dont un schéma est invalide ne remplace rien
   Then l'erreur est InvalidSchema et l'ancienne liste reste en vigueur
 
 Tasks:
+  [ ] 0.8.0 cible : reprise autorisée, erreur et Debug sans cible, tests du nom transmis et des cibles blanches ; tests d'abord.
   [ ] 0.8.0 cible d'un run (FR-19) ; tests d'abord.
   [x] #30 Lot 0.4.0-I : adapter au nouveau vocabulaire et à `agent-sessions#DEC-16` : un sous-agent ne choisit pas ses toolsets, ils sont la liste du ToolsetContext restreinte par sa définition (`agent-sessions/toolsets#FR-25`, `AC-20`) ; la @LaunchRequest et ses tests n'ont plus de liste de modules ; `delegable_subagents` (../toolsets/compat.sdd #10) fournit les sous-agents compatibles. Aucun changement de comportement hors de la sélection des toolsets et du retrait de `delegation` des modules natifs d'un sous-agent.
       Validé le 2026-11-21 (validator, tranche I groupée avec ./runtime.sdd #2) : @LaunchRequest déjà sans liste de modules (champs seuls, `Debug` qui n'expose que subagent/run/resumed, test dédié) ; pad du sous-agent jamais construit par la librairie (le @SubagentLauncher est un trait de l'hôte — rustdoc alignée sur l'`Accepts`, seul changement livré) ; jamais de module `delegate` pour un sous-agent : garde au type (`MainAgent::from_definition` rend `None` pour `Sub`, ./module.sdd) et table ./../modules/native.sdd (`Delegation` seulement pour `Work`). Filtrage de `delegate::agents()` par `delegable_subagents` hors du périmètre de cette tâche : question ouverte en ./module.sdd #3.
@@ -348,3 +350,13 @@ Scenario: un lanceur muet refuse toute cible
   Given un lanceur qui ne redéfinit pas l'autorisation
   When un run est démarré avec la cible `dev`, puis sans cible
   Then le premier est refusé sans run ni lancement ; le second part comme avant
+
+Scenario: droit retiré entre l'enregistrement et la reprise
+  Given un enregistrement restauré avec la cible `prod` et un lanceur qui n'autorise que `dev`
+  When le run est repris
+  Then la reprise est refusée sans lancement, et l'enregistrement restauré reste listé ; de même pour une cible blanche restaurée
+
+Scenario: la cible reste hors des textes
+  Given un lanceur qui refuse par une erreur portant la cible, et un autre qui autorise aussi les cibles vide et blanche
+  When un run est démarré
+  Then l'erreur est `Launch` sans la cible ; les cibles vide et blanche sont refusées malgré l'autorisation ; aucun `Debug` de `RunRecord` ni de `LaunchRequest` n'écrit la cible ; `authorize_target` reçoit le nom du sous-agent
