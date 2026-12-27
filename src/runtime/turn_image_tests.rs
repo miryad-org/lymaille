@@ -18,8 +18,8 @@ mod tests {
     };
     use crate::scratchpad::{Presentation, Scratchpad, ScratchpadEngine, ScratchpadLimits};
     use crate::session::{
-        AgentRef, CancelHandle, EventKind, EventSink, History, IMAGE_UNAVAILABLE_MENTION, ImageData,
-        ImageError, ImageMediaType, ImageRef, ImageStore, InMemoryStore, MAX_IMAGE_BYTES, Message,
+        AgentRef, BoundaryKind, CancelHandle, EventKind, EventSink, History, IMAGE_UNAVAILABLE_MENTION,
+        ImageData, ImageError, ImageMediaType, ImageRef, ImageStore, InMemoryStore, MAX_IMAGE_BYTES, Message,
         ModelSnapshot, Outcome, RecordingSink, Redactor, SegmentContext, SessionError, SessionId,
         SessionResult, SessionState,
     };
@@ -39,6 +39,12 @@ mod tests {
     /// The runner of one session with any provider, and the event sink it writes to.
     type Assembled<P> = (
         TurnRunner<P, DefaultStrategy<UnusedSummarizer>, InMemoryStore>,
+        Arc<RecordingSink>,
+    );
+
+    /// The runner of the admission scenario, with a summarizer that counts its calls, and the event sink it writes to.
+    type Admission<P> = (
+        TurnRunner<P, DefaultStrategy<FixedSummarizer>, InMemoryStore>,
         Arc<RecordingSink>,
     );
 
@@ -72,6 +78,23 @@ mod tests {
             std::future::ready(Err(ContextError::Summarizer(
                 "no turn of these tests compacts".to_owned(),
             )))
+        }
+    }
+
+    /// A summarizer that answers a fixed summary and counts its calls: the compaction the admission runs must be the
+    /// only one, and it must succeed.
+    struct FixedSummarizer {
+        calls: Arc<AtomicUsize>,
+    }
+
+    impl Summarizer for FixedSummarizer {
+        fn summarize(
+            &self,
+            _transcript: &str,
+            _digest: Option<&Digest>,
+        ) -> impl Future<Output = ContextResult<String>> + Send {
+            let _call = self.calls.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Ok("session summary here".to_owned()))
         }
     }
 
@@ -250,6 +273,58 @@ mod tests {
         };
         let (runner, sink) = assemble_with(session, vision, image_store, provider);
         (runner, sink, calls)
+    }
+
+    /// Assembles a runner for the admission scenario: a budget with a narrow room (compaction boundary at 2000
+    /// tokens), a summarizer that succeeds and counts its calls, over a `state` whose history already fills part of
+    /// the window. The profile sees and the port stores.
+    fn assemble_admission<P: InferenceProvider>(
+        state: SessionState,
+        image_store: Arc<RecordingImageStore>,
+        summarizer_calls: Arc<AtomicUsize>,
+        provider: P,
+    ) -> Admission<P> {
+        let sink = Arc::new(RecordingSink::new());
+        let profile = ModelProfile::new("profile-a".to_owned(), "prov".to_owned(), "model".to_owned())
+            .with_context_size(100_000)
+            .with_vision(true)
+            .resolve(None)
+            .expect("the profile resolves");
+        let context = SegmentContext::new(
+            "system prompt",
+            Vec::new(),
+            ModelSnapshot::new("model", ReplayMode::None),
+        );
+        let engine = ScratchpadEngine::builder(ScratchpadLimits::new(), Presentation::new())
+            .build()
+            .expect("the engine must build");
+        let plain: Arc<RecordingSink> = Arc::clone(&sink);
+        let events: Arc<dyn EventSink> = plain;
+        let config = TurnConfig::new(
+            Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+            Redactor::new(),
+            events,
+            CancelHandle::new(),
+            Budget::new(4_500, 100, 1_000, 1_000),
+        )
+        .with_image_store(image_store);
+        let strategy = DefaultStrategy::new(
+            FixedSummarizer {
+                calls: summarizer_calls,
+            },
+            ReplayMode::None,
+        );
+        let runner = TurnRunner::new(
+            provider,
+            strategy,
+            profile,
+            context,
+            Scratchpad::new(Arc::new(engine)),
+            InMemoryStore::new(),
+            state,
+            config,
+        );
+        (runner, sink)
     }
 
     // --- scenarios -----------------------------------------------------------------------------------------------
@@ -724,6 +799,108 @@ mod tests {
                 "turn {index} counts 4 000 characters per image it actually sends"
             );
         }
+    }
+
+    // Scenario (src/session/image.sdd): l'admission compte les images — un contexte presque plein où le texte seul
+    // tient mais pas le texte et ses images : le compactage a lieu avant que le message soit posé, et la requête du
+    // message porte ses images.
+    //
+    // Budget MAX 4500, PROMPT 100, R 1000, plafond de rendu 1000 caractères (T 400) : la frontière de compaction est
+    // `B = 4500 - 100 - 2000 - 400 = 2000` tokens. Un historique de 1237 caractères amène la base de session à 500
+    // tokens (estimation de 12 caractères de contexte + 1237), et `session_tokens` à 550 avec la marge de 10 %. Le
+    // texte de 21 caractères vaut 9 tokens : seul il tient (550 + 9 ≤ 2000). Avec son image (4 000 caractères, 1 600
+    // tokens) il vaut 1 609 tokens : 550 + 1 609 = 2 159 > 2 000, la compaction est due. Le message reste accepté à
+    // l'admission : 5 (système) + 1 609 = 1 614 ≤ 2 000. Après compaction, la session (base 13 + message 1 609,
+    // marges comprises = 1 785) tient sous 2 000 : le compactage n'a lieu qu'une fois.
+    #[tokio::test]
+    async fn admission_counts_the_images_and_compacts_before_placing_the_message() {
+        let images = Arc::new(RecordingImageStore::default());
+        let summarizer_calls = Arc::new(AtomicUsize::new(0));
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        let provider = RequestRecorder {
+            requests: Arc::clone(&recorder),
+        };
+
+        // Un historique de 1237 caractères (600 + 637) sans appel d'outil : la base de session démarre à 500 tokens.
+        let mut state = SessionState::new(
+            SessionId::new("s-admission").expect("a session identifier"),
+            AgentRef::new("main-agent", "fp-1"),
+            "ctx",
+            BTreeMap::new(),
+            Timestamp::from_millis(0),
+        );
+        state.push_message(Message::user("a".repeat(600)), Timestamp::from_millis(0));
+        state.push_message(
+            Message::assistant("b".repeat(637), None, Vec::new()),
+            Timestamp::from_millis(0),
+        );
+
+        let (mut runner, sink) = assemble_admission(
+            state,
+            Arc::clone(&images),
+            Arc::clone(&summarizer_calls),
+            provider,
+        );
+        let cancel = CancelHandle::new();
+
+        let output = runner
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &cancel)
+            .await
+            .expect("the turn with a valid image must succeed");
+
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn ends valid");
+
+        // L'admission a compté l'image : le compactage a lieu, et une seule fois.
+        assert_eq!(
+            summarizer_calls.load(Ordering::SeqCst),
+            1,
+            "the admission must compact: the text and its image do not fit the nearly full context"
+        );
+
+        // Le compactage précède le message : le message utilisateur à image suit la frontière `Compaction`.
+        let messages = runner.state().history().messages();
+        let boundary = messages
+            .iter()
+            .rposition(|message| {
+                matches!(
+                    message,
+                    Message::Boundary {
+                        kind: BoundaryKind::Compaction,
+                        ..
+                    }
+                )
+            })
+            .expect("the history must hold a Compaction boundary");
+        let image_message = messages
+            .iter()
+            .position(|message| matches!(message, Message::User { images: refs, .. } if !refs.is_empty()))
+            .expect("the history must hold the image message");
+        assert!(
+            boundary < image_message,
+            "the compaction must precede the message: the image user message follows the Compaction boundary"
+        );
+
+        // La requête du message porte ses images.
+        let requests = recorder
+            .lock()
+            .expect("the test recorder lock is not poisoned")
+            .clone();
+        assert_eq!(requests.len(), 1, "the model is called once");
+        let (references, bytes) = images_of(&requests[0]);
+        assert_eq!(references.len(), 1, "the request keeps the image reference");
+        assert_eq!(bytes.len(), 1, "the request carries the bytes of the image");
+        assert_eq!(
+            bytes[0].bytes(),
+            png(),
+            "the request sends the bytes read back by the port"
+        );
+
+        // Le compactage émet `ContextCompacted`.
+        let compacted = sink
+            .events()
+            .iter()
+            .any(|event| matches!(event.kind, EventKind::ContextCompacted { .. }));
+        assert!(compacted, "the compaction emits ContextCompacted");
     }
 
     // Scenario (src/session/image.sdd): zéro image — un profil sans vision et un hôte sans port : une liste vide

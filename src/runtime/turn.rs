@@ -1072,6 +1072,11 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     /// like [`Self::run_turn`], which keeps its meaning (`agent-sessions/vision#FR-1`, `DEC-1`). An empty image list
     /// carries no image: no check runs, and the turn runs like [`Self::run_turn`].
     ///
+    /// The bytes of an image never enter a lymaille error, trace, event or `Debug`. The `rig-core` dependency the
+    /// `rig` feature drives does log the body of every request at the `TRACE` level, images included as text: the
+    /// host that enables that level sets the filter itself, to keep image bytes out of its logs
+    /// (`agent-sessions/vision#FR-8`).
+    ///
     /// # Errors
     ///
     /// Returns [`SessionError::Image`] when the submission is refused: the profile does not declare vision, the host
@@ -1258,15 +1263,20 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
 
     /// Checks the incoming message with images against the budget, compacts first when it would not fit, stores every
     /// image through the host port, and appends the message with the references the port gave it
-    /// (`agent-sessions/vision#DEC-1`). The submission refusals ran before the turn began; a failure of the port here
-    /// is a [`SessionError::Store`].
+    /// (`agent-sessions/vision#DEC-1`). The estimate of the message counts [`SENT_IMAGE_CHARS`] characters per image
+    /// submitted, exactly as the request estimate does (`src/session/image.sdd`): an admission too large compacts
+    /// before the message is placed, or is refused. The submission refusals ran before the turn began; a failure of
+    /// the port here is a [`SessionError::Store`].
     async fn admit_images(
         &mut self,
         run: &TurnRun,
         text: &str,
         images: Vec<ImageData>,
     ) -> SessionResult<Option<Finish>> {
-        let message = self.tokens.estimate(chars_of(text));
+        let image_chars = u64::try_from(images.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(SENT_IMAGE_CHARS);
+        let message = self.tokens.estimate(chars_of(text).saturating_add(image_chars));
         let system = self.tokens.estimate(context_chars(&self.context));
         if self.config.budget.check_user_message(system, message).is_err() {
             return Ok(Some(Finish::failed()));
