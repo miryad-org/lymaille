@@ -318,8 +318,10 @@ Scenario: une liste dont un schéma est invalide ne remplace rien
   Then l'erreur est InvalidSchema et l'ancienne liste reste en vigueur
 
 Tasks:
-  [ ] 0.8.0 cible : reprise autorisée, erreur et Debug sans cible, tests du nom transmis et des cibles blanches ; tests d'abord.
-  [ ] 0.8.0 cible d'un run (FR-19) ; tests d'abord.
+  [x] 0.8.0 cible : reprise autorisée, erreur et Debug sans cible, tests du nom transmis et des cibles blanches ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] 0.8.0 cible d'un run (FR-19) ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #30 Lot 0.4.0-I : adapter au nouveau vocabulaire et à `agent-sessions#DEC-16` : un sous-agent ne choisit pas ses toolsets, ils sont la liste du ToolsetContext restreinte par sa définition (`agent-sessions/toolsets#FR-25`, `AC-20`) ; la @LaunchRequest et ses tests n'ont plus de liste de modules ; `delegable_subagents` (../toolsets/compat.sdd #10) fournit les sous-agents compatibles. Aucun changement de comportement hors de la sélection des toolsets et du retrait de `delegation` des modules natifs d'un sous-agent.
       Validé le 2026-11-21 (validator, tranche I groupée avec ./runtime.sdd #2) : @LaunchRequest déjà sans liste de modules (champs seuls, `Debug` qui n'expose que subagent/run/resumed, test dédié) ; pad du sous-agent jamais construit par la librairie (le @SubagentLauncher est un trait de l'hôte — rustdoc alignée sur l'`Accepts`, seul changement livré) ; jamais de module `delegate` pour un sous-agent : garde au type (`MainAgent::from_definition` rend `None` pour `Sub`, ./module.sdd) et table ./../modules/native.sdd (`Delegation` seulement pour `Work`). Filtrage de `delegate::agents()` par `delegable_subagents` hors du périmètre de cette tâche : question ouverte en ./module.sdd #3.
   [x] #1 Tests puis implémentation (lot D6), validé le 2026-10-30.

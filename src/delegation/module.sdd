@@ -116,8 +116,10 @@ Scenario: bout en bout, correction dans le même run
   Then le second appel du modèle voit le refus `accepted` à faux avec `corrections_left` à 3, sans la clé ni la valeur soumises, et delegate::wait rend `valid` avec le résultat corrigé
 
 Tasks:
-  [ ] 0.8.0 documentation Rhai de `start` avec cible ; modèle : `FuncRegistration::with_comments` de `watch.rs` ; test d'abord.
-  [ ] 0.8.0 `start` à trois arguments (FR-19) ; après ./run.sdd ; test d'abord.
+  [x] 0.8.0 documentation Rhai de `start` avec cible ; modèle : `FuncRegistration::with_comments` de `watch.rs` ; test d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] 0.8.0 `start` à trois arguments (FR-19) ; après ./run.sdd ; test d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [?] #3 Question soulevée à la tranche 0.4.0-I (`run.sdd` #30) : `agents()` liste les sous-agents déclarés par la définition sans filtrage compat — un sous-agent retiré par `delegable_subagents` (../toolsets/compat.sdd) resterait visible du script, son `start` étant refusé par le registre. `Returns` dit « les noms que la définition autorise » ; DEC-16 et `agent-sessions/toolsets#FR-25` (la liste du contexte fait foi) pourraient imposer le filtrage par les sous-agents compatibles. À trancher par le développeur principal : filtrer `agents()` (alors la signature et les cinq paramètres sont à repenser) ou assumer la visibilité des retirés avec refus au `start`.
   [x] #1 Tests puis implémentation (lot D7). Livré le 2026-10-30 : 24 tests de `module.rs`, dont les trois Scenario ajoutés ci-dessus et les tests hors Scenario de `Must`, `Returns` et `Raises`. Tests de comblement ajoutés après l'implémentation (pas de rouge préalable) : `corrections_left_is_zero_on_exhaustion`, `cancel_ends_the_run_as_cancelled`, `cancelling_the_main_session_cancels_the_started_runs`, `a_failed_run_gives_its_state_and_reason_to_wait_and_status`, `an_interrupted_run_gives_its_state_and_reason`, `fail_after_conclusion_is_a_runtime_error`. Ces tests ont été rattachés à des mutants (voir rapport). Case cochée avant la validation écrite : à confirmer par l'orchestrateur.
   [x] #2 Décisions d'implémentation du lot D7 à valider : `MainAgent` par valeur ; `status` d'un run terminé = table de `wait` ; `corrections_left` = 0 pour `Exhausted` ; `result::fail` après conclusion = erreur Rhai ; garde sans runtime ; masquage de la raison par le @Redactor de la session.
