@@ -20,10 +20,11 @@ use crate::clock::{Clock, Timestamp};
 use crate::context::{Budget, CompactionStrategy, UsageTracker, estimate_tokens, replayed_reasoning};
 use crate::scratchpad::{RunEnv, RunStatus, Scratchpad, truncate_middle};
 use crate::session::{
-    Backoff, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History, ImageData,
-    ImageError, ImageRef, ImageStore, Message, NativeTool, Outcome, Reasoning, Redactor, RunSignals, Segment,
-    SegmentContext, SessionEdits, SessionError, SessionId, SessionResult, SessionState, SessionStore,
-    SleepOutcome, TokenCounters, ToolCall, ToolOutcome, TurnGate, TurnId, TurnLock,
+    Backoff, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History,
+    IMAGE_UNAVAILABLE_MENTION, ImageData, ImageError, ImageRef, ImageStore, KEPT_IMAGE_TURNS, Message,
+    NativeTool, Outcome, Reasoning, Redactor, RunSignals, Segment, SegmentContext, SessionEdits,
+    SessionError, SessionId, SessionResult, SessionState, SessionStore, SleepOutcome, TokenCounters,
+    ToolCall, ToolOutcome, TurnGate, TurnId, TurnLock,
 };
 
 /// Name of the native tool that runs a script in the scratchpad of the session.
@@ -34,6 +35,10 @@ const DEFAULT_MAX_STEPS: u32 = 200;
 
 /// Safety margin, in percent, of the local estimates of the context size.
 const ESTIMATE_MARGIN_PERCENT: u64 = 10;
+
+/// Characters counted for an image actually sent, in the estimate of a request (`agent-sessions/vision#OI-3`,
+/// `src/session/image.sdd`): a flat rate, because the bytes of an image do not follow the tokenizer of the text.
+const SENT_IMAGE_CHARS: u64 = 4_000;
 
 /// Response of a turn that reached its maximum number of model iterations.
 const MAX_STEPS_MESSAGE: &str = "The turn was stopped: the maximum number of model calls was reached.";
@@ -102,6 +107,13 @@ pub(crate) trait ImagePort: Send + Sync {
         session: &'port SessionId,
         image: &'port ImageData,
     ) -> PortFuture<'port, SessionResult<ImageRef>>;
+
+    /// Boxes [`ImageStore::get`].
+    fn get_image<'port>(
+        &'port self,
+        session: &'port SessionId,
+        image: &'port ImageRef,
+    ) -> PortFuture<'port, SessionResult<Vec<u8>>>;
 }
 
 /// The boxed future used by the image port bridge.
@@ -118,6 +130,14 @@ impl<T: ImageStore + ?Sized> ImagePort for T {
         image: &'port ImageData,
     ) -> PortFuture<'port, SessionResult<ImageRef>> {
         Box::pin(self.put(session, image))
+    }
+
+    fn get_image<'port>(
+        &'port self,
+        session: &'port SessionId,
+        image: &'port ImageRef,
+    ) -> PortFuture<'port, SessionResult<Vec<u8>>> {
+        Box::pin(self.get(session, image))
     }
 }
 
@@ -674,7 +694,7 @@ fn segment_messages(history: &History) -> &[Message] {
 fn without_instant(message: &Message) -> Message {
     match message {
         Message::System { content, .. } => Message::system(content),
-        Message::User { content, .. } => Message::user(content),
+        Message::User { content, images, .. } => Message::user_with_images(content, images.clone()),
         Message::Assistant {
             content,
             reasoning,
@@ -690,6 +710,16 @@ fn without_instant(message: &Message) -> Message {
         } => Message::tool_result(call_id, tool, content, *original_chars),
         Message::Boundary { kind, .. } => Message::boundary(*kind),
         Message::Discarded { cause, reasoning, .. } => Message::discarded(*cause, reasoning.clone()),
+    }
+}
+
+/// The content `text` followed by the unavailable mention, separated by a space when `text` is not empty
+/// (`agent-sessions/vision#FR-4`).
+fn with_unavailable_mention(text: &str) -> String {
+    if text.is_empty() {
+        IMAGE_UNAVAILABLE_MENTION.to_owned()
+    } else {
+        format!("{text} {IMAGE_UNAVAILABLE_MENTION}")
     }
 }
 
@@ -1321,32 +1351,122 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         }
     }
 
+    /// The bytes of the images the request must carry, parallel to `messages`: entry `i` holds the bytes of the
+    /// images of message `i` to send, in the order of its references.
+    ///
+    /// An image is read back by the port only while its message stays among the last [`KEPT_IMAGE_TURNS`] user
+    /// messages of the request, and only when the profile of the turn sees (`agent-sessions/vision#FR-1`). Beyond
+    /// that, or when the profile does not see, the references stay and the provider writes the `[image]` mention.
+    /// A reference that fails to read back leaves the message of the request and the message carries
+    /// [`IMAGE_UNAVAILABLE_MENTION`] instead, so the provider does not write a second mention
+    /// (`agent-sessions/vision#FR-4`); the warning carries no image identifier nor byte. The history is never
+    /// touched: only this copy of the request changes.
+    async fn request_images(&self, messages: &mut [Message]) -> Vec<Vec<ImageData>> {
+        let mut images: Vec<Vec<ImageData>> = messages.iter().map(|_| Vec::new()).collect();
+        if !self.profile.vision() {
+            return images;
+        }
+        let total_users = messages
+            .iter()
+            .filter(|message| matches!(message, Message::User { .. }))
+            .count();
+        let first_kept = total_users.saturating_sub(KEPT_IMAGE_TURNS);
+        let mut rank = 0;
+        for (index, message) in messages.iter_mut().enumerate() {
+            let Message::User {
+                content,
+                images: references,
+                ..
+            } = message
+            else {
+                continue;
+            };
+            let kept = rank >= first_kept;
+            rank = rank.saturating_add(1);
+            if !kept || references.is_empty() {
+                continue;
+            }
+            let (text, kept_references, sent) = self.image_message(content, references).await;
+            *message = Message::user_with_images(text, kept_references);
+            if let Some(slot) = images.get_mut(index) {
+                *slot = sent;
+            }
+        }
+        images
+    }
+
+    /// The content, the kept references and the bytes to send of one user message, after the read-back of its
+    /// images: a reference that fails to read back leaves the message and the content carries
+    /// [`IMAGE_UNAVAILABLE_MENTION`] in its place (`agent-sessions/vision#FR-4`).
+    async fn image_message(
+        &self,
+        content: &str,
+        references: &[ImageRef],
+    ) -> (String, Vec<ImageRef>, Vec<ImageData>) {
+        let mut text = content.to_owned();
+        let mut kept_references: Vec<ImageRef> = Vec::new();
+        let mut sent: Vec<ImageData> = Vec::new();
+        for reference in references {
+            if let Some(bytes) = self.read_back(reference).await {
+                kept_references.push(reference.clone());
+                sent.push(ImageData::new(reference.media_type(), bytes));
+            } else {
+                tracing::warn!(
+                    "an image could not be read back; the request carries the unavailable mention in its place"
+                );
+                text = with_unavailable_mention(&text);
+            }
+        }
+        (text, kept_references, sent)
+    }
+
+    /// The bytes the port reads back for `reference`, or `None` when the read-back fails or no port is configured:
+    /// without a port the read-back cannot happen, the image is unavailable like a failed read.
+    async fn read_back(&self, reference: &ImageRef) -> Option<Vec<u8>> {
+        match self.config.image_store.as_ref() {
+            Some(port) => port.get_image(self.state.id(), reference).await.ok(),
+            None => None,
+        }
+    }
+
     /// The request for the model: the segment context, the messages of the segment and the replayed reasoning, with the
     /// estimate of its size in tokens. Discarded messages never enter the request, and their reasoning is never
-    /// replayed (`agent-sessions/session#FR-16`).
-    fn build_request(&self) -> (InferenceRequest, u64) {
+    /// replayed (`agent-sessions/session#FR-16`). The images of the kept user messages are read back by the port and
+    /// carried by the request; the estimate counts [`SENT_IMAGE_CHARS`] characters per image actually sent
+    /// (`src/session/image.sdd`).
+    async fn build_request(&self) -> (InferenceRequest, u64) {
         let context = self
             .state
             .segments()
             .last()
             .map_or(&self.context, Segment::context);
-        let messages: Vec<Message> = segment_messages(self.state.history())
+        let mut messages: Vec<Message> = segment_messages(self.state.history())
             .iter()
             .filter(|message| !matches!(message, Message::Discarded { .. }))
             .map(without_instant)
             .collect();
+        let images = self.request_images(&mut messages).await;
         let reasoning = replayed_reasoning(&messages, self.profile.replay())
             .into_iter()
             .map(Option::<&Reasoning>::cloned)
             .collect();
-        let chars = context_chars(context).saturating_add(messages_chars(&messages));
+        let sent = images
+            .iter()
+            .fold(0usize, |total, bytes| total.saturating_add(bytes.len()));
+        let image_chars = u64::try_from(sent)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(SENT_IMAGE_CHARS);
+        let chars = context_chars(context)
+            .saturating_add(messages_chars(&messages))
+            .saturating_add(image_chars);
         let request = InferenceRequest::new(
             self.profile.clone(),
             context.system_prompt().to_owned(),
             messages,
             context.tool_definitions().to_vec(),
             reasoning,
-        );
+        )
+        .with_images(images);
         (request, self.tokens.estimate(chars))
     }
 
@@ -1357,7 +1477,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             if run.cancel.is_cancelled() {
                 return Inference::End(Finish::cancelled());
             }
-            let (request, estimated) = self.build_request();
+            let (request, estimated) = self.build_request().await;
             run.calls = run.calls.saturating_add(1);
             let attempt_started = self.config.clock.now();
             let outcome = self.attempt(run, request).await;

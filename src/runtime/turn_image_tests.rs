@@ -1,5 +1,6 @@
-//! Tests of the turn with images: the two Scenarios of `src/session/image.sdd` this lot covers, through
-//! `TurnRunner::run_turn_with_images` (`src/runtime/turn.sdd`).
+//! Tests of the turn with images: the Scenario « deux tours puis la mention » and the image Musts of the request
+//! construction of `src/session/image.sdd` (the failed read-back, the estimation), through `TurnRunner`
+//! (`src/runtime/turn.sdd`).
 
 mod tests {
     use std::collections::BTreeMap;
@@ -7,19 +8,20 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use super::super::{TurnConfig, TurnRunner};
+    use super::super::{TurnConfig, TurnRunner, context_chars, messages_chars};
     use crate::agents::{
         InferenceError, InferenceProvider, InferenceRequest, InferenceResponse, ModelProfile,
     };
     use crate::clock::{ManualClock, Timestamp};
     use crate::context::{
-        Budget, ContextError, ContextResult, DefaultStrategy, Digest, ReplayMode, Summarizer,
+        Budget, ContextError, ContextResult, DefaultStrategy, Digest, ReplayMode, Summarizer, estimate_tokens,
     };
     use crate::scratchpad::{Presentation, Scratchpad, ScratchpadEngine, ScratchpadLimits};
     use crate::session::{
-        AgentRef, CancelHandle, EventSink, ImageData, ImageError, ImageMediaType, ImageRef, ImageStore,
-        InMemoryStore, MAX_IMAGE_BYTES, Message, ModelSnapshot, Outcome, RecordingSink, Redactor,
-        SegmentContext, SessionError, SessionId, SessionResult, SessionState,
+        AgentRef, CancelHandle, EventKind, EventSink, History, IMAGE_UNAVAILABLE_MENTION, ImageData,
+        ImageError, ImageMediaType, ImageRef, ImageStore, InMemoryStore, MAX_IMAGE_BYTES, Message,
+        ModelSnapshot, Outcome, RecordingSink, Redactor, SegmentContext, SessionError, SessionId,
+        SessionResult, SessionState,
     };
 
     // --- doubles -------------------------------------------------------------------------------------------------
@@ -32,6 +34,12 @@ mod tests {
         TurnRunner<CountingProvider, DefaultStrategy<UnusedSummarizer>, InMemoryStore>,
         Arc<RecordingSink>,
         Arc<AtomicUsize>,
+    );
+
+    /// The runner of one session with any provider, and the event sink it writes to.
+    type Assembled<P> = (
+        TurnRunner<P, DefaultStrategy<UnusedSummarizer>, InMemoryStore>,
+        Arc<RecordingSink>,
     );
 
     /// A provider that answers a fixed text and counts its calls.
@@ -67,11 +75,12 @@ mod tests {
         }
     }
 
-    /// An image store that records every put; it never reads back, which these turns do not need.
+    /// An image store that records every put and reads back what it holds, unless `fail_reads` is set.
     #[derive(Default)]
     struct RecordingImageStore {
         puts: AtomicUsize,
-        stored: Mutex<Vec<StoredImage>>,
+        by_id: Mutex<BTreeMap<String, StoredImage>>,
+        fail_reads: bool,
     }
 
     impl RecordingImageStore {
@@ -79,11 +88,20 @@ mod tests {
             self.puts.load(Ordering::SeqCst)
         }
 
-        fn last_stored(&self) -> Option<StoredImage> {
-            self.stored
+        /// A store whose reads always fail: the read-back of the turn must then carry the unavailable mention.
+        fn failing_reads() -> Self {
+            Self {
+                fail_reads: true,
+                ..Self::default()
+            }
+        }
+
+        /// What the store holds under `id`, when it holds it.
+        fn stored(&self, id: &str) -> Option<StoredImage> {
+            self.by_id
                 .lock()
                 .expect("the test store lock is not poisoned")
-                .last()
+                .get(id)
                 .cloned()
         }
     }
@@ -96,20 +114,50 @@ mod tests {
         ) -> impl Future<Output = SessionResult<ImageRef>> + Send {
             let id = format!("img-{}", self.puts.fetch_add(1, Ordering::SeqCst));
             let size = u64::try_from(image.bytes().len()).expect("a test size fits in 64 bits");
-            self.stored
+            let _replaced = self
+                .by_id
                 .lock()
                 .expect("the test store lock is not poisoned")
-                .push((image.media_type(), image.bytes().to_vec()));
+                .insert(id.clone(), (image.media_type(), image.bytes().to_vec()));
             std::future::ready(Ok(ImageRef::new(id, image.media_type(), size)))
         }
 
         fn get(
             &self,
             _session: &SessionId,
-            _image: &ImageRef,
+            image: &ImageRef,
         ) -> impl Future<Output = SessionResult<Vec<u8>>> + Send {
-            std::future::ready(Err(SessionError::Store(
-                "the test store never reads back".to_owned(),
+            if self.fail_reads {
+                return std::future::ready(Err(SessionError::Store(
+                    "the test store fails its reads".to_owned(),
+                )));
+            }
+            match self.stored(image.id()) {
+                Some((_media_type, bytes)) => std::future::ready(Ok(bytes)),
+                None => std::future::ready(Err(SessionError::Store(
+                    "the test store does not hold this image".to_owned(),
+                ))),
+            }
+        }
+    }
+
+    /// A provider that records every request it receives and answers a fixed text without usage.
+    struct RequestRecorder {
+        requests: Arc<Mutex<Vec<InferenceRequest>>>,
+    }
+
+    impl InferenceProvider for RequestRecorder {
+        fn complete(
+            &self,
+            request: InferenceRequest,
+        ) -> impl Future<Output = Result<InferenceResponse, InferenceError>> + Send {
+            self.requests
+                .lock()
+                .expect("the test recorder lock is not poisoned")
+                .push(request);
+            std::future::ready(Ok(InferenceResponse::new(
+                Message::assistant("bonjour", None, Vec::new()),
+                None,
             )))
         }
     }
@@ -127,14 +175,15 @@ mod tests {
         ImageData::new(ImageMediaType::Png, png())
     }
 
-    /// Assembles a runner of one session: a profile that declares `vision`, and an image port when one is given.
-    /// The test keeps the sink and a counter shared with the provider.
-    fn assemble(session: &'static str, vision: bool, image_store: Option<Arc<RecordingImageStore>>) -> Rig {
+    /// Assembles a runner of one session with a given provider: a profile that declares `vision`, and an image port
+    /// when one is given. The test keeps the sink shared with the runner.
+    fn assemble_with<P: InferenceProvider>(
+        session: &'static str,
+        vision: bool,
+        image_store: Option<Arc<RecordingImageStore>>,
+        provider: P,
+    ) -> Assembled<P> {
         let sink = Arc::new(RecordingSink::new());
-        let calls = Arc::new(AtomicUsize::new(0));
-        let provider = CountingProvider {
-            calls: Arc::clone(&calls),
-        };
         let profile = ModelProfile::new("profile-a".to_owned(), "prov".to_owned(), "model".to_owned())
             .with_context_size(100_000)
             .with_vision(vision)
@@ -178,14 +227,24 @@ mod tests {
             state,
             config,
         );
+        (runner, sink)
+    }
+
+    /// Assembles a runner of one session with the counting provider: the test keeps the sink and the call counter.
+    fn assemble(session: &'static str, vision: bool, image_store: Option<Arc<RecordingImageStore>>) -> Rig {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let provider = CountingProvider {
+            calls: Arc::clone(&calls),
+        };
+        let (runner, sink) = assemble_with(session, vision, image_store, provider);
         (runner, sink, calls)
     }
 
     // --- scenarios -----------------------------------------------------------------------------------------------
 
     // Scenario (src/session/image.sdd): un tour avec image. L'image est rangée par le port et le message de
-    // l'historique porte sa référence ; la requête au fournisseur portant les octets relève de la partie rig
-    // (tâche #2), hors de ce lot.
+    // l'historique porte sa référence ; la requête au fournisseur portant les octets est couverte par
+    // `two_turns_then_the_request_carries_no_more_the_bytes`.
     #[tokio::test]
     async fn a_turn_with_an_image_stores_it_and_references_it_in_the_history() {
         let images = Arc::new(RecordingImageStore::default());
@@ -201,7 +260,7 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 1, "the model must be called once");
         assert_eq!(images.put_count(), 1, "the image must be stored exactly once");
         let (media_type, bytes) = images
-            .last_stored()
+            .stored("img-0")
             .expect("the store must have received the image");
         assert_eq!(
             media_type,
@@ -340,5 +399,318 @@ mod tests {
             ImageError::MediaTypeMismatch,
         )
         .await;
+    }
+
+    // --- helpers of the request inspection ---------------------------------------------------------------------------
+
+    /// The first user message of a request: its text and its image references.
+    fn user_of(request: &InferenceRequest) -> (String, Vec<ImageRef>) {
+        for message in request.messages() {
+            if let Message::User { content, images, .. } = message {
+                return (content.clone(), images.clone());
+            }
+        }
+        (String::new(), Vec::new())
+    }
+
+    /// The image references of the first user message of a request that carries some, and the bytes the request
+    /// holds for that message, in the order of its references.
+    fn images_of(request: &InferenceRequest) -> (Vec<ImageRef>, Vec<ImageData>) {
+        for (index, message) in request.messages().iter().enumerate() {
+            let Message::User { images, .. } = message else {
+                continue;
+            };
+            if images.is_empty() {
+                continue;
+            }
+            let bytes = request.images().get(index).cloned().unwrap_or_default();
+            return (images.clone(), bytes);
+        }
+        (Vec::new(), Vec::new())
+    }
+
+    /// The prompt tokens of every `TokenUsage` event of a sink, in emission order.
+    fn token_prompts(sink: &RecordingSink) -> Vec<u64> {
+        let mut prompts = Vec::new();
+        for event in sink.events() {
+            if let EventKind::TokenUsage { prompt, .. } = event.kind {
+                prompts.push(prompt);
+            }
+        }
+        prompts
+    }
+
+    /// The user message of a history: its content and its image references.
+    fn history_user(history: &History) -> (String, Vec<ImageRef>) {
+        history
+            .messages()
+            .iter()
+            .find_map(|message| match message {
+                Message::User { content, images, .. } => Some((content.clone(), images.clone())),
+                Message::System { .. }
+                | Message::Assistant { .. }
+                | Message::ToolResult { .. }
+                | Message::Boundary { .. }
+                | Message::Discarded { .. } => None,
+            })
+            .expect("the history must hold the user message")
+    }
+
+    /// The list of warn texts shared between a test and the subscriber that fills it.
+    type WarnTexts = Arc<Mutex<Vec<String>>>;
+
+    /// Collects the text of every `warn` event recorded while it is the default subscriber.
+    #[derive(Default)]
+    struct WarnCapture {
+        texts: WarnTexts,
+    }
+
+    impl WarnCapture {
+        /// The shared list of texts and the subscriber that fills it.
+        fn handle() -> (WarnTexts, Self) {
+            let capture = Self::default();
+            (Arc::clone(&capture.texts), capture)
+        }
+    }
+
+    impl tracing::Subscriber for WarnCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::WARN
+        }
+
+        fn new_span(&self, _attrs: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() != tracing::Level::WARN {
+                return;
+            }
+            let mut visitor = EventText::default();
+            event.record(&mut visitor);
+            self.texts
+                .lock()
+                .expect("the test capture lock is not poisoned")
+                .push(visitor.text);
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// Reads the `message` field of an event as its text: the message of `warn!` is a `fmt::Arguments` whose `Debug`
+    /// is its `Display`.
+    #[derive(Default)]
+    struct EventText {
+        text: String,
+    }
+
+    impl tracing::field::Visit for EventText {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.text = format!("{value:?}");
+            }
+        }
+    }
+
+    // --- scenarios of the request --------------------------------------------------------------------------------------
+
+    // Scenario (src/session/image.sdd): deux tours puis la mention — un message avec image suivi de deux tours en
+    // texte seul : les deux premières requêtes portent les octets, la troisième ne porte plus que la référence (le
+    // fournisseur écrit alors la mention `[image]`).
+    #[tokio::test]
+    async fn two_turns_then_the_request_carries_no_more_the_bytes() {
+        let images = Arc::new(RecordingImageStore::default());
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        let provider = RequestRecorder {
+            requests: Arc::clone(&recorder),
+        };
+        let (mut runner, _sink) = assemble_with(
+            "s-two-turns-then-mention",
+            true,
+            Some(Arc::clone(&images)),
+            provider,
+        );
+        let cancel = CancelHandle::new();
+
+        let _first = runner
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &cancel)
+            .await
+            .expect("the first turn must succeed");
+        let _second = runner
+            .run_turn("suite", &cancel)
+            .await
+            .expect("the second turn must succeed");
+        let _third = runner
+            .run_turn("encore", &cancel)
+            .await
+            .expect("the third turn must succeed");
+
+        let requests = recorder
+            .lock()
+            .expect("the test recorder lock is not poisoned")
+            .clone();
+        assert_eq!(requests.len(), 3, "each turn calls the model once");
+
+        for (index, request) in requests.iter().enumerate().take(2) {
+            let (references, bytes) = images_of(request);
+            assert_eq!(
+                references.len(),
+                1,
+                "turn {index} keeps the image reference in the request"
+            );
+            assert_eq!(
+                bytes.len(),
+                1,
+                "turn {index} sends the bytes of the image, it is among the kept turns"
+            );
+            assert_eq!(
+                bytes[0].media_type(),
+                ImageMediaType::Png,
+                "turn {index} sends the declared media type"
+            );
+            assert_eq!(
+                bytes[0].bytes(),
+                png(),
+                "turn {index} sends the bytes read back by the port"
+            );
+        }
+
+        let (references, bytes) = images_of(&requests[2]);
+        assert_eq!(
+            references.len(),
+            1,
+            "the third turn keeps the reference: the history and the request still carry it"
+        );
+        assert!(
+            bytes.is_empty(),
+            "the third turn sends no image byte anymore: the message left the kept turns"
+        );
+    }
+
+    // Must (src/session/image.sdd): une relecture par le port qui échoue donne la mention `[image indisponible]` à
+    // la place de cette image, un avertissement `tracing` sans octet ni identifiant d'image, et le tour continue.
+    #[test]
+    fn a_failed_readback_carries_the_unavailable_mention_and_the_turn_continues() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("the test runtime builds");
+        let images = Arc::new(RecordingImageStore::failing_reads());
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        let provider = RequestRecorder {
+            requests: Arc::clone(&recorder),
+        };
+        let (mut runner, _sink) =
+            assemble_with("s-failed-readback", true, Some(Arc::clone(&images)), provider);
+        let (texts, capture) = WarnCapture::handle();
+        let cancel = CancelHandle::new();
+
+        let output = tracing::subscriber::with_default(capture, || {
+            runtime.block_on(runner.run_turn_with_images("regarde cette capture", vec![png_image()], &cancel))
+        });
+        let output = output.expect("a failed read-back does not fail the turn");
+
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "the turn continues and ends valid after a failed read-back"
+        );
+        assert_eq!(
+            images.put_count(),
+            1,
+            "the image was stored before the read-back failed"
+        );
+
+        let requests = recorder
+            .lock()
+            .expect("the test recorder lock is not poisoned")
+            .clone();
+        assert_eq!(requests.len(), 1, "the model is called once");
+        let (content, references) = user_of(&requests[0]);
+        assert_eq!(
+            content,
+            format!("regarde cette capture {IMAGE_UNAVAILABLE_MENTION}"),
+            "the request carries the text followed by the unavailable mention"
+        );
+        assert!(
+            references.is_empty(),
+            "the reference that failed to read back leaves the request, so the provider does not write a second mention"
+        );
+        assert!(
+            requests[0].images().iter().all(Vec::is_empty),
+            "no image byte enters the request"
+        );
+
+        let (history_content, history_references) = history_user(runner.state().history());
+        assert_eq!(
+            history_content, "regarde cette capture",
+            "the history keeps the text untouched"
+        );
+        assert_eq!(
+            history_references.len(),
+            1,
+            "the history keeps the reference: only the request copy changes"
+        );
+
+        let warns = texts
+            .lock()
+            .expect("the test capture lock is not poisoned")
+            .clone();
+        assert_eq!(warns.len(), 1, "the failed read-back warns exactly once");
+        let warn = &warns[0];
+        let size = png().len().to_string();
+        assert!(
+            !warn.contains("img-0") && !warn.contains(&size),
+            "the warning carries neither the image identifier nor the size of the image, got: {warn}"
+        );
+    }
+
+    // Must (src/session/image.sdd): l'estimation de jetons compte 4 000 caractères par image réellement envoyée.
+    #[tokio::test]
+    async fn the_estimate_counts_4000_characters_per_image_actually_sent() {
+        let images = Arc::new(RecordingImageStore::default());
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        let provider = RequestRecorder {
+            requests: Arc::clone(&recorder),
+        };
+        let (mut runner, sink) = assemble_with("s-image-estimate", true, Some(Arc::clone(&images)), provider);
+        let cancel = CancelHandle::new();
+
+        let _first = runner
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &cancel)
+            .await
+            .expect("the first turn must succeed");
+        let _second = runner
+            .run_turn("suite", &cancel)
+            .await
+            .expect("the second turn must succeed");
+        let _third = runner
+            .run_turn("encore", &cancel)
+            .await
+            .expect("the third turn must succeed");
+
+        let requests = recorder
+            .lock()
+            .expect("the test recorder lock is not poisoned")
+            .clone();
+        let prompts = token_prompts(&sink);
+        assert_eq!(prompts.len(), 3, "each turn reports one TokenUsage");
+        let hint = runner.profile.tokenization_hint();
+        for (index, request) in requests.iter().enumerate() {
+            let base = context_chars(&runner.context).saturating_add(messages_chars(request.messages()));
+            // The image is sent for the first two turns, then only the reference remains.
+            let flat = u64::from(index < 2).saturating_mul(4_000);
+            let expected = estimate_tokens(base.saturating_add(flat), hint, 0);
+            assert_eq!(
+                prompts[index], expected,
+                "turn {index} counts 4 000 characters per image it actually sends"
+            );
+        }
     }
 }

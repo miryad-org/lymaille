@@ -17,6 +17,7 @@ use serde_json as _;
 use thiserror as _;
 use tokio as _;
 use tokio_util as _;
+use tracing as _;
 use vynil_core as _;
 use yaml_serde as _;
 

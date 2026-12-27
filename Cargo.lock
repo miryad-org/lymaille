@@ -1932,6 +1932,7 @@ dependencies = [
  "thiserror",
  "tokio",
  "tokio-util",
+ "tracing",
  "ts-rs",
  "vynil-core",
  "yaml_serde",
