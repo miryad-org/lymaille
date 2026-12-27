@@ -39,6 +39,11 @@ Accepts:
   @run_batch: un `&mut` @TurnRunner (générique), la tâche, le @ResultCollector, le @CancelHandle du run et le nombre maximal de tours (`max_turns: u32`, décision du 2026-10-31 ; @DEFAULT_BATCH_MAX_TURNS vaut 8 ; 0 est traité comme 1) ; asynchrone ; rend `DelegationResult<SubagentOutcome>`.
 
 Returns:
+  Cible d'un run (`agent-sessions/delegation#FR-19`) : `SubagentLauncher::authorize_target(&self, subagent: &str, target: &str) -> DelegationResult<()>`,
+  méthode fournie dont le corps par défaut REFUSE (`DelegationError::Launch`) ; `LaunchRequest::target() -> Option<&str>` ; le `RunRecord` porte la cible
+  (absente à la lecture d'un enregistrement ancien, omise à l'écriture quand il n'y en a pas) et une reprise la rend au lanceur. Une cible est autorisée
+  avant tout enregistrement de run ; vide ou blanche, elle est refusée. Elle n'apparaît dans aucun message d'erreur.
+
   @RunHandle: l'@RunId du run (`run`), sérialisable. Il n'est pas copiable : un @RunId porte une chaîne. @RunRecord: l'@RunId, le nom du sous-agent et l'@SessionId du sous-agent (sérialisable).
   @RunProgress: `Running`, ou `Ended` avec le @SubagentOutcome final.
   @RunRegistry::status: `Running` ou `Ended` ; @RunRegistry::wait : le @SubagentOutcome.
@@ -312,6 +317,7 @@ Scenario: une liste dont un schéma est invalide ne remplace rien
   Then l'erreur est InvalidSchema et l'ancienne liste reste en vigueur
 
 Tasks:
+  [ ] 0.8.0 cible d'un run (FR-19) ; tests d'abord.
   [x] #30 Lot 0.4.0-I : adapter au nouveau vocabulaire et à `agent-sessions#DEC-16` : un sous-agent ne choisit pas ses toolsets, ils sont la liste du ToolsetContext restreinte par sa définition (`agent-sessions/toolsets#FR-25`, `AC-20`) ; la @LaunchRequest et ses tests n'ont plus de liste de modules ; `delegable_subagents` (../toolsets/compat.sdd #10) fournit les sous-agents compatibles. Aucun changement de comportement hors de la sélection des toolsets et du retrait de `delegation` des modules natifs d'un sous-agent.
       Validé le 2026-11-21 (validator, tranche I groupée avec ./runtime.sdd #2) : @LaunchRequest déjà sans liste de modules (champs seuls, `Debug` qui n'expose que subagent/run/resumed, test dédié) ; pad du sous-agent jamais construit par la librairie (le @SubagentLauncher est un trait de l'hôte — rustdoc alignée sur l'`Accepts`, seul changement livré) ; jamais de module `delegate` pour un sous-agent : garde au type (`MainAgent::from_definition` rend `None` pour `Sub`, ./module.sdd) et table ./../modules/native.sdd (`Delegation` seulement pour `Work`). Filtrage de `delegate::agents()` par `delegable_subagents` hors du périmètre de cette tâche : question ouverte en ./module.sdd #3.
   [x] #1 Tests puis implémentation (lot D6), validé le 2026-10-30.
@@ -332,3 +338,13 @@ Tasks:
       Validé le 2026-12-15 (validator PASS ; mutations manuelles tuées ; `SKIP=deny scripts/check` vert, 1674 tests).
   [x] #33 `miryad-org/lymaille#33` point 2 (après #32) : @RunRegistry::set_subagents ; `declared` passe derrière un verrou (même discipline d'empoisonnement que `table`) ; tests d'abord. Le sous-point « un run restauré reste dans `records` sans `resume` » n'est PAS traité ici : décidé en #6 (piste (a)), l'hôte dérive son état.
       Validé le 2026-12-15 (validator PASS ; mutations manuelles tuées ; `SKIP=deny scripts/check` vert, 1674 tests).
+
+Scenario: une cible autorisée suit le run
+  Given un lanceur qui autorise `dev`
+  When un run est démarré avec la cible `dev`, enregistré, restauré sur un registre neuf puis repris
+  Then les deux demandes de lancement portent `dev` ; un enregistrement ancien sans cible se relit
+
+Scenario: un lanceur muet refuse toute cible
+  Given un lanceur qui ne redéfinit pas l'autorisation
+  When un run est démarré avec la cible `dev`, puis sans cible
+  Then le premier est refusé sans run ni lancement ; le second part comme avant
