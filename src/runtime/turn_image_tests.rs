@@ -578,6 +578,51 @@ mod tests {
         (Vec::new(), Vec::new())
     }
 
+    /// The number of image references the user messages of a request carry.
+    fn image_references_of(request: &InferenceRequest) -> usize {
+        request
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { images, .. } => Some(images.len()),
+                Message::System { .. }
+                | Message::Assistant { .. }
+                | Message::ToolResult { .. }
+                | Message::Boundary { .. }
+                | Message::Discarded { .. } => None,
+            })
+            .sum()
+    }
+
+    /// The two turns that end without an answer of the Scenario « la session reste débloquée »: the turn the
+    /// provider refuses (`Failed`) and the cancelled turn (`Cancelled`). Each submits an image; their references
+    /// are the ones the withheld mark must hold.
+    async fn the_two_turns_that_end_without_an_answer<P: InferenceProvider>(
+        runner: &mut TurnRunner<P, DefaultStrategy<UnusedSummarizer>, InMemoryStore>,
+    ) {
+        let cancel = CancelHandle::new();
+        let first = runner
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &cancel)
+            .await
+            .expect("a provider refusal is an outcome of the turn, not an error");
+        assert_eq!(
+            first.outcome(),
+            Outcome::Failed,
+            "the provider refuses every request that carries an image: the submitting turn fails"
+        );
+        let cancelled_handle = CancelHandle::new();
+        cancelled_handle.cancel();
+        let second = runner
+            .run_turn_with_images("et celle-ci", vec![png_image()], &cancelled_handle)
+            .await
+            .expect("a cancellation is an outcome of the turn, not an error");
+        assert_eq!(
+            second.outcome(),
+            Outcome::Cancelled,
+            "the cancelled turn with images ends cancelled"
+        );
+    }
+
     /// The prompt tokens of every `TokenUsage` event of a sink, in emission order.
     fn token_prompts(sink: &RecordingSink) -> Vec<u64> {
         let mut prompts = Vec::new();
@@ -1295,6 +1340,104 @@ mod tests {
                 bytes[0].bytes(),
                 png(),
                 "request {index} sends the bytes read back by the port"
+            );
+        }
+    }
+
+    // Scenario (src/session/image.sdd): la session reste débloquée — un fournisseur qui échoue sur toute requête
+    // portant une image, et de même un tour avec image annulé : quatre tours en texte suivent, avec une restauration
+    // de l'état après le deuxième. Aucun ne porte d'octet, tous portent `[image]`, tous s'achèvent. Le compte de
+    // tours seul rebloquait la session au 3e tour : c'est la marque `withheld` posée sur les références du tour
+    // sans réponse, avant la sauvegarde de fin de tour, qui les retient — quels que soient les tours suivants et
+    // après restauration.
+    #[tokio::test]
+    async fn the_session_stays_unblocked_over_four_text_turns_and_a_restore() {
+        let images = Arc::new(RecordingImageStore::default());
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        let provider = ImageRefusingProvider {
+            requests: Arc::clone(&recorder),
+        };
+        let (mut runner, _sink) =
+            assemble_with("s-session-unblocked", true, Some(Arc::clone(&images)), provider);
+
+        // Les deux tours qui se terminent sans réponse : le refus du fournisseur et l'annulation.
+        the_two_turns_that_end_without_an_answer(&mut runner).await;
+
+        // Quatre tours en texte suivent ; les deux premiers avant la restauration de l'état.
+        let cancel = CancelHandle::new();
+        for text in ["suite", "encore"] {
+            let output = runner
+                .run_turn(text, &cancel)
+                .await
+                .expect("the text turn must succeed");
+            assert_eq!(
+                output.outcome(),
+                Outcome::Valid,
+                "the text turn ends valid: the turn count alone would have sent the bytes of the refused turn again"
+            );
+        }
+
+        // Restauration de l'état après le deuxième tour en texte : la marque survit à la persistance.
+        let saved = runner.state().to_json().expect("the state serializes");
+        let restored_state = SessionState::from_json(&saved).expect("the saved state deserializes");
+        let (mut restored, _restored_sink) = assemble_on(
+            Arc::new(RecordingSink::new()),
+            restored_state,
+            true,
+            Some(Arc::clone(&images)),
+            ImageRefusingProvider {
+                requests: Arc::clone(&recorder),
+            },
+        );
+        // Les deux derniers tours en texte, sur l'état restauré.
+        for text in ["apres la restauration", "pour finir"] {
+            let output = restored
+                .run_turn(text, &cancel)
+                .await
+                .expect("the text turn must succeed");
+            assert_eq!(
+                output.outcome(),
+                Outcome::Valid,
+                "the restored session runs: the mark survives the save and the restore"
+            );
+        }
+
+        let requests = recorder
+            .lock()
+            .expect("the test recorder lock is not poisoned")
+            .clone();
+        // Le tour qui soumet l'image appelle le modèle une fois ; le tour annulé n'atteint jamais une requête ;
+        // chaque tour en texte en appelle une.
+        assert_eq!(
+            requests.len(),
+            5,
+            "the refused turn calls the model once, the cancelled turn never does, and each of the four text turns calls it once"
+        );
+
+        // Le tour qui soumet l'image porte ses octets : c'est le refus du fournisseur qui les bloque.
+        let (first_references, first_bytes) = images_of(&requests[0]);
+        assert_eq!(
+            first_references.len(),
+            1,
+            "the submitting request keeps the image reference"
+        );
+        assert_eq!(
+            first_bytes.len(),
+            1,
+            "the submitting request carries the bytes: the provider refuses them"
+        );
+
+        // Aucun des quatre tours en texte ne porte d'octet ; tous portent les deux références, et le fournisseur
+        // écrit alors la mention `[image]` pour chacune.
+        for (index, request) in requests.iter().enumerate().skip(1) {
+            assert_eq!(
+                image_references_of(request),
+                2,
+                "the text turn {index} keeps both image references: the provider writes `[image]` for each"
+            );
+            assert!(
+                request.images().iter().all(Vec::is_empty),
+                "the text turn {index} carries no image byte: the marked references never leave again"
             );
         }
     }

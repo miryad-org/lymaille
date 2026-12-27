@@ -367,6 +367,22 @@ impl History {
         Ok(())
     }
 
+    /// Marks the references of the history as withheld, by identifier (`src/session/image.sdd`): the turn loop calls
+    /// it when a turn with images ends without a valid answer, before the save of the turn. The messages keep their
+    /// place and their content; only the mark of the matching references changes, and it survives the save.
+    pub(crate) fn mark_images_withheld(&mut self, references: &[ImageRef]) {
+        let ids: Vec<&str> = references.iter().map(ImageRef::id).collect();
+        for message in &mut self.messages {
+            let Message::User { images, .. } = message else {
+                continue;
+            };
+            images
+                .iter_mut()
+                .filter(|image| ids.contains(&image.id()))
+                .for_each(ImageRef::mark_withheld);
+        }
+    }
+
     /// Returns the messages, in the order they were appended.
     #[must_use]
     pub fn messages(&self) -> &[Message] {

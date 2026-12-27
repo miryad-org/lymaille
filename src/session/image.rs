@@ -16,7 +16,9 @@ pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 ///
 /// The window counts turns, not messages: an image leaves the window once more than [`KEPT_IMAGE_TURNS`] - 1
 /// completed turns follow its message, then the request carries its textual mention instead
-/// (`agent-sessions/vision#OI-2`).
+/// (`agent-sessions/vision#OI-2`). The count is not the only rule: a turn with images that ends without a valid
+/// answer marks the references it submitted withheld, and a withheld reference never leaves again, whatever the
+/// completed turns that follow its message and after a restore (`src/session/image.sdd`).
 pub const KEPT_IMAGE_TURNS: usize = 2;
 
 /// The textual mention that replaces an image the request does not send to the model.
@@ -149,6 +151,19 @@ pub struct ImageRef {
     id: String,
     media_type: ImageMediaType,
     bytes: u64,
+    /// The withheld mark: false by default, omitted from the written form when it is false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    withheld: bool,
+}
+
+/// The `skip_serializing_if` predicate of the withheld mark: false is not written, so a state written before the
+/// mark keeps the same text (`agent-sessions/vision#FR-5`).
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if hands the field over by reference, and cannot take it by value"
+)]
+const fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 impl ImageRef {
@@ -159,6 +174,7 @@ impl ImageRef {
             id: id.into(),
             media_type,
             bytes,
+            withheld: false,
         }
     }
 
@@ -178,6 +194,19 @@ impl ImageRef {
     #[must_use]
     pub const fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Returns whether the reference is marked withheld: a marked reference never leaves again, whatever the turns
+    /// that follow its message and after a restore (`src/session/image.sdd`). The mark is false by default and is
+    /// omitted from the written form when it is false.
+    pub(crate) const fn withheld(&self) -> bool {
+        self.withheld
+    }
+
+    /// Marks the reference withheld, when its turn ended without a valid answer
+    /// (`src/session/image.sdd`).
+    pub(crate) const fn mark_withheld(&mut self) {
+        self.withheld = true;
     }
 }
 
@@ -357,6 +386,40 @@ mod tests {
             "the round trip must keep the media type"
         );
         assert_eq!(back.bytes(), 1234, "the round trip must keep the size");
+    }
+
+    // Must (src/session/image.sdd) : la marque est un champ d'`ImageRef`, faux par défaut et omis à l'écriture
+    // quand il est faux.
+    #[test]
+    fn the_withheld_mark_is_omitted_when_false_and_round_trips_when_true() {
+        let plain = ImageRef::new("img-1", ImageMediaType::Png, 1234);
+        assert!(!plain.withheld(), "the mark is false by default");
+        let plain_written = serde_json::to_string(&plain).expect("a reference serializes");
+        assert!(
+            !plain_written.contains("withheld"),
+            "the mark is omitted from the written form when it is false, got {plain_written}"
+        );
+
+        let mut marked = ImageRef::new("img-1", ImageMediaType::Png, 1234);
+        marked.mark_withheld();
+        let marked_written = serde_json::to_string(&marked).expect("a reference serializes");
+        assert!(
+            marked_written.contains("withheld"),
+            "the mark is written when it is true, got {marked_written}"
+        );
+        let round: ImageRef =
+            serde_json::from_str(&marked_written).expect("a written reference deserializes");
+        assert!(round.withheld(), "the mark survives the round trip");
+        assert_eq!(round, marked, "the round trip must be identical");
+
+        // Un document écrit avant la marque se relit avec la marque fausse.
+        let before_the_mark = r#"{"id":"img-1","media_type":"image/png","bytes":1234}"#;
+        let old: ImageRef =
+            serde_json::from_str(before_the_mark).expect("a reference written before the mark deserializes");
+        assert!(
+            !old.withheld(),
+            "a reference written before the mark reads back unmarked"
+        );
     }
 
     // Exposes: les bornes et les mentions nommées par la spec

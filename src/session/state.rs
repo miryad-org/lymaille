@@ -9,8 +9,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use super::{
-    FormatVersion, History, Labels, Message, Redactor, RunSignals, Segment, SessionError, SessionId,
-    SessionResult, TaggedValue, TurnId, title,
+    FormatVersion, History, ImageRef, Labels, Message, Redactor, RunSignals, Segment, SessionError,
+    SessionId, SessionResult, TaggedValue, TurnId, title,
 };
 use crate::clock::{Clock, Timestamp};
 
@@ -595,6 +595,12 @@ impl SessionState {
     /// Appends a segment, which becomes the current one.
     pub(crate) fn push_segment(&mut self, segment: Segment) {
         self.segments.push(segment);
+    }
+
+    /// Marks the image references of the history as withheld (`src/session/image.sdd`): the turn loop calls it when
+    /// a turn with images ends without a valid answer, before the save of the turn.
+    pub(crate) fn mark_images_withheld(&mut self, references: &[ImageRef]) {
+        self.history.mark_images_withheld(references);
     }
 
     /// Replaces the scratchpad variables and the function sources with those of a pad snapshot.

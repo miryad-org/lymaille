@@ -1134,6 +1134,12 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         } else {
             (finish.outcome, finish.response)
         };
+        // A turn with images that ends without a valid answer never sends them again: the references it submitted
+        // are marked withheld in the history, before the save of the turn, and the mark survives the save and the
+        // restore (`src/session/image.sdd`).
+        if outcome != Outcome::Valid && !run.submitted_images.is_empty() {
+            self.state.mark_images_withheld(&run.submitted_images);
+        }
         self.record_signals(&run, outcome);
         let mut saved = Ok(());
         if lease_lost {
@@ -1396,10 +1402,11 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     /// The window counts turns, not messages (`src/session/image.sdd`): a message sends its images during the turn
     /// that submitted them — the references the loop knows — and once more while exactly one completed turn follows
     /// it, a completed turn being an assistant message without a tool call and with non-empty text. The images of a
-    /// turn left without an answer (a failure, a cancellation) never leave again: no completed turn follows their
-    /// message, and a provider refusal does not block the session. Messages deposited during a turn and the
-    /// reminders of the loop are user messages, never turns. An image is read back by the port only while its
-    /// message stays inside the window, and only when the profile of the turn sees (`agent-sessions/vision#FR-1`).
+    /// turn left without an answer (a failure, a cancellation) never leave again: the turn marks the references it
+    /// submitted withheld in the history, before its save, and a withheld reference is never read back again,
+    /// whatever the completed turns that follow its message and after a restore. Messages deposited during a turn
+    /// and the reminders of the loop are user messages, never turns. An image is read back by the port only while
+    /// its message stays inside the window, and only when the profile of the turn sees (`agent-sessions/vision#FR-1`).
     /// Beyond the window, or when the profile does not see, the references stay and the provider writes the
     /// `[image]` mention. A reference that fails to read back leaves the message of the request and the message
     /// carries [`IMAGE_UNAVAILABLE_MENTION`] instead, so the provider does not write a second mention
@@ -1421,11 +1428,15 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                 continue;
             };
             // The running turn sends the images it submitted, whatever the turns that follow their message; the
-            // next turn sends them once more, while exactly one completed turn follows it.
+            // next turn sends them once more, while exactly one completed turn follows it. A message carrying a
+            // withheld reference leaves the request untouched — the loop marks the references of a turn together,
+            // when it ends without a valid answer — so its references stay and the provider writes the `[image]`
+            // mention for each.
+            let withheld = references.iter().any(ImageRef::withheld);
             let submitted_here = references
                 .iter()
                 .any(|reference| submitted.iter().any(|known| known.id() == reference.id()));
-            let kept = submitted_here || completed == KEPT_IMAGE_TURNS.saturating_sub(1);
+            let kept = !withheld && (submitted_here || completed == KEPT_IMAGE_TURNS.saturating_sub(1));
             if !kept || references.is_empty() {
                 continue;
             }
