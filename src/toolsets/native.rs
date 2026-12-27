@@ -48,7 +48,7 @@ Discover what is available before you write a script:
 - `functions()`: every function you can call, as maps `#{path, signature, doc, origin}`. `functions(\"global\")` lists the built-in groups, `functions(\"script\")` the functions you defined in this session, and `functions(\"name\")` the functions of one module; any other name is an error.
 - `toolsets()`: the presented toolsets, as maps `#{name, description}`.
 - `skills()`: the presented skills, with their descriptions. Read the text of a skill with the `skill` tool, not with a script.
-- `find(\"words\")`: the functions, modules, toolsets and skills that hold every word of the query, in any case, in their name, path, signature, documentation or description, as maps `#{kind, name, path, text}`. The exact names come first; at most 50 results are returned. When nothing holds every word, `find` returns the closest ones: those holding the most words of at least three characters, and nothing when the query holds no known word.
+- `find(\"words\")`: the functions, modules, toolsets and skills that hold every word of the query, in any case, in their name, path, signature, documentation or description, as maps `#{kind, name, path, text}`. The exact names come first; at most 50 results are returned. When nothing holds every word, `find` falls back to partial matches: the elements holding at least one word of three characters or more, the ones holding the most such words first, and nothing when no element holds a word of three characters or more.
 - `rules()`: the sandbox rules and the limits.
 
 `session_context()` returns a copy of the toolset context of this session: `params` holds the shared parameters, `toolsets` holds the resolved parameters of each toolset, and `roles` holds the names of the bound roles. Changing the copy does not change the context. A `fn` can call it too.
@@ -1143,6 +1143,10 @@ mod tests {
             r#""restart_pod" in find("restart pod").map(|found| found.name)"#,
             r#""restart_pod" in find("restart nothing").map(|found| found.name)"#,
             r#"find("zzz nothing").len() == 0"#,
+            // Without a full match, a word of less than three characters lifts nothing, even when elements hold it.
+            r#"find("od zz").len() == 0"#,
+            // Without a full match, the element holding the most words comes first.
+            r#"find("filler restart pod")[0].name == "restart_pod""#,
             r#"find("ops").len() == 50"#,
             "toolsets().len() == 1",
             r#"rules().contains("Sandbox rules")"#,

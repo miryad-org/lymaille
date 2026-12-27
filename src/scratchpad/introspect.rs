@@ -821,7 +821,7 @@ pub(in crate::scratchpad) fn register_introspection(engine: &mut Engine, source:
         engine,
         "find",
         &["query: string", "array"],
-        "/// Search of the presented functions, modules, toolsets and skills: every word of the query must appear in the path, the signature, the documentation or the description. When nothing holds every word, the closest ones are returned. Fails on an empty query.",
+        "/// Returns the elements whose path, signature, documentation or description holds every word of the query; when none does, those holding at least one word of three characters or more, most words first (partial matches, possibly unrelated, possibly none). Fails on an empty query.",
         move |query: ImmutableString| search.find(query.as_str()),
     );
     let rules = Arc::clone(source);
@@ -1186,6 +1186,103 @@ mod tests {
         );
         let none = column(&engine, "find(\"zzz introuvable\")", "name");
         assert!(none.is_empty(), "nothing holds any word: {none:?}");
+    }
+
+    // Scenario: le repli ignore les mots courts
+    #[test]
+    fn search_fallback_ignores_short_words() {
+        let mut engine = Engine::new();
+        let presentation = Presentation::new()
+            .with_skill(PresentedSkill::new("short", "ab", None).expect("valid"))
+            .and_then(|presentation| {
+                presentation.with_skill(PresentedSkill::new("long", "abc", None).expect("valid"))
+            })
+            .expect("distinct names");
+        let catalog = Catalog::build(&engine, &presentation, &[]).expect("the catalog builds");
+        let source = Arc::new(IntrospectionSource::new(
+            presentation,
+            catalog,
+            ScratchpadLimits::new(),
+        ));
+        register_introspection(&mut engine, &source);
+        let names = column(&engine, "find(\"ab zzz\")", "name");
+        assert!(
+            names.is_empty(),
+            "two characters do not count, the fallback is empty: {names:?}"
+        );
+        let matched = column(&engine, "find(\"abc zzz\")", "name");
+        assert_eq!(
+            matched,
+            vec!["long".to_owned()],
+            "three characters count: {matched:?}"
+        );
+    }
+
+    // Scenario: le repli classe par nombre de mots, puis par rang, puis par chemin
+    #[test]
+    fn search_fallback_ranks_by_word_count_then_rank_then_path() {
+        let mut engine = Engine::new();
+        let presentation = Presentation::new()
+            .with_skill(PresentedSkill::new("zeta two", "holds zeta and kappa", None).expect("valid"))
+            .and_then(|presentation| {
+                presentation
+                    .with_skill(PresentedSkill::new("zeta one", "holds zeta only", None).expect("valid"))
+            })
+            .and_then(|presentation| {
+                presentation.with_skill(
+                    PresentedSkill::new("kappa one", "holds kappa one only", None).expect("valid"),
+                )
+            })
+            .and_then(|presentation| {
+                presentation.with_skill(
+                    PresentedSkill::new("kappa zero", "holds kappa zero only", None).expect("valid"),
+                )
+            })
+            .expect("distinct names");
+        let catalog = Catalog::build(&engine, &presentation, &[]).expect("the catalog builds");
+        let source = Arc::new(IntrospectionSource::new(
+            presentation,
+            catalog,
+            ScratchpadLimits::new(),
+        ));
+        register_introspection(&mut engine, &source);
+        let names = column(&engine, "find(\"zeta kappa unknown\")", "name");
+        assert_eq!(
+            names,
+            vec![
+                "zeta two".to_owned(),
+                "zeta one".to_owned(),
+                "kappa one".to_owned(),
+                "kappa zero".to_owned()
+            ],
+            "two words first, then the name holding the first word, then the path order: {names:?}"
+        );
+    }
+
+    // Scenario: le repli respecte la borne
+    #[test]
+    fn search_fallback_respects_the_bound() {
+        let mut engine = Engine::new();
+        let mut presentation = Presentation::new();
+        for index in 0..60 {
+            let name = format!("skill{index}");
+            let description = format!("holds the word alpha number {index}");
+            presentation = presentation
+                .with_skill(PresentedSkill::new(&name, &description, None).expect("valid"))
+                .expect("distinct names");
+        }
+        let catalog = Catalog::build(&engine, &presentation, &[]).expect("the catalog builds");
+        let source = Arc::new(IntrospectionSource::new(
+            presentation,
+            catalog,
+            ScratchpadLimits::new(),
+        ));
+        register_introspection(&mut engine, &source);
+        assert_eq!(
+            rows(&engine, "find(\"alpha zzz\")").len(),
+            50,
+            "the fallback keeps the same bound"
+        );
     }
 
     #[test]
