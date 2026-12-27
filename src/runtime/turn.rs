@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -19,10 +20,10 @@ use crate::clock::{Clock, Timestamp};
 use crate::context::{Budget, CompactionStrategy, UsageTracker, estimate_tokens, replayed_reasoning};
 use crate::scratchpad::{RunEnv, RunStatus, Scratchpad, truncate_middle};
 use crate::session::{
-    Backoff, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History, Message,
-    NativeTool, Outcome, Reasoning, Redactor, RunSignals, Segment, SegmentContext, SessionEdits,
-    SessionError, SessionResult, SessionState, SessionStore, SleepOutcome, TokenCounters, ToolCall,
-    ToolOutcome, TurnGate, TurnId, TurnLock,
+    Backoff, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History, ImageData,
+    ImageError, ImageRef, ImageStore, Message, NativeTool, Outcome, Reasoning, Redactor, RunSignals, Segment,
+    SegmentContext, SessionEdits, SessionError, SessionId, SessionResult, SessionState, SessionStore,
+    SleepOutcome, TokenCounters, ToolCall, ToolOutcome, TurnGate, TurnId, TurnLock,
 };
 
 /// Name of the native tool that runs a script in the scratchpad of the session.
@@ -87,6 +88,39 @@ impl UserInbox {
     }
 }
 
+/// The dyn-compatible bridge of [`ImageStore`] that the configuration holds: [`ImageStore`] returns its futures
+/// through `impl Future`, which a trait object cannot erase, so every method boxes its future here. The public trait
+/// stays used through a generic parameter only; the host never sees this bridge (`agent-sessions/vision#DEC-1`).
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
+)]
+pub(crate) trait ImagePort: Send + Sync {
+    /// Boxes [`ImageStore::put`].
+    fn put_image<'port>(
+        &'port self,
+        session: &'port SessionId,
+        image: &'port ImageData,
+    ) -> PortFuture<'port, SessionResult<ImageRef>>;
+}
+
+/// The boxed future used by the image port bridge.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
+)]
+pub(crate) type PortFuture<'port, T> = Pin<Box<dyn Future<Output = T> + Send + 'port>>;
+
+impl<T: ImageStore + ?Sized> ImagePort for T {
+    fn put_image<'port>(
+        &'port self,
+        session: &'port SessionId,
+        image: &'port ImageData,
+    ) -> PortFuture<'port, SessionResult<ImageRef>> {
+        Box::pin(self.put(session, image))
+    }
+}
+
 /// Configuration of a turn runner: the collaborators shared with the host and the limits of a turn.
 #[non_exhaustive]
 pub struct TurnConfig {
@@ -99,6 +133,7 @@ pub struct TurnConfig {
     max_steps: u32,
     agent: Option<String>,
     turn_lock: Arc<dyn TurnLock>,
+    image_store: Option<Arc<dyn ImagePort>>,
 }
 
 impl std::fmt::Debug for TurnConfig {
@@ -132,6 +167,7 @@ impl TurnConfig {
             max_steps: DEFAULT_MAX_STEPS,
             agent: None,
             turn_lock: Arc::clone(&GATE),
+            image_store: None,
         }
     }
 
@@ -165,6 +201,16 @@ impl TurnConfig {
     #[must_use]
     pub fn with_turn_lock(mut self, turn_lock: Arc<dyn TurnLock>) -> Self {
         self.turn_lock = turn_lock;
+        self
+    }
+
+    /// Sets the image port of the host: where the bytes of the images a turn is submitted with are stored
+    /// (`agent-sessions/vision#DEC-1`). Without it, a turn submitted with images is refused with
+    /// `StoreUnavailable` before anything else (`agent-sessions/vision#FR-3`).
+    #[must_use]
+    pub fn with_image_store<I: ImageStore + 'static>(mut self, image_store: Arc<I>) -> Self {
+        let erased: Arc<dyn ImagePort> = image_store;
+        self.image_store = Some(erased);
         self
     }
 }
@@ -434,7 +480,7 @@ struct TurnRun {
 
 /// Emits the events of a session, dated by the shared clock.
 struct Emitter {
-    session: crate::session::SessionId,
+    session: SessionId,
     clock: Arc<dyn Clock>,
     sink: Arc<dyn EventSink>,
 }
@@ -968,6 +1014,89 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         })
     }
 
+    /// Runs one turn for the message `text` with the images `images`, under the cancellation handle `cancel` of the
+    /// turn. The submission checks run before anything else — no event, no model call, no storing, and the session is
+    /// left untouched on any refusal (`agent-sessions/vision#FR-3`, `FR-4`); then every image is stored through the
+    /// host port, the message is appended to the history with the references the port gave it, and the turn runs
+    /// like [`Self::run_turn`], which keeps its meaning (`agent-sessions/vision#FR-1`, `DEC-1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::Image`] when the submission is refused: the profile does not declare vision, the host
+    /// provided no image store, an image is empty, above the maximum image size, or its first bytes do not match its
+    /// declared media type. [`SessionError::TurnActive`] when a turn is already active for the session,
+    /// [`SessionError::TurnLock`] when the turn gate of the host fails, and [`SessionError::Store`] when the port
+    /// fails to store an image or the save at the end of the turn fails.
+    pub async fn run_turn_with_images(
+        &mut self,
+        text: &str,
+        images: Vec<ImageData>,
+        cancel: &CancelHandle,
+    ) -> SessionResult<TurnOutput> {
+        ImageData::check_submission(self.profile.vision(), self.config.image_store.is_some(), &images)?;
+        let permit = self.config.turn_lock.try_begin(self.state.id().clone()).await?;
+        let lost = permit.lost();
+        let turn = self
+            .state
+            .signals()
+            .keys()
+            .next_back()
+            .map_or(TurnId::new(1), |last| last.next());
+        let mut run = TurnRun {
+            turn,
+            cancel: TurnCancel::new(cancel, &self.config.cancel, &lost),
+            started: self.config.clock.now(),
+            overrun_sent: false,
+            steps: 0,
+            calls: 0,
+            rhai_errors: 0,
+            empty_retry: false,
+            reasoning_emitted: 0,
+            stats: Stats::default(),
+            backoff: Backoff::new(),
+        };
+        self.emitter.emit(EventKind::TurnStarted { turn });
+        let finish = match self.drive_with_images(&mut run, text, images, &|| false).await {
+            Ok(finish) => finish,
+            // A failure of the loop after `TurnStarted` finalizes the turn as it is prescribed for `run_turn`.
+            Err(error) => {
+                drop(permit);
+                self.fail_after_started(&run, turn);
+                return Err(error);
+            }
+        };
+        // The last reading of the lease-loss signal, just before the save, as in `run_turn_until`.
+        let lease_lost = lost.is_cancelled();
+        let (outcome, response) = if lease_lost {
+            (Outcome::Cancelled, String::new())
+        } else {
+            (finish.outcome, finish.response)
+        };
+        self.record_signals(&run, outcome);
+        let mut saved = Ok(());
+        if lease_lost {
+            self.emitter.emit(EventKind::TurnLeaseLost { turn });
+        } else {
+            if let Some(hook) = &self.before_save {
+                hook(&mut self.state);
+            }
+            saved = self.store.save(&self.state).await;
+        }
+        drop(permit);
+        self.emitter.emit(self.turn_stats_event(&run, turn));
+        self.emitter.emit(EventKind::TurnEnded {
+            turn,
+            outcome,
+            response: response.clone(),
+        });
+        saved?;
+        Ok(TurnOutput {
+            outcome,
+            response,
+            calls: run.calls,
+        })
+    }
+
     /// The `TurnStats` event of the turn, measured from its start to now (`agent-sessions/session#FR-22`).
     fn turn_stats_event(&self, run: &TurnRun, turn: TurnId) -> EventKind {
         let elapsed_ms = self
@@ -1014,6 +1143,32 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         if let Some(finish) = self.admit(run, text).await? {
             return Ok(finish);
         }
+        self.iterate(run, stop).await
+    }
+
+    /// The iterations of a turn whose user message carries images: the message is admitted first — every image is
+    /// stored through the host port and the message is appended with its references — then the same iterations as
+    /// [`Self::drive`] (`agent-sessions/vision#FR-1`, `DEC-1`).
+    async fn drive_with_images(
+        &mut self,
+        run: &mut TurnRun,
+        text: &str,
+        images: Vec<ImageData>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> SessionResult<Finish> {
+        if let Some(finish) = self.admit_images(run, text, images).await? {
+            return Ok(finish);
+        }
+        self.iterate(run, stop).await
+    }
+
+    /// The iterations shared by every drive: each one checks before a request, calls the model, and handles the
+    /// response, until a final response without tool call or a stop.
+    async fn iterate(
+        &mut self,
+        run: &mut TurnRun,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> SessionResult<Finish> {
         loop {
             if let Some(finish) = self.begin_iteration(run).await {
                 return Ok(finish);
@@ -1044,6 +1199,46 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         }
         self.state
             .push_message(Message::user(text), self.config.clock.now());
+        self.tokens.added(message);
+        self.drain_inbox()?;
+        Ok(None)
+    }
+
+    /// Checks the incoming message with images against the budget, compacts first when it would not fit, stores every
+    /// image through the host port, and appends the message with the references the port gave it
+    /// (`agent-sessions/vision#DEC-1`). The submission refusals ran before the turn began; a failure of the port here
+    /// is a [`SessionError::Store`].
+    async fn admit_images(
+        &mut self,
+        run: &TurnRun,
+        text: &str,
+        images: Vec<ImageData>,
+    ) -> SessionResult<Option<Finish>> {
+        let message = self.tokens.estimate(chars_of(text));
+        let system = self.tokens.estimate(context_chars(&self.context));
+        if self.config.budget.check_user_message(system, message).is_err() {
+            return Ok(Some(Finish::failed()));
+        }
+        let due = self
+            .config
+            .budget
+            .needs_compaction(self.tokens.session().saturating_add(message));
+        if due && let Some(finish) = self.compact(run).await {
+            return Ok(Some(finish));
+        }
+        // The submission check refused a missing port before the turn began; this arm keeps the function total
+        // without a panic.
+        let Some(port) = self.config.image_store.as_deref() else {
+            return Err(ImageError::StoreUnavailable.into());
+        };
+        let mut references = Vec::with_capacity(images.len());
+        for image in &images {
+            references.push(port.put_image(self.state.id(), image).await?);
+        }
+        self.state.push_message(
+            Message::user_with_images(text, references),
+            self.config.clock.now(),
+        );
         self.tokens.added(message);
         self.drain_inbox()?;
         Ok(None)
@@ -1620,6 +1815,10 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         }
     }
 }
+
+#[cfg(test)]
+#[path = "turn_image_tests.rs"]
+mod turn_image_tests;
 
 #[cfg(test)]
 mod tests {

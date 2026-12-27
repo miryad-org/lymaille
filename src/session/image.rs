@@ -67,6 +67,63 @@ impl ImageData {
     pub fn bytes(&self) -> &[u8] {
         &self.bytes
     }
+
+    /// Checks a submission of images before anything else of the turn: the model profile must declare vision, the
+    /// host must have provided the image store, and every image must not be empty, must not exceed
+    /// [`MAX_IMAGE_BYTES`], and its first bytes must match its declared media type
+    /// (`agent-sessions/vision#FR-3`, `FR-4`). The checks run in this order; on any refusal nothing is stored, no
+    /// event is emitted, and the session is left untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SessionError::Image`] wrapping [`ImageError::VisionNotDeclared`],
+    /// [`ImageError::StoreUnavailable`], [`ImageError::EmptyImage`], [`ImageError::TooLarge`] or
+    /// [`ImageError::MediaTypeMismatch`]; no error carries the bytes of an image.
+    pub(crate) fn check_submission(vision: bool, store_provided: bool, images: &[Self]) -> SessionResult<()> {
+        if !vision {
+            return Err(ImageError::VisionNotDeclared.into());
+        }
+        if !store_provided {
+            return Err(ImageError::StoreUnavailable.into());
+        }
+        for image in images {
+            image.check()?;
+        }
+        Ok(())
+    }
+
+    /// Checks one image of the submission: not empty, within the size bound, first bytes matching the declared
+    /// type.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SessionError::Image`] wrapping [`ImageError::EmptyImage`], [`ImageError::TooLarge`] or
+    /// [`ImageError::MediaTypeMismatch`].
+    fn check(&self) -> SessionResult<()> {
+        if self.bytes.is_empty() {
+            return Err(ImageError::EmptyImage.into());
+        }
+        if self.bytes.len() > MAX_IMAGE_BYTES {
+            return Err(ImageError::TooLarge.into());
+        }
+        if !matches_declared_type(self.media_type, &self.bytes) {
+            return Err(ImageError::MediaTypeMismatch.into());
+        }
+        Ok(())
+    }
+}
+
+/// Tells whether the first bytes of an image match its declared media type: the PNG signature, the JPEG start of
+/// sequence, or the RIFF and WEBP markers of a WebP container.
+fn matches_declared_type(media_type: ImageMediaType, bytes: &[u8]) -> bool {
+    match media_type {
+        ImageMediaType::Png => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        ImageMediaType::Jpeg => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        ImageMediaType::Webp => {
+            bytes.get(..4).is_some_and(|head| head == b"RIFF")
+                && bytes.get(8..12).is_some_and(|tail| tail == b"WEBP")
+        }
+    }
 }
 
 impl std::fmt::Debug for ImageData {
