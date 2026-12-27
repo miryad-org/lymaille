@@ -19,8 +19,10 @@ Must:
   identifiant d'erreur stable et distinct ; aucun ne porte d'octet. La session n'est alors pas modifiée. Aucune limite de nombre.
   Sans aucune image, `run_turn_with_images` se comporte comme `run_turn` : aucun contrôle de vision ni de port.
   La fenêtre compte des TOURS, pas des messages : un tour achevé est un message d'assistant sans appel d'outil et au texte non vide. Les images partent si
-  elles ont été soumises par le tour COURANT (références connues de la boucle), ou si EXACTEMENT UN tour achevé suit leur message (le tour d'après). Les
-  images d'un tour antérieur resté sans réponse (échec, annulation) ne sont donc jamais renvoyées : un refus du fournisseur ne bloque pas la session.
+  elles ont été soumises par le tour COURANT (références connues de la boucle), ou si EXACTEMENT UN tour achevé suit leur message (le tour d'après). Un
+  tour avec images qui se termine sans réponse (toute issue autre que `Valid`) marque leurs références `withheld` dans l'historique, avant la sauvegarde de
+  fin de tour : une référence marquée n'est plus jamais envoyée (mention `[image]`), quels que soient les tours suivants et après restauration. La
+  marque est un champ d'@ImageRef, faux par défaut et omis à l'écriture quand il est faux.
   Les messages déposés en cours de tour et les rappels de la boucle ne comptent pas. Au-delà, ou si le
   profil du tour ne voit pas, la requête porte une mention `[image]` par image à la suite du texte. La référence reste dans l'historique.
   Une relecture par le port qui échoue donne la mention `[image indisponible]` à la place de cette image, un avertissement `tracing` sans octet ni
@@ -59,6 +61,7 @@ Scenario: rien ne change sans image
   Then il est identique octet pour octet, et un message sans image ne porte aucun champ `images`
 
 Tasks:
+  [ ] #5 0.8.0 marque `withheld` (le compte de tours seul rebloquait la session au 3e tour) ; tests d'abord.
   [ ] #4 0.8.0 les images d'un tour resté sans réponse ne repartent pas ; tests d'abord.
   [ ] #3 0.8.0 corrections de validation (fenêtre en tours, admission, liste vide, tests) ; tests d'abord.
   [ ] #1 0.8.0 module et trait, `Message::User::images`, `ModelProfile::vision` ; tests d'abord.
@@ -98,3 +101,8 @@ Scenario: un appel d'outil ne chasse pas l'image
   Given un tour avec image dont la première réponse porte du texte et un appel d'outil, puis le tour suivant
   When les requêtes sont observées
   Then toutes les requêtes de ces deux tours portent les octets
+
+Scenario: la session reste débloquée
+  Given un fournisseur qui échoue sur toute requête portant une image, et de même un tour avec image annulé
+  When quatre tours en texte suivent, avec une restauration de l'état après le deuxième
+  Then aucun ne porte d'octet, tous portent `[image]`, tous s'achèvent
