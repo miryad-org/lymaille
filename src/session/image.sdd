@@ -61,11 +61,16 @@ Scenario: rien ne change sans image
   Then il est identique octet pour octet, et un message sans image ne porte aucun champ `images`
 
 Tasks:
-  [ ] #5 0.8.0 marque `withheld` (le compte de tours seul rebloquait la session au 3e tour) ; tests d'abord.
-  [ ] #4 0.8.0 les images d'un tour resté sans réponse ne repartent pas ; tests d'abord.
-  [ ] #3 0.8.0 corrections de validation (fenêtre en tours, admission, liste vide, tests) ; tests d'abord.
-  [ ] #1 0.8.0 module et trait, `Message::User::images`, `ModelProfile::vision` ; tests d'abord.
-  [ ] #2 0.8.0 tour avec images, requête au fournisseur (rig), compactage, résumé, titre, estimation ; après #1 ; tests d'abord.
+  [x] #5 0.8.0 marque `withheld` (le compte de tours seul rebloquait la session au 3e tour) ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] #4 0.8.0 les images d'un tour resté sans réponse ne repartent pas ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] #3 0.8.0 corrections de validation (fenêtre en tours, admission, liste vide, tests) ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] #1 0.8.0 module et trait, `Message::User::images`, `ModelProfile::vision` ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] #2 0.8.0 tour avec images, requête au fournisseur (rig), compactage, résumé, titre, estimation ; après #1 ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
 
 Scenario: zéro image
   Given un profil sans vision et un hôte sans port

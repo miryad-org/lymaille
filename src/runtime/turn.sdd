@@ -443,7 +443,8 @@ Scenario: l'événement d'un tool natif est borné et masqué
   Then chaque texte de l'événement (arguments compris) et `outcome.error` sont masqués et bornés par le plafond de rendu de la @Budget
 
 Tasks:
-  [ ] 0.8.0 images : voir ../session/image.sdd #2.
+  [x] 0.8.0 images : voir ../session/image.sdd #2.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.7.6 débit de décodage (../session/event.sdd, `tokens_per_second_milli`) : les quatre Scenario « TurnStats porte les mesures du tour » et « le débit … », tests d'abord.
   [x] 0.7.5 corrections de validation : `outcome` sur l'appel sans `script` ; arguments texte de l'événement natif bornés (`truncate_middle`, même plafond) ; `outcome.error` borné de même,
     script compris ; tests de masquage et de borne d'abord. Un tool INCONNU ne porte pas d'`outcome` (rien n'a été exécuté).

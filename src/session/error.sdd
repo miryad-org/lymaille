@@ -52,7 +52,8 @@ Scenario: les textes Display sont stables
   And aucun ne reprend de contenu de message ou de valeur de session
 
 Tasks:
-  [ ] 0.8.0 images : la variante ci-dessus, pour ./image.sdd #2.
+  [x] 0.8.0 images : la variante ci-dessus, pour ./image.sdd #2.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #1 Tests des textes Display, puis l'énumération.
   [x] #3 `IncompatibleFormat` porte deux @FormatVersion (enregistrée et courante) ; le Display est inchangé.
   [x] #4 La variante `SecretTooShort` (redact.sdd #4) est ajoutée ici alors que ce fichier ne figurait pas dans le périmètre de la tâche

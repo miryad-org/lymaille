@@ -68,7 +68,8 @@ Scenario: un état ancien sans titre se relit
   Then title rend None et le reste de l'état est identique
 
 Tasks:
-  [ ] 0.8.0 images : la règle ci-dessus, test d'abord.
+  [x] 0.8.0 images : la règle ci-dessus, test d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #1 Tests puis implémentation (lot S2), variante `TitleChanged` dans ./event.sdd, déclaration dans ./mod.rs et ré-export dans ../lib.rs ; vérifier dans ./state.sdd ce que l'état porte de la date de début et du contexte, et le signaler (`[?]`) s'il manque.
       Livré le 2026-11-01 (lot S2) : l'état porte `created_at` et le nom du contexte, rien ne manque ; la date est rendue `AAAA-MM-JJ` (UTC) sans dépendance de date.
   [x] Posé à l'implémentation : @SessionState::title, set_title et display_title sont déclarées dans ./state.rs (le lint `multiple_inherent_impl` interdit un second bloc `impl SessionState`) et délèguent aux fonctions de ./title.rs ; le champ `title` y est un `Option<String>` omis de la sortie quand il est absent, sans changer la version de format (champ optionnel : la mineure reste 1.0). @normalize_title est ré-exporté à la racine de la crate.
