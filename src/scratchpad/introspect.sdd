@@ -201,9 +201,8 @@ Scenario: les blancs de tête et les lignes `///` vides d'une fonction écrite e
   Then la documentation n'a ni blanc de tête ni ligne vide, et ses lignes non vides sont jointes par `\n`
 
 Tasks:
-  [ ] `find` sans correspondance complète (Scenario « les plus proches ») ; test d'abord.
-      Reste : les trois Scenario du repli (mots courts, classement, borne) ; la docstring Rhai de `find` dit que ce sont des correspondances partielles,
-      possiblement sans rapport ou vides, et ne dit plus « every word must appear » sans réserve.
+  [x] `find` sans correspondance complète (Scenario « les plus proches ») ; test d'abord.
+      Validé 2026-12-27 : validator Sonnet ; dernier écart (départage par chemin) vérifié par mutation.
   [x] #14 Revue 0.4.0, point A : les modules statiques du moteur au moment du catalogue (présentés et enregistrés par une étape d'enregistrement, par exemple `delegate`, `result`, `todo`) sont catalogués sous `Origin::Module(nom)` ; @Catalog::module_names est la seule liste de noms lue par `modules()`, `functions(nom)`, `find`, le message d'origine inconnue et les suggestions. Aucune API publique nouvelle ; `Presentation::with_module` reste `pub(crate)` (`agent-sessions#DEC-16`). Décision actée par le développeur principal. Tests : deux Scenarios de ./engine.sdd (listé et cherchable ; non listé, appelable seulement). Fixture de la recherche : `other` est enregistré après le catalogue.
       Validé le 2026-11-22 (validator : PASS ; trois retouches du développeur principal : libellés LLM « module », commentaires Scenario en français, visibilité crate documentée dans ./modules.sdd).
   [x] #13 Lot 0.4.0-B : le moteur de session n'enregistrant plus le groupe hôte (./engine.sdd #18), @Origin n'a plus de variante pour `host` côté socle (`Origin::Core("host")`) ; @Origin::Host (les fermetures de l'hôte) est inchangé ; retirer des Scenarios et des tests l'attribution au groupe hôte du socle, et vérifier par test qu'aucune fonction `host` brute (`get_env`, `file_*`, `shell_*`) ne figure au catalogue de session.

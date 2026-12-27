@@ -1230,12 +1230,12 @@ mod tests {
             })
             .and_then(|presentation| {
                 presentation.with_skill(
-                    PresentedSkill::new("kappa one", "holds kappa one only", None).expect("valid"),
+                    PresentedSkill::new("kappa zero", "holds kappa zero only", None).expect("valid"),
                 )
             })
             .and_then(|presentation| {
                 presentation.with_skill(
-                    PresentedSkill::new("kappa zero", "holds kappa zero only", None).expect("valid"),
+                    PresentedSkill::new("kappa one", "holds kappa one only", None).expect("valid"),
                 )
             })
             .expect("distinct names");
