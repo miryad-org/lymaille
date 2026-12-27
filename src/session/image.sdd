@@ -21,10 +21,13 @@ Must:
   profil du tour ne voit pas, la requête porte une mention `[image]` par image à la suite du texte. La référence reste dans l'historique.
   Une relecture par le port qui échoue donne la mention `[image indisponible]` à la place de cette image, un avertissement `tracing` sans octet ni
   identifiant d'image, et le tour continue.
-  Compactage, résumé et titre ne reçoivent que le texte et les mentions, jamais d'octet.
+  Compactage, résumé et titre ne reçoivent que le texte suivi d'une mention `[image]` par référence, jamais d'octet (../context/strategy.sdd, ../agents/summarizer.sdd, ./title.sdd).
   L'estimation de jetons compte 4 000 caractères par image réellement envoyée.
   Un sous-agent délégué et un message déposé dans l'`UserInbox` en cours de tour ne portent pas d'image.
   Aucune erreur, trace, événement ni `Debug` ne porte les octets d'une image.
+
+Depends on:
+  ./history.sdd, ./error.sdd, `serde`, `thiserror`, `tracing`.
 
 Done when:
   Les scénarios passent ; `clippy -D warnings` propre.

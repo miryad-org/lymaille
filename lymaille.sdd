@@ -70,6 +70,7 @@ Forbids:
   /spikes
 
 Tasks:
+  [ ] 0.8.0 images : `tracing` devient dépendance directe (version déjà au graphe, sans feature nouvelle), pour l'avertissement de ./src/session/image.sdd.
   [x] #20 Lot 0.4.0-C (prérequis de ./src/scratchpad/capabilities.sdd #1) : features Cargo de `agent-sessions#NFR-6` : `fs`, `shell` (existent), `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki`, chacune relais de la feature de même nom de `vynil-core`, hors de `default` ; commentaire d'en-tête de `[features]` par groupe. Test de non-régression : `cargo tree -e normal` avec les features par défaut est inchangé.
       Livré le 2026-11-21 (validator vert sur la part livrée), clos le 2026-11-22 après la décision #21 : 10 relais sur 12, `k8s` et `s3` retirées de cette version par le développeur principal. `cargo tree -e normal` par défaut strictement inchangé ; `default` inchangé.
   [x] #21 Risque à mesurer avant d'implémenter #20 : `cargo clippy --all-targets --features <f>` pour chaque feature, puis toutes ensemble, face à `cargo::multiple_crate_versions` (déjà fait échouer l'ajout de `vynil-core` en 0.9.0, voir #9) et à `deny.toml`. Un doublon que `clippy.toml` n'autorise pas, ou un avis `cargo deny`, est signalé au développeur principal (jamais contourné : `clippy.toml` et `deny.toml` ne se modifient pas sans demande explicite) ; la tâche passe `[x]` quand le développeur a tranché pour chaque feature qui échoue (autoriser le doublon, ou retirer la feature de cette version). Aucune feature n'est livrée tant que sa mesure n'est pas faite.

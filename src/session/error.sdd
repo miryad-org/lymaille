@@ -32,6 +32,7 @@ Raises:
   @SessionError::UnknownSession: aucun état sauvegardé sous l'identifiant demandé (`../runtime/restore.sdd`) ; porte l'identifiant. Texte `Display` : « no saved session `{id}` ».
 
 Must:
+  `SessionError::Image` porte `ImageError` (./image.sdd) de façon transparente : son texte et son identifiant sont ceux du refus.
   @SessionError est `#[non_exhaustive]` et dérive `thiserror::Error` ; chaque variante a un texte `Display` en anglais.
   @SessionResult est l'alias `Result<T, SessionError>`.
   Aucun texte d'erreur ne reprend le contenu d'un message ou d'une valeur de session : seulement des identifiants et des
@@ -51,6 +52,7 @@ Scenario: les textes Display sont stables
   And aucun ne reprend de contenu de message ou de valeur de session
 
 Tasks:
+  [ ] 0.8.0 images : la variante ci-dessus, pour ./image.sdd #2.
   [x] #1 Tests des textes Display, puis l'énumération.
   [x] #3 `IncompatibleFormat` porte deux @FormatVersion (enregistrée et courante) ; le Display est inchangé.
   [x] #4 La variante `SecretTooShort` (redact.sdd #4) est ajoutée ici alors que ce fichier ne figurait pas dans le périmètre de la tâche

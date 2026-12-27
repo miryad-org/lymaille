@@ -35,6 +35,7 @@ Raises:
   @ContextError::EmptySummary: résumé vide ou blanc.
 
 Must:
+  Un message de l'utilisateur qui porte des images est rendu par son texte suivi d'une mention `[image]` par référence (./../session/image.sdd).
   @Summarizer et @CompactionStrategy sont des traits asynchrones à futurs `Send`, `Send + Sync`, utilisables par l'hôte : le crate fournit @DefaultStrategy, pas de résumeur concret.
   @DefaultStrategy envoie au résumeur la session intégrale, sans élagage ni extrait conservé ; le texte de transcription contient chaque message dans l'ordre, avec son rôle, les appels d'outil de l'assistant (nom et arguments), le nom de l'outil de chaque résultat, et le raisonnement rejoué selon le @ReplayMode donné à la construction.
   Dans la transcription, le contenu d'un message est rendu sur une ou plusieurs lignes sans ambiguïté : chaque message commence par une ligne `role: ` (`system: `, `user: `, `assistant: `, `tool <nom>: `, `boundary: `), les appels d'outil d'un message de l'assistant suivent ce message sur des lignes `assistant tool call <nom>: <arguments JSON compact>`, et le contenu multiligne reste lisible (aucun échappement exigé).
@@ -108,6 +109,7 @@ Scenario: la surcharge remplace le défaut, une surcharge vide non
   Then il rend `custom` pour la première, et @DEFAULT_SUMMARY_PROMPT pour les trois autres
 
 Tasks:
+  [ ] 0.8.0 images : la règle ci-dessus, test d'abord.
   [x] #P6 Message `Discarded` (../session/history.sdd) : la stratégie par défaut ne le rend pas dans le texte donné au résumeur (ni ligne, ni raisonnement), les messages qui l'entourent gardent leur ordre (lot 0.2-A1, `agent-sessions/session#FR-16`). Un test.
       Validé le 2026-11-04 (validator, mutants sans survivant).
   [x] #1 Tests (résumeur simulé) puis implémentation.
