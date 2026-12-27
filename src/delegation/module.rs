@@ -59,7 +59,9 @@ struct Delegate<L> {
 /// Builds the Rhai module `delegate` of the main agent.
 ///
 /// `agents()` lists the sub-agents the definition authorises; `start`, `status`, `wait` and `cancel` act on the registry,
-/// and `capacity` reads the limiter at each call. The proof `main` is consumed: it is what lets a work session delegate.
+/// and `capacity` reads the limiter at each call. `start` takes an optional target where the sub-agent works; the target
+/// is defined by the host, which authorises it through its launcher. The proof `main` is consumed: it is what lets a work
+/// session delegate.
 #[must_use]
 pub fn delegate_module<L: SubagentLauncher>(
     main: MainAgent,
@@ -88,7 +90,17 @@ pub fn delegate_module<L: SubagentLauncher>(
     let _start = module.set_native_fn(
         "start",
         move |name: ImmutableString, task: ImmutableString| -> Result<String, Box<EvalAltResult>> {
-            start.start(name.as_str(), task.as_str())
+            start.start(name.as_str(), task.as_str(), None)
+        },
+    );
+    let start_on_target = Arc::clone(&shared);
+    let _start_on_target = module.set_native_fn(
+        "start",
+        move |name: ImmutableString,
+              task: ImmutableString,
+              target: ImmutableString|
+              -> Result<String, Box<EvalAltResult>> {
+            start_on_target.start(name.as_str(), task.as_str(), Some(target.as_str()))
         },
     );
     let status = Arc::clone(&shared);
@@ -114,16 +126,18 @@ pub fn delegate_module<L: SubagentLauncher>(
 }
 
 impl<L: SubagentLauncher> Delegate<L> {
-    /// Starts a run of an allowed sub-agent, under the cancellation of the main session. The name is checked against the
-    /// definition before the registry is asked, so a refused name never creates a run.
-    fn start(&self, name: &str, task: &str) -> Result<String, Box<EvalAltResult>> {
+    /// Starts a run of an allowed sub-agent, on the designated target when one is given, under the cancellation of the
+    /// main session. The name is checked against the definition before the registry is asked, so a refused name never
+    /// creates a run. The target is defined by the host: the launcher authorises it, and the registry refuses it before
+    /// anything is registered when the launcher does not.
+    fn start(&self, name: &str, task: &str, target: Option<&str>) -> Result<String, Box<EvalAltResult>> {
         require_runtime()?;
         if !self.allowed.iter().any(|allowed| allowed == name) {
             return Err(Box::new(refused(&DelegationError::UnknownSubagent {
                 name: name.to_owned(),
             })));
         }
-        let handle = bridge(async { self.registry.start(name, task, &self.cancel) })?;
+        let handle = bridge(async { self.registry.start(name, task, &self.cancel, target) })?;
         Ok(handle.run().as_str().to_owned())
     }
 
@@ -1332,6 +1346,106 @@ mod tests {
         assert!(
             !shown.contains("secret_key") && !shown.contains("tok-e2e-7f"),
             "neither the key nor the value of the submission reaches the model: {shown}"
+        );
+    }
+
+    // --- target of a run (FR-19) ----------------------------------------------------------------------------------
+
+    /// Launcher double that authorizes the targets of its allowed list and keeps the target of each request.
+    struct Targeting {
+        release: Arc<Notify>,
+        launches: AtomicUsize,
+        allowed: Vec<String>,
+        targets: Mutex<Vec<Option<String>>>,
+    }
+
+    impl Targeting {
+        fn new(allowed: &[&str]) -> Self {
+            Self {
+                release: Arc::new(Notify::new()),
+                launches: AtomicUsize::new(0),
+                allowed: allowed.iter().map(|name| (*name).to_owned()).collect(),
+                targets: Mutex::new(Vec::new()),
+            }
+        }
+
+        /// Lets the run answer. A release given before the launch is kept.
+        fn release(&self) {
+            self.release.notify_one();
+        }
+
+        fn targets(&self) -> Vec<Option<String>> {
+            lock(&self.targets).clone()
+        }
+    }
+
+    impl SubagentLauncher for Targeting {
+        fn launch(
+            &self,
+            request: LaunchRequest,
+        ) -> impl Future<Output = DelegationResult<SubagentOutcome>> + Send {
+            let _before = self.launches.fetch_add(1, Ordering::SeqCst);
+            lock(&self.targets).push(request.target().map(str::to_owned));
+            let release = Arc::clone(&self.release);
+            async move {
+                tokio::select! {
+                    () = release.notified() => {
+                        let _submission = request.collector().submit(json!({"answer": "ok"}))?;
+                        request.collector().outcome()?.ok_or(DelegationError::Launch)
+                    }
+                    () = request.cancel().cancelled() => Err(DelegationError::Launch),
+                }
+            }
+        }
+
+        fn authorize_target(&self, _subagent: &str, target: &str) -> DelegationResult<()> {
+            self.allowed
+                .iter()
+                .any(|allowed| allowed == target)
+                .then_some(())
+                .ok_or(DelegationError::Launch)
+        }
+    }
+
+    // Scenario: déléguer sur une cible
+    #[tokio::test(flavor = "multi_thread")]
+    async fn delegating_on_an_authorized_target() {
+        let launcher = Arc::new(Targeting::new(&["dev"]));
+        let registry = Arc::new(registry_over(Arc::clone(&launcher), &["reviewer"]));
+        let counter = Arc::new(LocalCounter::new());
+        let engine = delegate_engine(main_agent(&["reviewer"]), &registry, limiter_over(&counter, 8));
+        let id = engine
+            .eval::<String>(r#"delegate::start("reviewer", "task", "dev")"#)
+            .expect("the run starts on the authorized target");
+        let message = error_text(engine.eval::<Dynamic>(r#"delegate::start("reviewer", "task", "prod")"#));
+        assert!(
+            !message.contains("prod"),
+            "the refusal does not carry the target: {message}"
+        );
+        assert!(
+            !message.contains("task"),
+            "the refusal does not carry the task: {message}"
+        );
+        assert_eq!(
+            registry.run_counter().expect("the counter is read"),
+            1,
+            "the refused call takes no number: only the run on dev exists"
+        );
+        launcher.release();
+        let run = RunId::new(id).expect("a non-empty identifier");
+        let outcome = tokio::time::timeout(Duration::from_secs(5), registry.wait(&run))
+            .await
+            .expect("the run ends within five seconds")
+            .expect("the run is known");
+        assert_eq!(
+            outcome.status(),
+            SubagentStatus::Valid,
+            "the run on the target goes to its end"
+        );
+        assert_eq!(
+            launcher.targets(),
+            vec![Some("dev".to_owned())],
+            "the launch request carries the target"
         );
     }
 }

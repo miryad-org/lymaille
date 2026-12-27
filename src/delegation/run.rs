@@ -73,10 +73,25 @@ pub trait SubagentLauncher: Send + Sync + 'static {
         &self,
         request: LaunchRequest,
     ) -> impl Future<Output = DelegationResult<SubagentOutcome>> + Send;
+
+    /// Whether the host allows `subagent` to work on `target` (`agent-sessions/delegation#FR-19`). The registry asks
+    /// before it registers a run on a designated target. The default refuses every target, so a host that says
+    /// nothing delegates without one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DelegationError::Launch`] by default. The refusal carries no content: the target never appears in
+    /// an error message.
+    fn authorize_target(&self, _subagent: &str, _target: &str) -> DelegationResult<()> {
+        Err(DelegationError::Launch)
+    }
 }
 
 /// What the host needs to run one sub-agent: its name, its task, its run, its session, the cancellation of the run and
 /// the collector of its result.
+///
+/// A run may carry the target the sub-agent works on, when the main agent designated one
+/// (`agent-sessions/delegation#FR-19`).
 ///
 /// The task is the input of the run: it never goes into an event, an error or a notice, and `Debug` leaves it out.
 #[non_exhaustive]
@@ -88,6 +103,7 @@ pub struct LaunchRequest {
     resumed: bool,
     cancel: CancelHandle,
     collector: Arc<ResultCollector>,
+    target: Option<String>,
 }
 
 impl LaunchRequest {
@@ -132,6 +148,16 @@ impl LaunchRequest {
     pub const fn collector(&self) -> &Arc<ResultCollector> {
         &self.collector
     }
+
+    /// Target where the sub-agent works, when the main agent designated one (`agent-sessions/delegation#FR-19`).
+    /// `None` for a run started without a target.
+    #[must_use]
+    pub const fn target(&self) -> Option<&str> {
+        match &self.target {
+            Some(target) => Some(target.as_str()),
+            None => None,
+        }
+    }
 }
 
 impl fmt::Debug for LaunchRequest {
@@ -161,22 +187,39 @@ impl RunHandle {
 
 /// What the main session persists about a run that is not concluded: the run, its sub-agent and the session of the
 /// sub-agent, which a restore needs to report the interruption.
+///
+/// A record may also carry the target the run works on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct RunRecord {
     run: RunId,
     subagent: String,
     session: SessionId,
+    /// Target where the run works, when the main agent designated one (`agent-sessions/delegation#FR-19`). Absent
+    /// when read from a record of an earlier version, and omitted when written when there is none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    target: Option<String>,
 }
 
 impl RunRecord {
-    /// Builds a record of `run`, run by `subagent` in `session`.
+    /// Builds a record of `run`, run by `subagent` in `session`, without a target.
     #[must_use]
     pub const fn new(run: RunId, subagent: String, session: SessionId) -> Self {
         Self {
             run,
             subagent,
             session,
+            target: None,
+        }
+    }
+
+    /// Builds a record of `run`, run by `subagent` in `session`, on `target`.
+    const fn with_target(run: RunId, subagent: String, session: SessionId, target: Option<String>) -> Self {
+        Self {
+            run,
+            subagent,
+            session,
+            target,
         }
     }
 
@@ -196,6 +239,16 @@ impl RunRecord {
     #[must_use]
     pub const fn session(&self) -> &SessionId {
         &self.session
+    }
+
+    /// Target where the run works, when the main agent designated one. `None` for a record written without one, or
+    /// read from a record of an earlier version.
+    #[must_use]
+    pub const fn target(&self) -> Option<&str> {
+        match &self.target {
+            Some(target) => Some(target.as_str()),
+            None => None,
+        }
     }
 }
 
@@ -286,6 +339,8 @@ struct Entry {
     done: watch::Sender<bool>,
     /// The outcomes reported in place of the raw ones of the collector.
     normalized: Normalized,
+    /// Target where the run works, when the main agent designated one.
+    target: Option<String>,
 }
 
 /// Runs of the registry, by identifier, the restored runs whose session is not resumed yet, and the counter that numbers
@@ -301,6 +356,16 @@ struct Table {
 /// The allowed list of the registry: the name of each sub-agent mapped to its result schema and its number of
 /// corrections. The keys are the list of allowed names.
 type Declared = BTreeMap<String, (Value, u32)>;
+
+/// What a run starts as, the two ways [`RunRegistry::start`] and [`RunRegistry::resume`] give to
+/// [`RunRegistry::launch_run`]: a fresh run, on the target the main agent designated if any, or a resume of the saved
+/// session, which then takes the target of the record it restores.
+enum Start {
+    /// A fresh run, on its designated target when the main agent gave one.
+    Fresh(Option<String>),
+    /// A resume of the saved session; the run takes the target of the record it restores.
+    Resume(SessionId),
+}
 
 /// Registry of the runs of the sub-agents of one main session.
 pub struct RunRegistry<L> {
@@ -353,20 +418,28 @@ impl<L: SubagentLauncher> RunRegistry<L> {
         })
     }
 
-    /// Starts a run of `subagent` on `task`, under a child of `cancel`, and returns its handle at once; the run goes on in a
-    /// detached task.
+    /// Starts a run of `subagent` on `task`, on the designated `target` when one is given, under a child of
+    /// `cancel`, and returns its handle at once; the run goes on in a detached task. The target is defined by the
+    /// host: it is authorized before anything is registered, and a refusal leaves no run behind.
     ///
     /// # Errors
     ///
-    /// Returns [`DelegationError::UnknownSubagent`] when `subagent` is not allowed, in which case no run is created, and
-    /// [`DelegationError::Poisoned`] when the lock of the registry is poisoned.
-    pub fn start(&self, subagent: &str, task: &str, cancel: &CancelHandle) -> DelegationResult<RunHandle> {
-        self.launch_run(subagent, task, cancel, None)
+    /// Returns [`DelegationError::UnknownSubagent`] when `subagent` is not allowed, [`DelegationError::Launch`]
+    /// when `target` is empty, blank, or not authorized by the launcher, and [`DelegationError::Poisoned`] when the
+    /// lock of the registry is poisoned; every refusal leaves no run created.
+    pub fn start(
+        &self,
+        subagent: &str,
+        task: &str,
+        cancel: &CancelHandle,
+        target: Option<&str>,
+    ) -> DelegationResult<RunHandle> {
+        self.launch_run(subagent, task, cancel, Start::Fresh(target.map(str::to_owned)))
     }
 
     /// Starts a run of `subagent` on `task` that resumes the saved `session` of an interrupted run, under a child of
-    /// `cancel`. The restored run is consumed: it is no longer listed by [`RunRegistry::records`], and its session cannot
-    /// be resumed again.
+    /// `cancel`. The run takes the target carried by the restored record, when it has one. The restored run is consumed:
+    /// it is no longer listed by [`RunRegistry::records`], and its session cannot be resumed again.
     ///
     /// # Errors
     ///
@@ -385,16 +458,17 @@ impl<L: SubagentLauncher> RunRegistry<L> {
                 name: subagent.to_owned(),
             });
         }
-        self.launch_run(subagent, task, cancel, Some(session.clone()))
+        self.launch_run(subagent, task, cancel, Start::Resume(session.clone()))
     }
 
-    /// Registers a run and spawns it. `resume` is the saved session to resume, if any.
+    /// Registers a run and spawns it. `start` tells a fresh run (its designated target, if any) from a resume of the
+    /// saved session, which then takes the target of the record it restores.
     fn launch_run(
         &self,
         subagent: &str,
         task: &str,
         cancel: &CancelHandle,
-        resume: Option<SessionId>,
+        start: Start,
     ) -> DelegationResult<RunHandle> {
         // Read under the lock of the declared list, then released: the lock of the table is taken alone, never with it.
         let (schema, corrections) = {
@@ -410,6 +484,12 @@ impl<L: SubagentLauncher> RunRegistry<L> {
         };
         // Checked before anything is registered: the spawn below needs the runtime, and a refusal must leave no entry behind.
         let _runtime = Handle::try_current().map_err(|_absent| DelegationError::NoRuntime)?;
+        let (resume, designated) = match start {
+            Start::Fresh(target) => (None, target),
+            Start::Resume(session) => (Some(session), None),
+        };
+        // The target is authorized before anything is registered: a refusal leaves no run behind.
+        let authorized = authorized_target(&*self.launcher, subagent, designated.as_deref())?;
         let collector = Arc::new(ResultCollector::new(subagent, &schema, corrections)?);
         let child = cancel.child();
         let resumed = resume.is_some();
@@ -424,6 +504,16 @@ impl<L: SubagentLauncher> RunRegistry<L> {
                 let session = session_of(&self.reporter.parent, &run)?;
                 (run, session, None)
             };
+            // A resumed run takes the target of the record it restores; a fresh run takes the authorized one.
+            let entry_target = taken.as_ref().map_or_else(
+                || authorized,
+                |taken| {
+                    table
+                        .entries
+                        .get(taken)
+                        .and_then(|restored| restored.target.clone())
+                },
+            );
             let entry = Arc::new(Entry {
                 run: run.clone(),
                 subagent: subagent.to_owned(),
@@ -433,6 +523,7 @@ impl<L: SubagentLauncher> RunRegistry<L> {
                 collector: Arc::clone(&collector),
                 cancel: child.clone(),
                 done: watch::channel(false).0,
+                target: entry_target,
             });
             if let Some(taken) = taken {
                 let _was_pending = table.pending.remove(&taken);
@@ -448,6 +539,7 @@ impl<L: SubagentLauncher> RunRegistry<L> {
             resumed,
             cancel: child,
             collector,
+            target: entry.target.clone(),
         };
         let handle = RunHandle {
             run: entry.run.clone(),
@@ -515,10 +607,11 @@ impl<L: SubagentLauncher> RunRegistry<L> {
                 outcome_of(entry).is_none()
             };
             if listed {
-                records.push(RunRecord::new(
+                records.push(RunRecord::with_target(
                     entry.run.clone(),
                     entry.subagent.clone(),
                     entry.session.clone(),
+                    entry.target.clone(),
                 ));
             }
         }
@@ -570,6 +663,7 @@ impl<L: SubagentLauncher> RunRegistry<L> {
                 collector: Arc::new(collector),
                 cancel: CancelHandle::new(),
                 done: watch::channel(true).0,
+                target: record.target().map(str::to_owned),
             }));
         }
         for entry in &restored {
@@ -658,6 +752,23 @@ impl<L: SubagentLauncher> RunRegistry<L> {
         self.declared
             .lock()
             .map_err(|_poisoned| DelegationError::Poisoned)
+    }
+}
+
+/// The target a fresh run works on, authorized by the launcher (`agent-sessions/delegation#FR-19`): an empty or blank
+/// target is refused, and so is any target the launcher does not authorize. The refusal carries no content: the target
+/// never appears in the error.
+fn authorized_target<L: SubagentLauncher>(
+    launcher: &L,
+    subagent: &str,
+    target: Option<&str>,
+) -> DelegationResult<Option<String>> {
+    match target {
+        None => Ok(None),
+        Some(target) if target.trim().is_empty() => Err(DelegationError::Launch),
+        Some(target) => launcher
+            .authorize_target(subagent, target)
+            .map(|()| Some(target.to_owned())),
     }
 }
 
@@ -933,8 +1044,8 @@ mod tests {
     use crate::clock::{ManualClock, Timestamp};
     use crate::context::{Budget, ContextResult, DefaultStrategy, Digest, ReplayMode, Summarizer};
     use crate::delegation::{
-        DEFAULT_CORRECTIONS, DelegationError, EventHub, ResultCollector, SubagentOutcome, SubagentStatus,
-        Submission, result_module,
+        DEFAULT_CORRECTIONS, DelegationError, DelegationResult, EventHub, ResultCollector, SubagentOutcome,
+        SubagentStatus, Submission, result_module,
     };
     use crate::runtime::{RHAI_PAD_TOOL, TurnConfig, TurnRunner};
     use crate::scratchpad::{Presentation, Scratchpad, ScratchpadEngine, ScratchpadLimits};
@@ -1097,7 +1208,7 @@ mod tests {
     }
 
     /// Waits for a run at most five seconds: a registry that never concludes a run fails the test instead of hanging it.
-    async fn bounded_wait(registry: &RunRegistry<Scripted>, run: &RunId) -> SubagentOutcome {
+    async fn bounded_wait<L: SubagentLauncher>(registry: &RunRegistry<L>, run: &RunId) -> SubagentOutcome {
         tokio::time::timeout(Duration::from_secs(5), registry.wait(run))
             .await
             .expect("the run is concluded within five seconds")
@@ -1243,7 +1354,7 @@ mod tests {
         let cancel = CancelHandle::new();
         let handle = rig
             .registry
-            .start("answering", "task", &cancel)
+            .start("answering", "task", &cancel, None)
             .expect("a declared sub-agent starts");
         assert_eq!(
             rig.registry.status(handle.run()).expect("the run is known"),
@@ -1281,7 +1392,7 @@ mod tests {
     #[tokio::test]
     async fn start_refuses_a_subagent_outside_the_declared_list() {
         let rig = rig(&["extractor"]);
-        let refused = rig.registry.start("reviewer", "task", &CancelHandle::new());
+        let refused = rig.registry.start("reviewer", "task", &CancelHandle::new(), None);
         let error = refused.err();
         assert!(
             matches!(&error, Some(DelegationError::UnknownSubagent { name }) if name == "reviewer"),
@@ -1307,7 +1418,7 @@ mod tests {
         let rig = rig(&["answering"]);
         let handle = rig
             .registry
-            .start("answering", "task", &CancelHandle::new())
+            .start("answering", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         rig.launcher.release();
         let outcome = bounded_wait(&rig.registry, handle.run()).await;
@@ -1329,7 +1440,7 @@ mod tests {
         let rig = rig(&["refusing"]);
         let handle = rig
             .registry
-            .start("refusing", "task", &CancelHandle::new())
+            .start("refusing", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         let outcome = bounded_wait(&rig.registry, handle.run()).await;
         assert_eq!(
@@ -1355,7 +1466,7 @@ mod tests {
         let rig = rig(&["answering"]);
         let handle = rig
             .registry
-            .start("answering", "task", &CancelHandle::new())
+            .start("answering", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         let Rig {
             registry,
@@ -1387,11 +1498,11 @@ mod tests {
         let caller = CancelHandle::new();
         let first = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let second = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         caller.cancel();
         for handle in [&first, &second] {
@@ -1410,11 +1521,11 @@ mod tests {
         let rig = rig(&["awaiting", "answering"]);
         let cancelled = rig
             .registry
-            .start("awaiting", "task", &CancelHandle::new())
+            .start("awaiting", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         let running = rig
             .registry
-            .start("answering", "task", &CancelHandle::new())
+            .start("answering", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         rig.registry.cancel(cancelled.run()).expect("the run is known");
         let outcome = bounded_wait(&rig.registry, cancelled.run()).await;
@@ -1449,16 +1560,16 @@ mod tests {
         let caller = CancelHandle::new();
         let cancelled = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         caller.cancel();
         let failed = rig
             .registry
-            .start("refusing", "task", &CancelHandle::new())
+            .start("refusing", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         let valid = rig
             .registry
-            .start("answering", "task", &CancelHandle::new())
+            .start("answering", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         rig.launcher.release();
         for handle in [&cancelled, &failed, &valid] {
@@ -1509,14 +1620,14 @@ mod tests {
         let rig = rig(&["answering", "awaiting"]);
         let done = rig
             .registry
-            .start("answering", "task", &CancelHandle::new())
+            .start("answering", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         rig.launcher.release();
         let _finished = bounded_wait(&rig.registry, done.run()).await;
         let caller = CancelHandle::new();
         let running = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let records = rig.registry.records().expect("records");
         let runs: Vec<RunId> = records.iter().map(|record| record.run().clone()).collect();
@@ -1536,7 +1647,7 @@ mod tests {
         let caller = CancelHandle::new();
         let handle = first
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let records = first.registry.records().expect("records");
         let [record] = records.as_slice() else {
@@ -1594,7 +1705,7 @@ mod tests {
         let caller = CancelHandle::new();
         let _started = first
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let records = first.registry.records().expect("records");
         let sub_session = records
@@ -1720,7 +1831,7 @@ mod tests {
         let caller = CancelHandle::new();
         let handle = rig
             .registry
-            .start("answering", "task", &caller)
+            .start("answering", "task", &caller, None)
             .expect("a declared sub-agent starts");
         assert_ne!(
             handle.run().as_str(),
@@ -1759,7 +1870,7 @@ mod tests {
         let rig = rig(&["answering"]);
         let handle = rig
             .registry
-            .start("answering", TASK_SECRET, &CancelHandle::new())
+            .start("answering", TASK_SECRET, &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         rig.launcher.release();
         let outcome = bounded_wait(&rig.registry, handle.run()).await;
@@ -1786,7 +1897,7 @@ mod tests {
         let rig = rig(&["reporting-cancel"]);
         let handle = rig
             .registry
-            .start("reporting-cancel", "task", &CancelHandle::new())
+            .start("reporting-cancel", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         let outcome = bounded_wait(&rig.registry, handle.run()).await;
         assert_eq!(
@@ -1808,7 +1919,7 @@ mod tests {
         let rig = rig(&["reporting-stray"]);
         let handle = rig
             .registry
-            .start("reporting-stray", "task", &CancelHandle::new())
+            .start("reporting-stray", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         let outcome = bounded_wait(&rig.registry, handle.run()).await;
         assert_eq!(
@@ -1834,7 +1945,7 @@ mod tests {
         let rig = rig(&["panicking"]);
         let handle = rig
             .registry
-            .start("panicking", "task", &CancelHandle::new())
+            .start("panicking", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         let outcome = bounded_wait(&rig.registry, handle.run()).await;
         assert_eq!(
@@ -1883,7 +1994,7 @@ mod tests {
         let caller = CancelHandle::new();
         let live = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let refused = rig.registry.restore(vec![sample_record(
             live.run().as_str(),
@@ -1922,7 +2033,7 @@ mod tests {
         let caller = CancelHandle::new();
         let handle = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         settle_until(|| rig.launcher.requests().len() == 1).await;
         assert_eq!(
@@ -1949,10 +2060,10 @@ mod tests {
             registry_for("main-b", &["awaiting"], Arc::clone(&sink), Arc::clone(&hub));
         let caller = CancelHandle::new();
         let one = first
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let other = second
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         settle_until(|| first_launcher.requests().len() == 1 && second_launcher.requests().len() == 1).await;
         let first_session = first_launcher.requests();
@@ -1981,7 +2092,7 @@ mod tests {
         let caller = CancelHandle::new();
         let handle = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         assert_eq!(
             handle.run().as_str(),
@@ -1999,11 +2110,11 @@ mod tests {
         let caller = CancelHandle::new();
         let first = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let second = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         caller.cancel();
         let _one = bounded_wait(&rig.registry, first.run()).await;
@@ -2026,7 +2137,7 @@ mod tests {
         let fresh = CancelHandle::new();
         let handle = restarted
             .registry
-            .start("awaiting", "task", &fresh)
+            .start("awaiting", "task", &fresh, None)
             .expect("a declared sub-agent starts");
         assert_eq!(
             handle.run().as_str(),
@@ -2065,7 +2176,7 @@ mod tests {
         let caller = CancelHandle::new();
         let handle = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         assert_eq!(
             handle.run().as_str(),
@@ -2122,7 +2233,7 @@ mod tests {
         let rig = rig(&["interrupting"]);
         let handle = rig
             .registry
-            .start("interrupting", "task", &CancelHandle::new())
+            .start("interrupting", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         let outcome = bounded_wait(&rig.registry, handle.run()).await;
         assert_eq!(
@@ -2149,7 +2260,7 @@ mod tests {
         let rig = rig(&["cancelling-with-session"]);
         let handle = rig
             .registry
-            .start("cancelling-with-session", "task", &CancelHandle::new())
+            .start("cancelling-with-session", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         let outcome = bounded_wait(&rig.registry, handle.run()).await;
         assert_eq!(outcome.status(), SubagentStatus::Cancelled, "the status is kept");
@@ -2165,14 +2276,14 @@ mod tests {
         let rig = rig(&["answering", "awaiting"]);
         let done = rig
             .registry
-            .start("answering", "task", &CancelHandle::new())
+            .start("answering", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         rig.launcher.release();
         let _finished = bounded_wait(&rig.registry, done.run()).await;
         let caller = CancelHandle::new();
         let running = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let records = rig.registry.records().expect("records");
         let second_sink = Arc::new(RecordingSink::new());
@@ -2234,7 +2345,7 @@ mod tests {
         )
         .expect("the answer schema compiles");
         let handle = registry
-            .start("answering", "task", &CancelHandle::new())
+            .start("answering", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         launcher.release();
         let _finished = bounded_wait(&registry, handle.run()).await;
@@ -2257,7 +2368,7 @@ mod tests {
         let caller = CancelHandle::new();
         let handle = rig
             .registry
-            .start("awaiting", TASK_SECRET, &caller)
+            .start("awaiting", TASK_SECRET, &caller, None)
             .expect("a declared sub-agent starts");
         settle_until(|| !rig.launcher.debugs().is_empty()).await;
         let debugs = rig.launcher.debugs();
@@ -2280,7 +2391,7 @@ mod tests {
         let caller = CancelHandle::new();
         let handle = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         rig.registry.cancel(handle.run()).expect("the run is known");
         let _stopped = bounded_wait(&rig.registry, handle.run()).await;
@@ -2311,12 +2422,12 @@ mod tests {
         let rig = rig(&["refusing", "awaiting"]);
         let failed = rig
             .registry
-            .start("refusing", TASK_SECRET, &CancelHandle::new())
+            .start("refusing", TASK_SECRET, &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         let caller = CancelHandle::new();
         let cancelled = rig
             .registry
-            .start("awaiting", TASK_SECRET, &caller)
+            .start("awaiting", TASK_SECRET, &caller, None)
             .expect("a declared sub-agent starts");
         caller.cancel();
         let _failed = bounded_wait(&rig.registry, failed.run()).await;
@@ -2353,7 +2464,7 @@ mod tests {
         let rig = rig(&["interrupting-linger"]);
         let handle = rig
             .registry
-            .start("interrupting-linger", "task", &CancelHandle::new())
+            .start("interrupting-linger", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         let run = handle.run().clone();
         settle_until(|| matches!(rig.registry.status(&run), Ok(RunProgress::Ended(_)))).await;
@@ -2407,7 +2518,7 @@ mod tests {
         let handle = {
             let _entered = runtime.enter();
             rig.registry
-                .start("answering", "task", &CancelHandle::new())
+                .start("answering", "task", &CancelHandle::new(), None)
                 .expect("a declared sub-agent starts")
         };
         // Stopping the runtime drops the task of the run before its first poll.
@@ -2442,7 +2553,9 @@ mod tests {
     #[test]
     fn start_without_a_runtime_is_refused_and_registers_nothing() {
         let rig = rig(&["answering"]);
-        let refused = rig.registry.start("answering", "task", &CancelHandle::new());
+        let refused = rig
+            .registry
+            .start("answering", "task", &CancelHandle::new(), None);
         assert!(
             matches!(refused, Err(DelegationError::NoRuntime)),
             "a start without runtime is refused as NoRuntime"
@@ -2459,7 +2572,7 @@ mod tests {
         let handle = {
             let _entered = runtime.enter();
             rig.registry
-                .start("answering", "task", &CancelHandle::new())
+                .start("answering", "task", &CancelHandle::new(), None)
                 .expect("a declared sub-agent starts once a runtime is entered")
         };
         assert_eq!(
@@ -2537,7 +2650,7 @@ mod tests {
         let rig = rig(&["answering"]);
         let handle = rig
             .registry
-            .start("answering", "task", &CancelHandle::new())
+            .start("answering", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         rig.launcher.release();
         let _finished = bounded_wait(&rig.registry, handle.run()).await;
@@ -2558,7 +2671,7 @@ mod tests {
         let caller = CancelHandle::new();
         let started = rig
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let session = SessionId::new("main-session-run-1").expect("a non-empty identifier");
         let refused = rig
@@ -2579,7 +2692,7 @@ mod tests {
         let caller = CancelHandle::new();
         let started = first
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let saved = first.registry.records().expect("records");
         caller.cancel();
@@ -2603,7 +2716,7 @@ mod tests {
         let caller = CancelHandle::new();
         let started = first
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let saved = first.registry.records().expect("records");
         let session = saved
@@ -2642,7 +2755,7 @@ mod tests {
         let caller = CancelHandle::new();
         let started = first
             .registry
-            .start("awaiting", "task", &caller)
+            .start("awaiting", "task", &caller, None)
             .expect("a declared sub-agent starts");
         let saved = first.registry.records().expect("records");
         let session = saved
@@ -2721,7 +2834,9 @@ mod tests {
                 "answering",
                 "session-max",
             )]);
-            let started = rig.registry.start("answering", "task", &CancelHandle::new());
+            let started = rig
+                .registry
+                .start("answering", "task", &CancelHandle::new(), None);
             let refused = matches!(&started, Err(DelegationError::DuplicateRun { .. }));
             let _sent = sender.send((restored.is_ok(), refused));
         }));
@@ -3266,14 +3381,14 @@ mod tests {
         let rig = rig(&["answering"]);
         let done = rig
             .registry
-            .start("answering", "task", &CancelHandle::new())
+            .start("answering", "task", &CancelHandle::new(), None)
             .expect("a declared sub-agent starts");
         rig.launcher.release();
         settle_until(|| matches!(rig.registry.status(done.run()), Ok(RunProgress::Ended(_)))).await;
         let caller = CancelHandle::new();
         let running = rig
             .registry
-            .start("answering", "task", &caller)
+            .start("answering", "task", &caller, None)
             .expect("a declared sub-agent starts");
         rig.registry
             .set_subagents(declared(&["reviewer"]))
@@ -3309,14 +3424,16 @@ mod tests {
             2,
             "the replacement does not touch the counter"
         );
-        let refused = rig.registry.start("answering", "task", &CancelHandle::new());
+        let refused = rig
+            .registry
+            .start("answering", "task", &CancelHandle::new(), None);
         assert!(
             matches!(&refused, Err(DelegationError::UnknownSubagent { name }) if name == "answering"),
             "a sub-agent absent from the new list is refused by start"
         );
         let third = rig
             .registry
-            .start("reviewer", "task", &caller)
+            .start("reviewer", "task", &caller, None)
             .expect("a sub-agent of the new list starts");
         assert_eq!(
             third.run().as_str(),
@@ -3346,7 +3463,7 @@ mod tests {
             matches!(&refused, Err(DelegationError::InvalidSchema { subagent, .. }) if subagent == "broken"),
             "a list with a schema that does not compile is refused, naming the sub-agent"
         );
-        let only_new = rig.registry.start("reviewer", "task", &CancelHandle::new());
+        let only_new = rig.registry.start("reviewer", "task", &CancelHandle::new(), None);
         assert!(
             matches!(&only_new, Err(DelegationError::UnknownSubagent { name }) if name == "reviewer"),
             "the refused list does not replace the allowed one: reviewer is not allowed"
@@ -3354,7 +3471,7 @@ mod tests {
         let caller = CancelHandle::new();
         let handle = rig
             .registry
-            .start("answering", "task", &caller)
+            .start("answering", "task", &caller, None)
             .expect("the old list is still in force");
         assert_eq!(
             handle.run().as_str(),
@@ -3376,7 +3493,8 @@ mod tests {
         let session = SessionId::new("nope").expect("a non-empty text makes a session identifier");
         assert!(
             matches!(
-                rig.registry.start("answering", "task", &CancelHandle::new()),
+                rig.registry
+                    .start("answering", "task", &CancelHandle::new(), None),
                 Err(DelegationError::Poisoned)
             ),
             "a start on a poisoned declared lock is reported, never recovered"
@@ -3396,5 +3514,205 @@ mod tests {
             ),
             "a resume on a poisoned declared lock is reported, never recovered"
         );
+    }
+
+    // --- target of a run (FR-19) ----------------------------------------------------------------------------------
+
+    /// Launcher double that authorizes the targets of its allowed list and keeps the target of each request. Its runs
+    /// wait for the cancellation of their caller, as `awaiting` does in `Scripted`.
+    struct Targeting {
+        launches: AtomicUsize,
+        allowed: Vec<String>,
+        targets: Mutex<Vec<Option<String>>>,
+    }
+
+    impl Targeting {
+        fn new(allowed: &[&str]) -> Self {
+            Self {
+                launches: AtomicUsize::new(0),
+                allowed: allowed.iter().map(|name| (*name).to_owned()).collect(),
+                targets: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn launches(&self) -> usize {
+            self.launches.load(Ordering::SeqCst)
+        }
+
+        fn targets(&self) -> Vec<Option<String>> {
+            lock(&self.targets).clone()
+        }
+    }
+
+    impl SubagentLauncher for Targeting {
+        fn launch(
+            &self,
+            request: LaunchRequest,
+        ) -> impl Future<Output = Result<SubagentOutcome, DelegationError>> + Send {
+            let _before = self.launches.fetch_add(1, Ordering::SeqCst);
+            lock(&self.targets).push(request.target().map(str::to_owned));
+            async move {
+                request.cancel().cancelled().await;
+                Err(DelegationError::Launch)
+            }
+        }
+
+        fn authorize_target(&self, _subagent: &str, target: &str) -> DelegationResult<()> {
+            self.allowed
+                .iter()
+                .any(|allowed| allowed == target)
+                .then_some(())
+                .ok_or(DelegationError::Launch)
+        }
+    }
+
+    /// A registry of `names` over the launcher `launcher`, for the target tests.
+    fn targeting_registry(launcher: Arc<Targeting>, names: &[&str]) -> RunRegistry<Targeting> {
+        let sink: Arc<dyn EventSink> = Arc::new(RecordingSink::new());
+        RunRegistry::new(
+            launcher,
+            declared(names),
+            sink,
+            Arc::new(ManualClock::new(Timestamp::from_millis(1_000))),
+            Arc::new(EventHub::new()),
+            main_session(),
+        )
+        .expect("the answer schema compiles")
+    }
+
+    // Scenario: une cible autorisée suit le run
+    #[tokio::test]
+    async fn an_authorized_target_follows_the_run_through_save_restore_and_resume() {
+        let launcher = Arc::new(Targeting::new(&["dev"]));
+        let first = targeting_registry(Arc::clone(&launcher), &["awaiting"]);
+        let caller = CancelHandle::new();
+        let started = first
+            .start("awaiting", "task", &caller, Some("dev"))
+            .expect("an authorized target starts");
+        settle_until(|| launcher.targets().len() == 1).await;
+        assert_eq!(
+            launcher.targets(),
+            vec![Some("dev".to_owned())],
+            "the launch request carries the target"
+        );
+        let records = first.records().expect("records");
+        let [record] = records.as_slice() else {
+            panic!("one run is in progress, so one record is persisted");
+        };
+        assert_eq!(record.target(), Some("dev"), "the record carries the target");
+        let session = record.session().clone();
+        let second = targeting_registry(Arc::clone(&launcher), &["awaiting"]);
+        second.restore(records).expect("the record is restored");
+        let resumed_caller = CancelHandle::new();
+        let resumed = second
+            .resume("awaiting", "task", &resumed_caller, &session)
+            .expect("the session of the restored run resumes");
+        settle_until(|| launcher.targets().len() == 2).await;
+        assert_eq!(
+            launcher.targets(),
+            vec![Some("dev".to_owned()), Some("dev".to_owned())],
+            "the resume hands the target of the record to the launcher"
+        );
+        assert_eq!(resumed.run().as_str(), "run-2");
+        caller.cancel();
+        let _stopped = bounded_wait(&first, started.run()).await;
+        resumed_caller.cancel();
+        let _resumed_done = bounded_wait(&second, resumed.run()).await;
+    }
+
+    // Scenario: une cible autorisée suit le run (un enregistrement ancien sans cible se relit)
+    #[test]
+    fn an_old_record_without_a_target_still_reads() {
+        let old: RunRecord =
+            serde_json::from_str(r#"{"run": "run-1", "subagent": "awaiting", "session": "session-1"}"#)
+                .expect("a record of the old format reads");
+        assert_eq!(old.target(), None, "an old record carries no target");
+        let session = SessionId::new("session-2").expect("a non-empty identifier");
+        let with_target = RunRecord::with_target(
+            run_id("run-2"),
+            "awaiting".to_owned(),
+            session.clone(),
+            Some("dev".to_owned()),
+        );
+        let written = serde_json::to_value(&with_target).expect("the record writes");
+        assert_eq!(
+            written["target"],
+            json!("dev"),
+            "the target is written when there is one"
+        );
+        let read_back: RunRecord = serde_json::from_value(written).expect("the record reads back");
+        assert_eq!(read_back, with_target, "the round trip keeps the record");
+        let without = RunRecord::new(run_id("run-3"), "awaiting".to_owned(), session);
+        let plain = serde_json::to_value(&without).expect("the record writes");
+        assert!(
+            plain.get("target").is_none(),
+            "the target is omitted when there is none: {plain}"
+        );
+    }
+
+    // Scenario: un lanceur muet refuse toute cible
+    #[tokio::test]
+    async fn a_launcher_that_says_nothing_refuses_every_target() {
+        let rig = rig(&["answering"]);
+        let refused = rig
+            .registry
+            .start("answering", "task", &CancelHandle::new(), Some("dev"));
+        let error = refused.err();
+        assert!(
+            matches!(error, Some(DelegationError::Launch)),
+            "the default authorization of the launcher refuses every target"
+        );
+        let message = error
+            .map(|error| error.to_string())
+            .expect("the refusal carries the error");
+        assert!(
+            !message.contains("dev"),
+            "the target never appears in the message: {message}"
+        );
+        for _round in 0..3 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            rig.registry.records().expect("records").is_empty(),
+            "no run exists after the refusal"
+        );
+        assert_eq!(rig.launcher.launches(), 0, "the launcher is never launched");
+        assert_eq!(
+            rig.registry.run_counter().expect("the counter is read"),
+            0,
+            "the refused start takes no number"
+        );
+        let caller = CancelHandle::new();
+        let handle = rig
+            .registry
+            .start("answering", "task", &caller, None)
+            .expect("without a target the run starts as before");
+        assert_eq!(handle.run().as_str(), "run-1", "the refused start took no number");
+        rig.launcher.release();
+        let outcome = bounded_wait(&rig.registry, handle.run()).await;
+        assert_eq!(
+            outcome.status(),
+            SubagentStatus::Valid,
+            "the run without a target goes to its end as before"
+        );
+    }
+
+    // Not a Scenario: an empty or blank target is refused before the launcher is asked (Returns of run.sdd).
+    #[tokio::test]
+    async fn an_empty_or_blank_target_is_refused() {
+        let launcher = Arc::new(Targeting::new(&["dev"]));
+        let registry = targeting_registry(Arc::clone(&launcher), &["awaiting"]);
+        for target in [Some(""), Some("   ")] {
+            let refused = registry.start("awaiting", "task", &CancelHandle::new(), target);
+            assert!(
+                matches!(refused, Err(DelegationError::Launch)),
+                "the target {target:?} is refused"
+            );
+        }
+        assert!(
+            registry.records().expect("records").is_empty(),
+            "no run exists after the refusals"
+        );
+        assert_eq!(launcher.launches(), 0, "the launcher is never launched");
     }
 }
