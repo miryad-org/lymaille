@@ -1,0 +1,54 @@
+Spec: images d'un message de l'utilisateur
+
+Purpose:
+  Types, bornes et port des images jointes à un message de l'utilisateur (`dsd/agent-sessions/vision.md`, FR-1 à FR-8).
+
+Owns:
+  ./image.rs
+
+Exposes:
+  `ImageMediaType` : `Png`, `Jpeg`, `Webp` (sérialisés `image/png`, `image/jpeg`, `image/webp`), `#[non_exhaustive]`.
+  `ImageData` : une image à soumettre (type, octets). `Debug` ne montre que le type et la taille.
+  `ImageRef` : la référence rangée avec la session (`id` texte, `media_type`, `bytes` : taille), sérialisable.
+  `ImageStore` (`Send + Sync`, trait de l'hôte, asynchrone) : `put(session, &ImageData) -> ImageRef` ; `get(session, &ImageRef) -> octets`.
+  `MAX_IMAGE_BYTES` = 4 Mio. `KEPT_IMAGE_TURNS` = 2. La mention textuelle `[image]` et la mention `[image indisponible]`.
+
+Must:
+  Contrôles à la soumission, avant tout appel au modèle, à tout rangement et à tout événement, dans cet ordre : profil déclaré `vision` ; port d'images
+  fourni par l'hôte ; chaque image non vide, d'au plus @MAX_IMAGE_BYTES, et dont les premiers octets correspondent à son type déclaré. Chaque refus a un
+  identifiant d'erreur stable et distinct ; aucun ne porte d'octet. La session n'est alors pas modifiée. Aucune limite de nombre.
+  Une image n'est renvoyée au modèle que si le message qui la porte est l'un des @KEPT_IMAGE_TURNS derniers messages de l'utilisateur ; au-delà, ou si le
+  profil du tour ne voit pas, la requête porte une mention `[image]` par image à la suite du texte. La référence reste dans l'historique.
+  Une relecture par le port qui échoue donne la mention `[image indisponible]` à la place de cette image, un avertissement `tracing` sans octet ni
+  identifiant d'image, et le tour continue.
+  Compactage, résumé et titre ne reçoivent que le texte et les mentions, jamais d'octet.
+  L'estimation de jetons compte 4 000 caractères par image réellement envoyée.
+  Un sous-agent délégué et un message déposé dans l'`UserInbox` en cours de tour ne portent pas d'image.
+  Aucune erreur, trace, événement ni `Debug` ne porte les octets d'une image.
+
+Done when:
+  Les scénarios passent ; `clippy -D warnings` propre.
+
+Scenario: un tour avec image
+  Given un profil qui voit et un port d'images
+  When un tour est lancé avec un texte et une image PNG
+  Then l'image est rangée, le message de l'historique porte sa référence, et la requête au fournisseur porte le texte et les octets
+
+Scenario: refus avant tout appel
+  Given un profil sans vision, puis un hôte sans port, puis une image de 4 Mio et un octet, puis des octets JPEG déclarés PNG
+  When un tour est lancé avec l'image
+  Then chaque cas échoue avec son identifiant, sans appel au modèle ni rangement, et la session est inchangée
+
+Scenario: deux tours puis la mention
+  Given un message avec image suivi de deux tours en texte seul
+  When les requêtes des trois tours sont observées
+  Then les deux premières portent les octets ; la troisième porte le texte suivi de `[image]`
+
+Scenario: rien ne change sans image
+  Given un état de session écrit avant ce changement
+  When il est restauré puis réécrit
+  Then il est identique octet pour octet, et un message sans image ne porte aucun champ `images`
+
+Tasks:
+  [ ] #1 0.8.0 module et trait, `Message::User::images`, `ModelProfile::vision` ; tests d'abord.
+  [ ] #2 0.8.0 tour avec images, requête au fournisseur (rig), compactage, résumé, titre, estimation ; après #1 ; tests d'abord.

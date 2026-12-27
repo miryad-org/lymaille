@@ -36,6 +36,7 @@ Raises:
   @InferenceError, classé par @classify_status sur le code HTTP (le corps ne sert qu'à détecter le dépassement de contexte) ; une erreur de connexion ou de délai est `Transient` ; un corps de réponse illisible est `Permanent`. Le message n'embarque ni la requête, ni l'adresse, ni la clé.
 
 Must:
+  Un message de l'utilisateur avec octets d'images donne une partie texte et une partie image en base64 par image, avec son type ; une référence sans octets donne la mention de ../session/image.sdd à la suite du texte.
   Le profil résolu pilote la requête : modèle, @SamplingParams typés (température, top-p, top-k) et la table libre fusionnée à plat dans le corps (c'est ainsi que `chat_template_kwargs` et `preserve_thinking` passent). `rig` fusionne cette table en dernier et laisserait écraser le noyau (mesuré, `spikes/rig-probe`) : l'adaptateur retire de la table les clés réservées `model`, `messages`, `tools`, `tool_choice`, `stream`, `stream_options` et `max_tokens` avant de la passer à `rig`.
   La réponse maximale résolue du profil est envoyée comme `max_tokens` : tout le budget de contexte la réserve (`context-window#FR-2`), un serveur qui la dépasserait ferait déborder la fenêtre. La valeur du profil l'emporte sur un `max_tokens` de la table libre (décision du 2026-10-31).
   Prérequis documenté (rustdoc de @RigProvider::new et @detect_models) : `reqwest` avec `rustls-no-provider` panique à la construction du client si l'hôte n'a pas installé de fournisseur rustls, même pour `http://` ; l'hôte l'installe, comme pour `mcp-http` (../modules/mcp_client.sdd).
@@ -116,6 +117,7 @@ Scenario: les fragments de raisonnement vides sont ignorés
   Then aucun `Reasoning` vide n'est transmis et l'ordre des fragments non vides est conservé
 
 Tasks:
+  [ ] 0.8.0 images : voir ../session/image.sdd #2.
   [x] #R4 Message `Discarded` (../session/history.sdd) : la conversion en message `rig` ne produit rien pour lui, comme pour une frontière ; la boucle de tour ne le met déjà pas dans la requête (lot 0.2-A1, défense en profondeur pour un autre appelant). Un test de conversion.
       Validé le 2026-11-04 (validator, mutants sans survivant ; feature `rig` comprise).
   [x] #1 Spike court (lot R0, fait le 2026-10-31, `spikes/rig-probe/README.md`) : confirmer dans `rig-core` 0.43 hors dépôt, par un petit programme, que le client OpenAI-compatible (chat completions) décode `reasoning` et `reasoning_content`, fusionne `additional_params` à plat, expose le flux de deltas et l'usage, et que `list_models` reporte `max_model_len` dans `context_length` (sinon @detect_models lit `/v1/models` lui-même) ; consigner les mesures ici et lever le TBD de `agents.md` ; déclarer la dépendance `rig-core` et la feature `rig` dans Cargo.toml avec l'accord du développeur principal (dépendance nouvelle).

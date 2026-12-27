@@ -39,6 +39,7 @@ Raises:
   @InferenceError porte une @ErrorClass (`Transient`, `Permanent`, `ContextOverflow`) et un message texte sans contenu de requête.
 
 Must:
+  `InferenceRequest` porte, par message et dans l'ordre comme `reasoning`, les octets des images à envoyer (vide par défaut) : un fournisseur écrit une mention pour toute référence sans octets.
   @classify_status : 429 et 5xx → `Transient` ; 400, 401, 403, 404 → `Permanent` ; 400 dont le corps signale un dépassement de contexte → `ContextOverflow` ; tout autre 4xx → `Permanent` ; 2xx n'est pas une erreur (@classify_status rend `None`) ; les erreurs de réseau et de délai sont rapportées par l'adaptateur comme `Transient` (pas de code).
   @InferenceProvider est `Send + Sync`, à futur `Send`, sans macro ni objet dynamique.
   Pour tout `P` qui implémente @InferenceProvider, `Arc<P>` l'implémente aussi (`agent-sessions/agents#FR-11`) : `complete` et `stream` délèguent à `P`, et rendent la même réponse, la même erreur et les mêmes fragments. L'hôte partage ainsi un fournisseur entre la boucle de tour et un résumeur sans enveloppe.
@@ -164,6 +165,7 @@ Scenario: le repli ignore le raisonnement d'un message Discarded
   Then le récepteur ne reçoit ni `Text` ni `Reasoning`
 
 Tasks:
+  [ ] 0.8.0 images : voir ../session/image.sdd #2.
   [x] #14 Message `Discarded` (../session/history.sdd) : la réponse par défaut de `stream` n'émet aucun fragment pour une réponse dont le message n'est pas un message d'assistant (lot 0.2-A1) ; la correspondance de `emit_whole` traite la nouvelle variante comme les autres variantes sans texte. Aucun Scenario nouveau : un test de non-régression.
       Validé le 2026-11-04 (validator, mutants sans survivant).
   [x] #11 Tests manquants relevés à la validation de H2 : l'implémentation par défaut de `stream` quand `complete` échoue (aucun fragment) et sur une réponse vide (aucun fragment).

@@ -44,10 +44,10 @@ Hors périmètre : images produites par le modèle ; images rendues par un outil
 ## Questions ouvertes
 
 - **OI-1:** Soldée le 2026-12-27 : références et port (`DEC-1`).
-- **OI-2:** La taille est bornée et pas le nombre (user instruction, 2026-12-27). Reste : pendant combien de tours une image est renvoyée au modèle
-  avant d'être remplacée par sa mention. Proposition : 2 tours. **TBD.**
-- **OI-3:** Coût d'une image dans l'estimation des jetons : forfait par image, ou calcul par le fournisseur ? **TBD.**
-- **OI-4:** Un sous-agent délégué reçoit-il les images de la tâche ? Proposition : non, dans un premier temps. **TBD.**
+- **OI-2:** Soldée le 2026-12-27 : taille bornée, nombre non borné ; une image est renvoyée au modèle pendant 2 tours (le sien et le suivant), puis
+  remplacée par sa mention (user instruction).
+- **OI-3:** Soldée le 2026-12-27 : forfait de 4 000 caractères par image envoyée dans l'estimation. **Source:** ASSUMPTION : proposition de Claude.
+- **OI-4:** Soldée le 2026-12-27 : un sous-agent délégué ne reçoit pas d'image, dans un premier temps. **Source:** ASSUMPTION : proposition de Claude.
 
 ## Acceptation
 
