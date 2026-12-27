@@ -21,10 +21,10 @@ use crate::context::{Budget, CompactionStrategy, UsageTracker, estimate_tokens, 
 use crate::scratchpad::{RunEnv, RunStatus, Scratchpad, truncate_middle};
 use crate::session::{
     Backoff, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History,
-    IMAGE_UNAVAILABLE_MENTION, ImageData, ImageError, ImageRef, ImageStore, KEPT_IMAGE_TURNS, Message,
-    NativeTool, Outcome, Reasoning, Redactor, RunSignals, Segment, SegmentContext, SessionEdits,
-    SessionError, SessionId, SessionResult, SessionState, SessionStore, SleepOutcome, TokenCounters,
-    ToolCall, ToolOutcome, TurnGate, TurnId, TurnLock,
+    IMAGE_UNAVAILABLE_MENTION, ImageData, ImageRef, ImageStore, KEPT_IMAGE_TURNS, Message, NativeTool,
+    Outcome, Reasoning, Redactor, RunSignals, Segment, SegmentContext, SessionEdits, SessionError, SessionId,
+    SessionResult, SessionState, SessionStore, SleepOutcome, TokenCounters, ToolCall, ToolOutcome, TurnGate,
+    TurnId, TurnLock,
 };
 
 /// Name of the native tool that runs a script in the scratchpad of the session.
@@ -723,6 +723,27 @@ fn with_unavailable_mention(text: &str) -> String {
     }
 }
 
+/// For each message, the number of completed turns that follow it: a completed turn is an assistant message
+/// without a tool call and with non-empty text (`src/session/image.sdd`). A cancelled or failed turn appends no
+/// such message, so it never counts; messages deposited during a turn and the reminders of the loop are user
+/// messages, and never count either.
+fn completed_turns_after(messages: &[Message]) -> Vec<usize> {
+    let mut counts = vec![0; messages.len()];
+    let mut running = 0usize;
+    for (count, message) in counts.iter_mut().rev().zip(messages.iter().rev()) {
+        *count = running;
+        if let Message::Assistant {
+            content, tool_calls, ..
+        } = message
+            && tool_calls.is_empty()
+            && !content.trim().is_empty()
+        {
+            running = running.saturating_add(1);
+        }
+    }
+    counts
+}
+
 /// The same JSON value with every string bounded by [`truncate_middle`] under `cap` characters, as the texts of an
 /// event are (`turn.sdd 0.7.5`). Keys are left as they are: they are argument names the tool reads back, not texts.
 fn bounded_arguments(value: &Value, cap: usize) -> Value {
@@ -1048,7 +1069,8 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     /// turn. The submission checks run before anything else — no event, no model call, no storing, and the session is
     /// left untouched on any refusal (`agent-sessions/vision#FR-3`, `FR-4`); then every image is stored through the
     /// host port, the message is appended to the history with the references the port gave it, and the turn runs
-    /// like [`Self::run_turn`], which keeps its meaning (`agent-sessions/vision#FR-1`, `DEC-1`).
+    /// like [`Self::run_turn`], which keeps its meaning (`agent-sessions/vision#FR-1`, `DEC-1`). An empty image list
+    /// carries no image: no check runs, and the turn runs like [`Self::run_turn`].
     ///
     /// # Errors
     ///
@@ -1256,14 +1278,13 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         if due && let Some(finish) = self.compact(run).await {
             return Ok(Some(finish));
         }
-        // The submission check refused a missing port before the turn began; this arm keeps the function total
-        // without a panic.
-        let Some(port) = self.config.image_store.as_deref() else {
-            return Err(ImageError::StoreUnavailable.into());
-        };
+        // The submission check refused a missing port before the turn began, and an empty list carries no image:
+        // the port is needed only once there is an image to store.
         let mut references = Vec::with_capacity(images.len());
-        for image in &images {
-            references.push(port.put_image(self.state.id(), image).await?);
+        if let Some(port) = self.config.image_store.as_deref() {
+            for image in &images {
+                references.push(port.put_image(self.state.id(), image).await?);
+            }
         }
         self.state.push_message(
             Message::user_with_images(text, references),
@@ -1354,25 +1375,23 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     /// The bytes of the images the request must carry, parallel to `messages`: entry `i` holds the bytes of the
     /// images of message `i` to send, in the order of its references.
     ///
-    /// An image is read back by the port only while its message stays among the last [`KEPT_IMAGE_TURNS`] user
-    /// messages of the request, and only when the profile of the turn sees (`agent-sessions/vision#FR-1`). Beyond
-    /// that, or when the profile does not see, the references stay and the provider writes the `[image]` mention.
-    /// A reference that fails to read back leaves the message of the request and the message carries
-    /// [`IMAGE_UNAVAILABLE_MENTION`] instead, so the provider does not write a second mention
-    /// (`agent-sessions/vision#FR-4`); the warning carries no image identifier nor byte. The history is never
-    /// touched: only this copy of the request changes.
+    /// The window counts turns, not messages: the images of a message leave the window once more than
+    /// [`KEPT_IMAGE_TURNS`] - 1 completed turns follow it, a completed turn being an assistant message without a
+    /// tool call and with non-empty text (`src/session/image.sdd`). Messages deposited during a turn and the
+    /// reminders of the loop are user messages, never turns, and the images of the running turn are never removed
+    /// by the window. An image is read back by the port only while its message stays inside the window, and only
+    /// when the profile of the turn sees (`agent-sessions/vision#FR-1`). Beyond the window, or when the profile
+    /// does not see, the references stay and the provider writes the `[image]` mention. A reference that fails to
+    /// read back leaves the message of the request and the message carries [`IMAGE_UNAVAILABLE_MENTION`] instead,
+    /// so the provider does not write a second mention (`agent-sessions/vision#FR-4`); the warning carries no
+    /// image identifier nor byte. The history is never touched: only this copy of the request changes.
     async fn request_images(&self, messages: &mut [Message]) -> Vec<Vec<ImageData>> {
         let mut images: Vec<Vec<ImageData>> = messages.iter().map(|_| Vec::new()).collect();
         if !self.profile.vision() {
             return images;
         }
-        let total_users = messages
-            .iter()
-            .filter(|message| matches!(message, Message::User { .. }))
-            .count();
-        let first_kept = total_users.saturating_sub(KEPT_IMAGE_TURNS);
-        let mut rank = 0;
-        for (index, message) in messages.iter_mut().enumerate() {
+        let completed_after = completed_turns_after(messages);
+        for ((index, message), completed) in messages.iter_mut().enumerate().zip(completed_after) {
             let Message::User {
                 content,
                 images: references,
@@ -1381,8 +1400,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             else {
                 continue;
             };
-            let kept = rank >= first_kept;
-            rank = rank.saturating_add(1);
+            let kept = completed <= KEPT_IMAGE_TURNS.saturating_sub(1);
             if !kept || references.is_empty() {
                 continue;
             }

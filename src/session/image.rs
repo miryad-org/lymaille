@@ -11,10 +11,12 @@ use super::{SessionId, SessionResult};
 /// (`agent-sessions/vision#FR-4`).
 pub const MAX_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The number of last user messages whose images are sent to the model.
+/// The number of turns during which the images of a message are sent to the model: the turn of the message itself
+/// and the one that follows it.
 ///
-/// An image is sent while its message stays among the last [`KEPT_IMAGE_TURNS`] user messages, then the request
-/// carries its textual mention instead (`agent-sessions/vision#OI-2`).
+/// The window counts turns, not messages: an image leaves the window once more than [`KEPT_IMAGE_TURNS`] - 1
+/// completed turns follow its message, then the request carries its textual mention instead
+/// (`agent-sessions/vision#OI-2`).
 pub const KEPT_IMAGE_TURNS: usize = 2;
 
 /// The textual mention that replaces an image the request does not send to the model.
@@ -72,7 +74,8 @@ impl ImageData {
     /// host must have provided the image store, and every image must not be empty, must not exceed
     /// [`MAX_IMAGE_BYTES`], and its first bytes must match its declared media type
     /// (`agent-sessions/vision#FR-3`, `FR-4`). The checks run in this order; on any refusal nothing is stored, no
-    /// event is emitted, and the session is left untouched.
+    /// event is emitted, and the session is left untouched. An empty list carries no image: no check runs, and the
+    /// turn proceeds like a text-only turn.
     ///
     /// # Errors
     ///
@@ -80,6 +83,9 @@ impl ImageData {
     /// [`ImageError::StoreUnavailable`], [`ImageError::EmptyImage`], [`ImageError::TooLarge`] or
     /// [`ImageError::MediaTypeMismatch`]; no error carries the bytes of an image.
     pub(crate) fn check_submission(vision: bool, store_provided: bool, images: &[Self]) -> SessionResult<()> {
+        if images.is_empty() {
+            return Ok(());
+        }
         if !vision {
             return Err(ImageError::VisionNotDeclared.into());
         }
@@ -361,7 +367,10 @@ mod tests {
             4 * 1024 * 1024,
             "the size bound of one image is 4 MiB"
         );
-        assert_eq!(KEPT_IMAGE_TURNS, 2, "an image is kept for two user turns");
+        assert_eq!(
+            KEPT_IMAGE_TURNS, 2,
+            "an image is kept for two turns: its own and the next one"
+        );
         assert_eq!(IMAGE_MENTION, "[image]", "the textual mention is `[image]`");
         assert_eq!(
             IMAGE_UNAVAILABLE_MENTION, "[image indisponible]",

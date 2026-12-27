@@ -184,6 +184,25 @@ mod tests {
         provider: P,
     ) -> Assembled<P> {
         let sink = Arc::new(RecordingSink::new());
+        let state = SessionState::new(
+            SessionId::new(session).expect("a session identifier"),
+            AgentRef::new("main-agent", "fp-1"),
+            "ctx",
+            BTreeMap::new(),
+            Timestamp::from_millis(0),
+        );
+        assemble_on(sink, state, vision, image_store, provider)
+    }
+
+    /// Assembles a runner that takes over `state` — a session resumed under another profile — with a profile that
+    /// declares `vision`, and an image port when one is given. The runner writes to the sink it is given.
+    fn assemble_on<P: InferenceProvider>(
+        sink: Arc<RecordingSink>,
+        state: SessionState,
+        vision: bool,
+        image_store: Option<Arc<RecordingImageStore>>,
+        provider: P,
+    ) -> Assembled<P> {
         let profile = ModelProfile::new("profile-a".to_owned(), "prov".to_owned(), "model".to_owned())
             .with_context_size(100_000)
             .with_vision(vision)
@@ -210,13 +229,6 @@ mod tests {
             config = config.with_image_store(store);
         }
         let strategy = DefaultStrategy::new(UnusedSummarizer, ReplayMode::None);
-        let state = SessionState::new(
-            SessionId::new(session).expect("a session identifier"),
-            AgentRef::new("main-agent", "fp-1"),
-            "ctx",
-            BTreeMap::new(),
-            Timestamp::from_millis(0),
-        );
         let runner = TurnRunner::new(
             provider,
             strategy,
@@ -712,5 +724,215 @@ mod tests {
                 "turn {index} counts 4 000 characters per image it actually sends"
             );
         }
+    }
+
+    // Scenario (src/session/image.sdd): zéro image — un profil sans vision et un hôte sans port : une liste vide
+    // ne porte aucun contrôle, et le tour se déroule comme `run_turn`.
+    #[tokio::test]
+    async fn zero_images_runs_like_a_plain_turn() {
+        let (mut runner, _sink, calls) = assemble("s-zero-images", false, None);
+        let cancel = CancelHandle::new();
+
+        let output = runner
+            .run_turn_with_images("juste du texte", Vec::new(), &cancel)
+            .await
+            .expect("an empty image list carries no check: the turn runs like `run_turn`");
+
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "the turn without any image ends valid"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "the model is called once");
+        let (content, references) = history_user(runner.state().history());
+        assert_eq!(content, "juste du texte", "the message carries the text");
+        assert!(references.is_empty(), "the message carries no image reference");
+    }
+
+    // Scenario (src/session/image.sdd): les messages en cours de tour ne chassent pas l'image — deux messages déjà
+    // en attente dans la boîte de l'utilisateur au début d'un tour avec image : la première requête porte les octets.
+    #[tokio::test]
+    async fn messages_during_the_turn_do_not_evict_the_image() {
+        let images = Arc::new(RecordingImageStore::default());
+        let recorder = Arc::new(Mutex::new(Vec::new()));
+        let provider = RequestRecorder {
+            requests: Arc::clone(&recorder),
+        };
+        let (mut runner, _sink) = assemble_with(
+            "s-inbox-keeps-the-image",
+            true,
+            Some(Arc::clone(&images)),
+            provider,
+        );
+        let inbox = runner.inbox();
+        inbox.send("premier message en attente");
+        inbox.send("second message en attente");
+        let cancel = CancelHandle::new();
+
+        let output = runner
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &cancel)
+            .await
+            .expect("the turn with a valid image must succeed");
+
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "the turn with a valid image ends valid"
+        );
+        let requests = recorder
+            .lock()
+            .expect("the test recorder lock is not poisoned")
+            .clone();
+        assert_eq!(requests.len(), 1, "the model is called once");
+        let (references, bytes) = images_of(&requests[0]);
+        assert_eq!(references.len(), 1, "the first request keeps the image reference");
+        assert_eq!(
+            bytes.len(),
+            1,
+            "the first request carries the bytes: messages deposited during the turn are not turns"
+        );
+        assert_eq!(
+            bytes[0].bytes(),
+            png(),
+            "the first request sends the bytes read back by the port"
+        );
+    }
+
+    // Scenario (src/session/image.sdd): refus au second fichier — une liste de deux images dont la seconde est
+    // invalide : le tour est refusé et rien n'est rangé, pas même la première image.
+    #[tokio::test]
+    async fn a_refusal_on_the_second_file_stores_nothing() {
+        let images = Arc::new(RecordingImageStore::default());
+        let (mut runner, sink, calls) = assemble("s-second-file-refused", true, Some(Arc::clone(&images)));
+        let before = runner.state().history().clone();
+        let cancel = CancelHandle::new();
+        let jpeg_declared_png = ImageData::new(
+            ImageMediaType::Png,
+            b"\xff\xd8\xffjpeg bytes that are not png".to_vec(),
+        );
+
+        let result = runner
+            .run_turn_with_images("deux fichiers", vec![png_image(), jpeg_declared_png], &cancel)
+            .await;
+
+        let refusal = match result {
+            Err(SessionError::Image(refusal)) => refusal,
+            Ok(_) => panic!("the submission must be refused, but the turn succeeded"),
+            Err(other) => {
+                panic!("the submission must be refused with an image error, got another error: {other}")
+            }
+        };
+        assert_eq!(
+            refusal,
+            ImageError::MediaTypeMismatch,
+            "the refusal names the invalid image of the list"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "a refusal happens before any model call"
+        );
+        assert_eq!(
+            images.put_count(),
+            0,
+            "a refusal happens before any storing, even of the valid first image"
+        );
+        assert!(sink.events().is_empty(), "a refusal happens before any event");
+        assert_eq!(
+            runner.state().history(),
+            &before,
+            "a refusal leaves the session untouched"
+        );
+    }
+
+    // Scenario (src/session/image.sdd): changement de profil — une session à images, reprise sous un profil qui ne
+    // voit pas, puis sans port sous un profil qui voit : un tour en texte porte la mention `[image]` dans le premier
+    // cas, `[image indisponible]` dans le second, jamais d'octet.
+    #[tokio::test]
+    async fn a_text_turn_after_a_profile_change_carries_the_mention() {
+        let images = Arc::new(RecordingImageStore::default());
+        let (mut first, _sink, _calls) = assemble("s-profile-change", true, Some(Arc::clone(&images)));
+        let cancel = CancelHandle::new();
+        let _first = first
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &cancel)
+            .await
+            .expect("the first turn with an image must succeed");
+        let state = first.state().clone();
+
+        // Reprise sous un profil qui ne voit pas : la référence reste dans la requête, le fournisseur écrit la
+        // mention `[image]`, aucun octet n'entre.
+        let recorder_blind = Arc::new(Mutex::new(Vec::new()));
+        let (mut blind, _blind_sink) = assemble_on(
+            Arc::new(RecordingSink::new()),
+            state.clone(),
+            false,
+            Some(Arc::clone(&images)),
+            RequestRecorder {
+                requests: Arc::clone(&recorder_blind),
+            },
+        );
+        let _blind_output = blind
+            .run_turn("suite", &cancel)
+            .await
+            .expect("the text turn must succeed");
+        let blind_requests = recorder_blind
+            .lock()
+            .expect("the test recorder lock is not poisoned")
+            .clone();
+        assert_eq!(blind_requests.len(), 1, "the resumed turn calls the model once");
+        let (blind_content, blind_references) = user_of(&blind_requests[0]);
+        assert_eq!(
+            blind_content, "regarde cette capture",
+            "the image message keeps its text: the provider writes the mention from the reference"
+        );
+        assert_eq!(
+            blind_references.len(),
+            1,
+            "the reference stays in the request under a profile that does not see"
+        );
+        assert!(
+            blind_requests[0].images().iter().all(Vec::is_empty),
+            "no image byte enters the request under a profile that does not see"
+        );
+
+        // Reprise sans port sous un profil qui voit : la relecture ne peut pas avoir lieu, la requête porte la
+        // mention `[image indisponible]` à la place de l'image.
+        let recorder_portless = Arc::new(Mutex::new(Vec::new()));
+        let (mut portless, _portless_sink) = assemble_on(
+            Arc::new(RecordingSink::new()),
+            state,
+            true,
+            None,
+            RequestRecorder {
+                requests: Arc::clone(&recorder_portless),
+            },
+        );
+        let _portless_output = portless
+            .run_turn("suite", &cancel)
+            .await
+            .expect("the text turn must succeed");
+        let portless_requests = recorder_portless
+            .lock()
+            .expect("the test recorder lock is not poisoned")
+            .clone();
+        assert_eq!(
+            portless_requests.len(),
+            1,
+            "the resumed turn calls the model once"
+        );
+        let (portless_content, portless_references) = user_of(&portless_requests[0]);
+        assert_eq!(
+            portless_content,
+            format!("regarde cette capture {IMAGE_UNAVAILABLE_MENTION}"),
+            "the request carries the unavailable mention in place of the image"
+        );
+        assert!(
+            portless_references.is_empty(),
+            "the reference that cannot be read back leaves the request"
+        );
+        assert!(
+            portless_requests[0].images().iter().all(Vec::is_empty),
+            "no image byte enters the request without a port"
+        );
     }
 }
