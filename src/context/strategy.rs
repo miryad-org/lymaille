@@ -4,7 +4,7 @@
 //! to the host or to the `agents` domain.
 
 use super::{ContextError, ContextResult, ReplayMode, replayed_reasoning};
-use crate::session::{BoundaryKind, History, Message, Reasoning, ToolCall};
+use crate::session::{BoundaryKind, History, IMAGE_MENTION, ImageRef, Message, Reasoning, ToolCall};
 
 /// Digest of the state kept outside the window: the number of open tasks and the number of memories. It carries counts
 /// only, never the text of a task or of a memory.
@@ -61,12 +61,25 @@ fn render_transcript(messages: &[Message], replayed: &[Option<&Reasoning>]) -> S
 fn render_message(message: &Message) -> Option<String> {
     Some(match message {
         Message::System { content, .. } => format!("system: {content}"),
-        Message::User { content, .. } => format!("user: {content}"),
+        Message::User { content, images, .. } => format!("user: {}", user_text(content, images)),
         Message::Assistant { content, .. } => format!("assistant: {content}"),
         Message::ToolResult { tool, content, .. } => format!("tool {tool}: {content}"),
         Message::Boundary { kind, .. } => format!("boundary: {}", boundary_text(*kind)),
         Message::Discarded { .. } => return None,
     })
+}
+
+/// The text of a user message followed by one [`IMAGE_MENTION`] per attached image reference: the summarizer reads
+/// the mention, never the bytes of an image (`agent-sessions/vision#FR-6`, ../session/image.sdd).
+fn user_text(content: &str, references: &[ImageRef]) -> String {
+    let mut text = content.to_owned();
+    for _reference in references {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(IMAGE_MENTION);
+    }
+    text
 }
 
 /// Renders one tool call of an assistant message, on the line after that message: `assistant tool call <name>: <args>`.
@@ -196,7 +209,9 @@ mod tests {
     };
     use crate::clock::Timestamp;
     use crate::context::{ContextError, ContextResult, ReplayMode};
-    use crate::session::{BoundaryKind, DiscardCause, History, Message, Reasoning, ToolCall};
+    use crate::session::{
+        BoundaryKind, DiscardCause, History, ImageMediaType, ImageRef, Message, Reasoning, ToolCall,
+    };
 
     /// One call received by the recording summarizer: the transcript and the digest.
     type Call = (String, Option<Digest>);
@@ -374,6 +389,35 @@ mod tests {
             strategy.summarizer.first_transcript(),
             "user: before\nassistant: after",
             "the discarded message gives neither line nor reasoning, and its neighbours stay adjacent and ordered"
+        );
+    }
+
+    // Must (src/context/strategy.sdd) : un message de l'utilisateur qui porte des images est rendu par son texte
+    // suivi d'une mention `[image]` par référence, jamais les octets.
+    #[tokio::test]
+    async fn a_user_message_with_images_renders_the_text_then_one_mention_per_reference() {
+        let mut history = History::new();
+        history.push(
+            Message::user_with_images(
+                "draw a map",
+                vec![
+                    ImageRef::new("img-1", ImageMediaType::Png, 100),
+                    ImageRef::new("img-2", ImageMediaType::Jpeg, 200),
+                ],
+            ),
+            Timestamp::from_millis(1),
+        );
+        history.push(
+            Message::assistant("here it is", None, Vec::new()),
+            Timestamp::from_millis(1),
+        );
+        let strategy = DefaultStrategy::new(RecordingSummarizer::answering("summary"), ReplayMode::None);
+        let result = strategy.compact(&history, None).await;
+        assert!(result.is_ok(), "the compaction succeeds, got {result:?}");
+        assert_eq!(
+            strategy.summarizer.first_transcript(),
+            "user: draw a map [image] [image]\nassistant: here it is",
+            "the user message renders its text followed by one `[image]` mention per attached reference"
         );
     }
 

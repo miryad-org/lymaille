@@ -2,7 +2,7 @@
 //! computed from the metadata when nobody set one (`agent-sessions/session#FR-2`, `agent-sessions#CON-3`). The last writer
 //! wins.
 
-use super::{Message, Redactor, SessionState};
+use super::{IMAGE_MENTION, ImageRef, Message, Redactor, SessionState};
 
 /// Longest title, in characters, ellipsis included.
 const MAX_TITLE_CHARS: usize = 120;
@@ -117,20 +117,33 @@ pub(in crate::session) fn display(state: &SessionState, redactor: &Redactor) -> 
     sections.push(civil_date(state.created_at().as_millis()));
     let mut title = sections.join(SECTION_SEPARATOR);
     let first_message = state.history().messages().iter().find_map(|message| {
-        if let Message::User { content, .. } = message {
-            Some(content.as_str())
+        if let Message::User { content, images, .. } = message {
+            Some(user_text(content, images))
         } else {
             None
         }
     });
     if let Some(excerpt) =
-        first_message.and_then(|content| single_line(&redactor.redact(content), MAX_EXCERPT_CHARS))
+        first_message.and_then(|content| single_line(&redactor.redact(&content), MAX_EXCERPT_CHARS))
     {
         title.push_str(EXCERPT_SEPARATOR);
         title.push_str(&excerpt);
     }
     let masked = redactor.redact(&title);
     single_line(&masked, MAX_TITLE_CHARS).map_or_else(String::new, |bounded| redactor.redact(&bounded))
+}
+
+/// The text of a user message followed by one [`IMAGE_MENTION`] per attached image reference: the title excerpt reads
+/// the mention, never the bytes of an image (`agent-sessions/vision#FR-6`, ./image.sdd).
+fn user_text(content: &str, references: &[ImageRef]) -> String {
+    let mut text = content.to_owned();
+    for _reference in references {
+        if !text.is_empty() {
+            text.push(' ');
+        }
+        text.push_str(IMAGE_MENTION);
+    }
+    text
 }
 
 #[cfg(test)]
@@ -141,7 +154,7 @@ mod tests {
 
     use super::normalize_title;
     use crate::clock::Timestamp;
-    use crate::session::{AgentRef, Message, Redactor, SessionId, SessionState};
+    use crate::session::{AgentRef, ImageMediaType, ImageRef, Message, Redactor, SessionId, SessionState};
 
     fn state_at(millis: u64) -> SessionState {
         SessionState::new(
@@ -259,6 +272,28 @@ mod tests {
             state.title(),
             None,
             "reading the display title does not set the title"
+        );
+    }
+
+    // Must (src/session/title.sdd) : un message de l'utilisateur qui porte des images est rendu par son texte
+    // suivi d'une mention `[image]` par référence dans le titre par défaut.
+    #[test]
+    fn default_title_renders_a_message_with_images_as_text_then_mentions() {
+        let mut state = state_at(1_700_000_000_000);
+        state.push_message(
+            Message::user_with_images(
+                "pourquoi loki red\u{e9}marre",
+                vec![
+                    ImageRef::new("img-1", ImageMediaType::Png, 100),
+                    ImageRef::new("img-2", ImageMediaType::Jpeg, 200),
+                ],
+            ),
+            Timestamp::from_millis(1),
+        );
+        assert_eq!(
+            state.display_title(&Redactor::new()),
+            "ops-agent \u{b7} prod-k8s \u{b7} 2023-11-14 \u{2014} pourquoi loki red\u{e9}marre [image] [image]",
+            "the first user message renders its text followed by one `[image]` mention per attached reference"
         );
     }
 

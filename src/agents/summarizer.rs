@@ -90,7 +90,7 @@ mod tests {
         CompactionStrategy as _, ContextError, DEFAULT_SUMMARY_PROMPT, DefaultStrategy, Digest, ReplayMode,
         Summarizer as _,
     };
-    use crate::session::{BoundaryKind, History, Message};
+    use crate::session::{BoundaryKind, History, ImageMediaType, ImageRef, Message};
 
     // "Résumé" written with escapes: the harness denies non-ASCII string literals (`non_ascii_literal`).
     const SUMMARY: &str = "R\u{e}sum\u{e}";
@@ -278,6 +278,49 @@ mod tests {
         assert!(
             matches!(messages.get(1), Some(Message::User { content, .. }) if content.contains(SUMMARY)),
             "the boundary is followed by a user message carrying the summary, got {messages:?}"
+        );
+    }
+
+    // Must (src/agents/summarizer.sdd) : un message de l'utilisateur qui porte des images est rendu par son
+    // texte suivi d'une mention `[image]` par référence : la transcription envoyée au fournisseur porte la
+    // mention, jamais les octets.
+    #[tokio::test]
+    async fn a_user_message_with_images_reaches_the_provider_as_a_mention() {
+        let provider = Arc::new(ScriptedProvider::new(vec![Ok(answer(SUMMARY))]));
+        let strategy = DefaultStrategy::new(
+            ProviderSummarizer::new(Arc::clone(&provider), profile()),
+            ReplayMode::None,
+        );
+        let mut history = History::new();
+        history.push(
+            Message::user_with_images(
+                "draw a map",
+                vec![ImageRef::new("img-1", ImageMediaType::Png, 100)],
+            ),
+            Timestamp::from_millis(1),
+        );
+        history.push(
+            Message::assistant("here it is", None, Vec::new()),
+            Timestamp::from_millis(1),
+        );
+        let messages = strategy
+            .compact(&history, None)
+            .await
+            .expect("the strategy compacts through the production summarizer");
+        assert!(
+            matches!(messages.get(1), Some(Message::User { content, .. }) if content.contains(SUMMARY)),
+            "the boundary is followed by a user message carrying the summary, got {messages:?}"
+        );
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 1, "the provider must see exactly one call");
+        assert_eq!(
+            requests[0].messages(),
+            vec![Message::user("user: draw a map [image]\nassistant: here it is")],
+            "the transcript sends the user message as its text followed by one `[image]` mention per reference"
+        );
+        assert!(
+            requests[0].images().iter().all(Vec::is_empty),
+            "no image bytes travel with the summarizing request"
         );
     }
 }
