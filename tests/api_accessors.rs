@@ -13,6 +13,7 @@ use serde as _;
 use thiserror as _;
 use tokio as _;
 use tokio_util as _;
+use tracing as _;
 use yaml_serde as _;
 
 #[cfg(feature = "embedder")]

@@ -10,6 +10,7 @@ mod event;
 mod format;
 mod history;
 mod id;
+mod image;
 mod label;
 mod native_tool;
 mod notice;
@@ -32,6 +33,10 @@ pub use event::{Event, EventKind, EventSink, NullSink, RecordingSink};
 pub use format::FormatVersion;
 pub use history::{DiscardCause, History, Message, Reasoning, ToolCall, ToolOutcome};
 pub use id::{RunId, SessionId, TurnId};
+pub use image::{
+    IMAGE_MENTION, IMAGE_UNAVAILABLE_MENTION, ImageData, ImageError, ImageMediaType, ImageRef, ImageStore,
+    KEPT_IMAGE_TURNS, MAX_IMAGE_BYTES,
+};
 pub use label::{Label, LabelAuthor, LabelTarget, Labels, ReviewState, review_state};
 pub use native_tool::NativeTool;
 pub use notice::{Provenance, restore_notices, unresolved_call_notices};

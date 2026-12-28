@@ -31,7 +31,7 @@ Accepts:
   @SubagentLauncher::launch: une @LaunchRequest ; asynchrone ; rend `DelegationResult<SubagentOutcome>`. Trait de l'hôte (`Send + Sync + 'static`), qui assemble le sous-agent (définition, profil, fournisseur, @Presentation des toolsets que @select_toolsets (../toolsets/selection.sdd) donne à ce sous-agent, modules natifs de @native_modules (../modules/native.sdd : jamais `delegation`), @TurnRunner) ; la librairie ne sait pas le construire seule.
   @LaunchRequest (accesseurs, aucun argument) : le nom du sous-agent (`subagent`), la tâche (`task`), l'@RunId (`run`), l'@SessionId du sous-agent (`session`, fournie par le registre pour un run neuf, la session sauvegardée à reprendre pour une reprise), un booléen `resumed`, le @CancelHandle enfant de celui de l'appelant (`cancel`) et le @ResultCollector du run (`collector`, rendu en `&Arc<ResultCollector>` depuis le lot D6 : le module `result` (lot D7) clone l'@Arc). Ajout du lot D6 : `session` et `resumed` sont posés par le registre, l'hôte ne les fabrique pas.
   @RunRegistry::new (six paramètres, au-delà du seuil de `clippy.toml` à cinq : la signature suit cette liste, l'`expect` de `too_many_arguments` la porte ; grouper les paramètres ajouterait un type public que cette spec ne nomme pas) : un @SubagentLauncher partagé (@Arc), la table des sous-agents autorisés (nom vers le schéma de résultat et le nombre de corrections : les clés forment la liste autorisée), un @EventSink partagé, une @Clock, l'@EventHub (source `subagent`) et l'@SessionId de la session principale, qui porte les événements `RunEnded` et `RunInterrupted`. Ajout du lot D6 : l'identifiant de session principale ; chaque schéma est compilé à la construction (refus par `InvalidSchema`).
-  @RunRegistry::start: le nom d'un sous-agent, la tâche et le @CancelHandle de l'appelant ; rend un @RunHandle sans attendre. Ajout du lot D6 : le registre attribue l'@RunId (`run-<n>`, `n` croissant, en sautant tout identifiant déjà connu, et en restant au-dessus des identifiants restaurés) et l'@SessionId du sous-agent `<session principale>-<run>` (décision du développeur principal, 2026-10-30) : deux sessions principales ne donnent jamais la même session de sous-agent.
+  @RunRegistry::start: le nom d'un sous-agent, la tâche et le @CancelHandle de l'appelant ; rend un @RunHandle sans attendre. Dernier paramètre : la cible désignée, `Option<&str>` (`agent-sessions/delegation#FR-19`). Ajout du lot D6 : le registre attribue l'@RunId (`run-<n>`, `n` croissant, en sautant tout identifiant déjà connu, et en restant au-dessus des identifiants restaurés) et l'@SessionId du sous-agent `<session principale>-<run>` (décision du développeur principal, 2026-10-30) : deux sessions principales ne donnent jamais la même session de sous-agent.
   @RunRegistry::resume (ajouté au lot D6, décision du développeur principal, 2026-10-30) : le nom, la tâche, le @CancelHandle de l'appelant et l'@SessionId à reprendre ; rend un @RunHandle. Contrôles dans cet ordre : sous-agent déclaré (sinon `UnknownSubagent`) ; session d'un run restauré de ce même sous-agent (sinon `UnknownSession` portant l'identifiant de session) ; aucun run en cours ayant déjà repris cette session (sinon `DuplicateRun` nommant ce run : une session se reprend une fois tant que le run repris vit). Décision de forme : un refus de session occupée est exprimé par `DuplicateRun` faute de variante dédiée, le run tenant déjà la session étant connu du registre. Décision du développeur principal (2026-10-30, #6 piste (a)) : la reprise consomme le run restauré, qui n'est plus listé par `records` et dont la session ne se reprend plus (`UnknownSession`) ; la vérification de la session et la consommation se font sous le même verrou que l'insertion du nouveau run.
   @RunRegistry::status: un @RunId ; rend un @RunProgress. @RunRegistry::wait: un @RunId ; asynchrone, rend le @SubagentOutcome à la fin du run (réveil après `RunEnded`, sans scrutation). @RunRegistry::cancel: un @RunId. @RunRegistry::records: aucun argument ; les @RunRecord des runs en cours (ceux dont le collecteur n'est pas conclu) et des runs restaurés non encore repris, à persister (`SessionState::run handles`). Ajout du #6 : un run restauré reste listé tant que `resume` ne l'a pas consommé. @RunRegistry::restore: les @RunRecord persistés ; produit un événement `RunInterrupted` par run, puis notifie la source `subagent`.
   @RunRegistry::run_counter (`miryad-org/lymaille#33`, décision du développeur principal du 2026-12-15) : aucun argument ; rend le plus haut numéro attribué ou restauré (0 pour un registre neuf), à persister par l'hôte avec ses @RunRecord. @RunRegistry::restore_run_counter : un numéro ; relève le compteur à ce numéro s'il est plus haut, ne l'abaisse jamais.
@@ -39,6 +39,11 @@ Accepts:
   @run_batch: un `&mut` @TurnRunner (générique), la tâche, le @ResultCollector, le @CancelHandle du run et le nombre maximal de tours (`max_turns: u32`, décision du 2026-10-31 ; @DEFAULT_BATCH_MAX_TURNS vaut 8 ; 0 est traité comme 1) ; asynchrone ; rend `DelegationResult<SubagentOutcome>`.
 
 Returns:
+  Cible d'un run (`agent-sessions/delegation#FR-19`) : `SubagentLauncher::authorize_target(&self, subagent: &str, target: &str) -> DelegationResult<()>`,
+  méthode fournie dont le corps par défaut REFUSE (`DelegationError::Launch`) ; `LaunchRequest::target() -> Option<&str>` ; le `RunRecord` porte la cible
+  (absente à la lecture d'un enregistrement ancien, omise à l'écriture quand il n'y en a pas) et une reprise la rend au lanceur. Une cible est autorisée
+  avant tout enregistrement de run ; vide ou blanche, elle est refusée. Elle n'apparaît dans aucun message d'erreur.
+
   @RunHandle: l'@RunId du run (`run`), sérialisable. Il n'est pas copiable : un @RunId porte une chaîne. @RunRecord: l'@RunId, le nom du sous-agent et l'@SessionId du sous-agent (sérialisable).
   @RunProgress: `Running`, ou `Ended` avec le @SubagentOutcome final.
   @RunRegistry::status: `Running` ou `Ended` ; @RunRegistry::wait : le @SubagentOutcome.
@@ -53,6 +58,7 @@ Raises:
   @DelegationError::Poisoned: verrou du registre ou du collecteur empoisonné. Une issue illisible ne déclenche pas cette erreur dans `status`, `wait` ou `records` : elle est rendue comme échec à raison fixe (voir Must).
 
 Must:
+  Cible, précisions (validation du 2026-12-27) : la reprise redemande `authorize_target` pour la cible enregistrée (contrôles de reprise, autorisation hors verrou, contrôles refaits, puis consommation) ; un refus ou une cible blanche laisse le run restauré, sans numéro ni événement, et ne reprend jamais sans cible. Toute erreur de `authorize_target` est rendue comme `DelegationError::Launch`. Le `Debug` de `RunRecord` et de `LaunchRequest` n'écrit pas la cible.
   @RunRegistry::start rend le handle immédiatement ; le run s'exécute dans une tâche détachée (`tokio::spawn`) ; à sa fin, `RunEnded` (identifiant et issue) est émis, puis un événement `ended` est notifié à l'@EventHub (source `subagent`, donnée : identifiant du run et statut `valid`, `failed`, `cancelled` ou `interrupted`) pour les watchers ; l'attente par @RunRegistry::wait n'est qu'un sucre au-dessus, réveillée à la fin du run, après `RunEnded` (`agent-sessions/delegation#FR-6`).
   Les événements `RunEnded` et `RunInterrupted` portent l'@SessionId de la session principale (argument de @RunRegistry::new) ; `RunInterrupted` porte le run et la session du sous-agent.
   Issue d'un run terminé par le registre : le registre lit toujours l'issue au travers d'une même fonction, `resolve`, pour `status`, `wait`, `records` et l'événement `RunEnded` : tous disent donc la même chose. Si le collecteur d'un run vivant porte une issue que le registre ne retient pas (ci-dessous), l'issue rendue est l'issue fixe correspondante, calculée à la création du run, jamais la raison brute de l'hôte. Si le collecteur ne peut pas être lu (verrou empoisonné), l'issue rendue est un `Failed` à raison fixe « the outcome of the run could not be read ». Si le collecteur est déjà conclu, son issue fait foi ; sinon, si le @CancelHandle du run est annulé, l'issue est `Cancelled` quelle que soit la valeur rendue par le lanceur ; sinon, un lanceur qui rend `Err` ou une issue qui n'est ni `Cancelled` ni `Failed` (`Interrupted` compris, réservé à la restauration) donne `Failed` avec une raison fixe. Ajout du lot D6.
@@ -312,6 +318,10 @@ Scenario: une liste dont un schéma est invalide ne remplace rien
   Then l'erreur est InvalidSchema et l'ancienne liste reste en vigueur
 
 Tasks:
+  [x] 0.8.0 cible : reprise autorisée, erreur et Debug sans cible, tests du nom transmis et des cibles blanches ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] 0.8.0 cible d'un run (FR-19) ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #30 Lot 0.4.0-I : adapter au nouveau vocabulaire et à `agent-sessions#DEC-16` : un sous-agent ne choisit pas ses toolsets, ils sont la liste du ToolsetContext restreinte par sa définition (`agent-sessions/toolsets#FR-25`, `AC-20`) ; la @LaunchRequest et ses tests n'ont plus de liste de modules ; `delegable_subagents` (../toolsets/compat.sdd #10) fournit les sous-agents compatibles. Aucun changement de comportement hors de la sélection des toolsets et du retrait de `delegation` des modules natifs d'un sous-agent.
       Validé le 2026-11-21 (validator, tranche I groupée avec ./runtime.sdd #2) : @LaunchRequest déjà sans liste de modules (champs seuls, `Debug` qui n'expose que subagent/run/resumed, test dédié) ; pad du sous-agent jamais construit par la librairie (le @SubagentLauncher est un trait de l'hôte — rustdoc alignée sur l'`Accepts`, seul changement livré) ; jamais de module `delegate` pour un sous-agent : garde au type (`MainAgent::from_definition` rend `None` pour `Sub`, ./module.sdd) et table ./../modules/native.sdd (`Delegation` seulement pour `Work`). Filtrage de `delegate::agents()` par `delegable_subagents` hors du périmètre de cette tâche : question ouverte en ./module.sdd #3.
   [x] #1 Tests puis implémentation (lot D6), validé le 2026-10-30.
@@ -332,3 +342,23 @@ Tasks:
       Validé le 2026-12-15 (validator PASS ; mutations manuelles tuées ; `SKIP=deny scripts/check` vert, 1674 tests).
   [x] #33 `miryad-org/lymaille#33` point 2 (après #32) : @RunRegistry::set_subagents ; `declared` passe derrière un verrou (même discipline d'empoisonnement que `table`) ; tests d'abord. Le sous-point « un run restauré reste dans `records` sans `resume` » n'est PAS traité ici : décidé en #6 (piste (a)), l'hôte dérive son état.
       Validé le 2026-12-15 (validator PASS ; mutations manuelles tuées ; `SKIP=deny scripts/check` vert, 1674 tests).
+
+Scenario: une cible autorisée suit le run
+  Given un lanceur qui autorise `dev`
+  When un run est démarré avec la cible `dev`, enregistré, restauré sur un registre neuf puis repris
+  Then les deux demandes de lancement portent `dev` ; un enregistrement ancien sans cible se relit
+
+Scenario: un lanceur muet refuse toute cible
+  Given un lanceur qui ne redéfinit pas l'autorisation
+  When un run est démarré avec la cible `dev`, puis sans cible
+  Then le premier est refusé sans run ni lancement ; le second part comme avant
+
+Scenario: droit retiré entre l'enregistrement et la reprise
+  Given un enregistrement restauré avec la cible `prod` et un lanceur qui n'autorise que `dev`
+  When le run est repris
+  Then la reprise est refusée sans lancement, et l'enregistrement restauré reste listé ; de même pour une cible blanche restaurée
+
+Scenario: la cible reste hors des textes
+  Given un lanceur qui refuse par une erreur portant la cible, et un autre qui autorise aussi les cibles vide et blanche
+  When un run est démarré
+  Then l'erreur est `Launch` sans la cible ; les cibles vide et blanche sont refusées malgré l'autorisation ; aucun `Debug` de `RunRecord` ni de `LaunchRequest` n'écrit la cible ; `authorize_target` reçoit le nom du sous-agent

@@ -34,6 +34,7 @@ Raises:
   @SessionError::PendingToolCall: @History::push_user_during_turn alors qu'un appel d'outil attend son résultat.
 
 Must:
+  `Message::User` porte `images` (références, ./image.sdd) : vide par défaut, omis à l'écriture quand il est vide ; `Message::user_with_images` la construit et l'ajout à l'historique les conserve.
   L'historique n'est qu'ajouté : aucun message n'est modifié ni retiré par cette API.
   @History::push_user_during_turn insère un message utilisateur reçu pendant un tour, mais jamais entre un `tool_call` et son
     résultat : tant que des appels attendent leur résultat il rend @SessionError::PendingToolCall et n'ajoute rien ;
@@ -117,6 +118,8 @@ Scenario: l'issue d'un appel est conservée et facultative
   Then le premier se relit sans `outcome`, le second à l'identique ; `outcome` ne part jamais dans la requête au modèle
 
 Tasks:
+  [x] 0.8.0 images : voir ./image.sdd #1.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #152-miryad-core : `ToolResult` porte un champ facultatif `outcome { duration_ms, error }` (absent des états déjà persistés, qui restent lisibles : `serde(default)` et non sérialisé quand absent ; `Message::tool_result` inchangé, un bâtisseur `with_outcome` l'ajoute). `error` est le texte d'échec masqué, absent quand l'appel a réussi. Tests d'abord : aller-retour avec et sans, lecture d'un état ancien.
   [x] #5 `miryad-org/lymaille#26` (lot 0.5.0, `agent-sessions/session#FR-19`, `AC-17`) : tests des deux Scenarios d'horodatage ci-dessus vus échouer, puis implémentation — instant optionnel sur chaque variante de @Message (accesseur en lecture, écriture réservée aux API d'ajout), @Timestamp ajouté aux signatures de @History::push et @History::push_user_during_turn (rupture assumée pour la 0.5.0, même famille que @SessionState::new qui prend déjà un @Timestamp). La version de format est portée par ./format.sdd #4 ; les mutateurs de ../session/state.sdd #12 prennent l'instant en argument.
       Validé le 2026-12-01 (validator, mutants tués sur skip_serializing_if, transmission d'instant et strip de requête ; scripts/check complet vert, 1562 tests). Part hors périmètre régularisée ici sur décision du développeur, à la manière de ../runtime/turn.sdd #12 : la rupture de signature a forcé des adaptations de compilation sans aucune décision de comportement dans ../session/title.rs (un motif `Message::User { content, .. }` en production, six appels de test horodatés), ../agents/summarizer.rs et ./config.rs (appels et motifs de test uniquement). Deux points acceptés par le développeur le 2026-12-01 : le mutant survivant du `skip_serializing_if` porté par la seule variante @Message::System (aucun chemin de production n'empile de System horodaté dans un historique, les variantes sont traitées uniformément) ; « écriture réservée aux API d'ajout » tenue par l'API et la discipline interne (mutateur privé `stamp`, @Message::at() lecture seule), le compilateur ne pouvant interdire la construction par littérale de variante sur une énumération à champs publics.

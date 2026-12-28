@@ -51,6 +51,9 @@ Raises:
   Les échecs du modèle ne sont pas des erreurs de la fonction : ils donnent un @TurnOutput d'issue `Failed` (erreur permanente ou débordement non résolu) après avoir émis `TurnEnded`.
 
 Must:
+  `TurnConfig::with_image_store` donne le port d'images ; `TurnRunner::run_turn_with_images(texte, Vec<ImageData>, annulation)` soumet un tour avec images, `run_turn` gardant son sens (contrôles et fenêtre de renvoi : ../session/image.sdd).
+  `TurnRunner::check_images(&[ImageData]) -> SessionResult<()>` (publique) passe les contrôles de soumission sans rien ranger ni ouvrir de tour : l'hôte refuse
+  ainsi un envoi avant d'y répondre. Mêmes erreurs, même ordre que `run_turn_with_images`.
   @TurnRunner::run_turn_until : après qu'une itération a ajouté les résultats de ses appels d'outils (et vidé la boîte de réception), si la condition d'arrêt est vraie, le tour se termine `Valid` avec pour réponse le contenu masqué du message d'assistant de cette itération (vide le plus souvent), sans nouvelle requête ; l'état est sauvegardé comme à toute fin de tour. Une annulation pendant les outils prime (`Cancelled`). Un message que la boîte de réception ajoute à cette itération est conservé dans l'état et lu au tour suivant : la condition d'arrêt prime sur lui (pour `run_batch`, la boîte d'un sous-agent n'est pas alimentée). La condition n'est évaluée qu'à ce point, jamais avant la première requête ni sur une réponse sans appel d'outil (qui termine déjà le tour).
   Au plus un tour actif par session, selon la porte de tour de @TurnConfig (@TurnLock de ../session/turn_gate.sdd) ; sans porte fournie, @TurnGate, partagée par tous les runners du processus, de sorte qu'un tour est actif au plus une fois par session dans le processus quel que soit le runner. Le permis est demandé (asynchrone) avant tout changement d'état et relâché à la fin du tour, y compris sur annulation ou échec.
   Perte de bail (`agent-sessions/session#FR-17`) : le signal @TurnPermit::lost du permis se lit comme le handle d'annulation du tour, avant chaque requête, pendant l'inférence et pendant un script. Annulé, il arrête le tour comme une annulation (aucun appel d'outil sans résultat dans l'historique en mémoire), l'issue est `Cancelled`, l'événement `TurnLeaseLost` est émis une fois avant `TurnEnded`, et @SessionStore::save n'est pas appelé pour ce tour : une autre réplique peut déjà tenir la session, et la reprise est la dernière sauvegarde, comme après un arrêt brutal. Le signal est lu une dernière fois juste avant la sauvegarde de fin de tour ; annulé, la sauvegarde est omise et l'issue est `Cancelled`, même si la réponse était terminée. Le @TurnOutput ne porte aucune erreur : l'hôte distingue la perte par l'événement et restaure la session depuis le stockage plutôt que de réutiliser le runner.
@@ -442,6 +445,8 @@ Scenario: l'événement d'un tool natif est borné et masqué
   Then chaque texte de l'événement (arguments compris) et `outcome.error` sont masqués et bornés par le plafond de rendu de la @Budget
 
 Tasks:
+  [x] 0.8.0 images : voir ../session/image.sdd #2.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.7.6 débit de décodage (../session/event.sdd, `tokens_per_second_milli`) : les quatre Scenario « TurnStats porte les mesures du tour » et « le débit … », tests d'abord.
   [x] 0.7.5 corrections de validation : `outcome` sur l'appel sans `script` ; arguments texte de l'événement natif bornés (`truncate_middle`, même plafond) ; `outcome.error` borné de même,
     script compris ; tests de masquage et de borne d'abord. Un tool INCONNU ne porte pas d'`outcome` (rien n'a été exécuté).

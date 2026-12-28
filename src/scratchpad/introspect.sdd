@@ -65,12 +65,32 @@ Must:
   Les fonctions du socle sont attribuées à leur groupe par la différence des signatures du moteur avant et après chaque enregistrement (N1 de la demande à `vynil-core`, livrée) ; les fonctions d'un module présenté le sont par son nom. Les signatures et les commentaires viennent des métadonnées de Rhai (feature `metadata`) : `json_encode(value: Dynamic) -> string` et non `json_encode(Dynamic)`. Les champs lus du JSON de métadonnées sont ceux de Rhai (`name`, `signature`, `numParams`, `docComments`) ; ils sont à confirmer à l'implémentation.
   Les fonctions définies par le LLM se lisent à chaque appel depuis l'état partagé (accès `Public` seulement ; les `private` ne se listent pas), avec leurs commentaires `///` comme documentation.
   @Catalog est construit une fois à la construction du moteur ; seul l'état partagé de @IntrospectionSource change ensuite. L'état partagé est protégé par un verrou dont l'empoisonnement est récupéré (jamais de panique).
-  `find` : la requête est découpée en mots (séparés par des blancs) ; un élément correspond quand chaque mot apparaît, sans tenir compte de la casse, dans son chemin, sa signature, sa documentation ou sa description. Les résultats sont triés : correspondance exacte du nom ou du chemin d'abord, puis nom contenant le mot, puis le reste, puis ordre alphabétique du chemin ; au plus 50 résultats. Une requête vide ou blanche est une erreur de script. La recherche porte sur les fonctions, modules, toolsets et skills de la session, jamais sur un élément non listé (`agent-sessions/scratchpad#AC-2`).
+  `find` : la requête est découpée en mots (séparés par des blancs) ; un élément correspond quand chaque mot apparaît, sans tenir compte de la casse, dans son chemin, sa signature, sa documentation ou sa description. Les résultats sont triés : correspondance exacte du nom ou du chemin d'abord, puis nom contenant le mot, puis le reste, puis ordre alphabétique du chemin ; au plus 50 résultats. Une requête vide ou blanche est une erreur de script. Quand aucun élément ne contient tous les mots, `find` rend les correspondances partielles : seuls comptent alors les mots d'au moins trois caractères, un élément doit en contenir au moins un, les résultats sont triés par nombre de mots contenus décroissant puis comme ci-dessus, et la même borne s'applique. La recherche porte sur les fonctions, modules, toolsets et skills de la session, jamais sur un élément non listé (`agent-sessions/scratchpad#AC-2`).
   `modules()`, `functions(nom)`, `find`, le message d'une origine inconnue et les suggestions lisent la même liste de noms de modules, @Catalog::module_names : un module y figure si et seulement si le catalogue le liste. Aucun de ces chemins ne lit la présentation pour les modules.
   @limits_notice rend un texte anglais court qui contient, au minimum : les fonctions définies par `fn` ne voient pas les variables du scope mais reçoivent leurs arguments (et lisent le ToolsetContext par `session_context()`) ; une closure ou un pointeur de fonction fonctionne dans la session mais est perdu à la restauration (il n'est pas persisté), définir une `fn` pour ce qu'il faut garder ; `const` n'existe pas ; aucune limite d'opérations ni de durée : le modèle borne lui-même ses boucles, il ne peut pas interrompre un script (seule l'annulation de l'hôte l'arrête, et il ne la déclenche pas) ; le plafond de rendu en caractères et les plafonds de mémoire de la session (valeurs de ./limits.sdd, écrites lisiblement : `16 MiB`, `1 000 000`, `100 000`) ; un résultat tronqué se réduit en extrayant la partie utile avec les fonctions de ./format.sdd. Le skill intégré de `toolsets` (`agent-sessions/toolsets#FR-18`) l'embarque.
   Documentation d'une fonction (`miryad-org/lymaille#40`) : rhai fusionne les lignes `///` consécutives qui précèdent une fonction écrite en Rhai en UNE seule chaîne, jointes par `\n`, chaque ligne gardant son marqueur. La documentation se lit donc ligne à ligne : chaque entrée des commentaires est découpée en lignes, chacune est débarrassée de son marqueur `///`, puis rognée (rhai a déjà retiré l'indentation de chaque ligne du commentaire : aucun retrait de blancs de tête n'est écrit ici, un mutant dessus serait équivalent) ; les lignes vides sont écartées ; le reste est joint par `\n`. Aucun marqueur `///` n'atteint le LLM, et la ligne `Usage: ` est reconnue à n'importe quelle position de la documentation.
   Ligne d'usage (`agent-sessions/scratchpad#FR-14`) : une ligne de documentation qui commence par `Usage: ` (sans espace de tête, une seule par fonction ; la première gagne) déclare l'appel attendu de la fonction. @FunctionEntry::usage rend ce qui suit le préfixe, sans espace de fin, ou rien si aucune ligne ne commence ainsi ou si le texte est vide. La ligne reste dans la documentation que `functions()` et `find` rendent, inchangée ; elle est lue ici et nulle part ailleurs (la correspondance se fait à la construction du catalogue, pas à chaque erreur). Cela vaut pour les fonctions de tout module présenté, MCP ou non (`agent-sessions/modules#FR-12` écrit la sienne). Une fonction non présentée n'a pas d'entrée et donc pas de ligne d'usage visible.
   Les fonctions d'introspection n'écrivent ni ne lisent rien d'autre que cet état : pas de E/S, pas d'horloge.
+
+Scenario: sans correspondance complète, les plus proches
+  Given un skill `sandbox-start` décrit « démarrer une sandbox » et un skill `deploy` décrit « déployer » sans le mot sandbox
+  When un script évalue `find("relancer la sandbox")`
+  Then `sandbox-start` est rendu et pas `deploy` ; `find("zzz introuvable")` rend un tableau vide
+
+Scenario: le repli ignore les mots courts
+  Given un skill dont seule la description contient « ab » et un skill décrit « abc »
+  When un script évalue `find("ab zzz")` puis `find("abc zzz")`
+  Then un tableau vide, puis le skill « abc » : deux caractères ne comptent pas, trois comptent
+
+Scenario: le repli classe par nombre de mots, puis par rang, puis par chemin
+  Given des skills contenant respectivement deux et un des mots de la requête, et deux à égalité dont l'un porte le premier mot dans son nom
+  When un script évalue `find` avec ces mots et un mot inconnu
+  Then celui à deux mots précède ; à égalité, celui nommé par le premier mot précède, puis l'ordre des chemins
+
+Scenario: le repli respecte la borne
+  Given soixante skills contenant un mot de la requête
+  When un script évalue `find` avec ce mot et un mot inconnu
+  Then cinquante résultats
 
 Scenario: la recherche rend les fonctions et les skills limités aux modules listés
   Given une présentation avec un module `grafana` qui expose `loki_query` documenté comme `Runs a Loki query`, un skill `loki-debug`, et un module `other` qui expose `loki_secret`, enregistré après le catalogue (étape non listée)
@@ -181,6 +201,8 @@ Scenario: les blancs de tête et les lignes `///` vides d'une fonction écrite e
   Then la documentation n'a ni blanc de tête ni ligne vide, et ses lignes non vides sont jointes par `\n`
 
 Tasks:
+  [x] `find` sans correspondance complète (Scenario « les plus proches ») ; test d'abord.
+      Validé 2026-12-27 : validator Sonnet ; dernier écart (départage par chemin) vérifié par mutation.
   [x] #14 Revue 0.4.0, point A : les modules statiques du moteur au moment du catalogue (présentés et enregistrés par une étape d'enregistrement, par exemple `delegate`, `result`, `todo`) sont catalogués sous `Origin::Module(nom)` ; @Catalog::module_names est la seule liste de noms lue par `modules()`, `functions(nom)`, `find`, le message d'origine inconnue et les suggestions. Aucune API publique nouvelle ; `Presentation::with_module` reste `pub(crate)` (`agent-sessions#DEC-16`). Décision actée par le développeur principal. Tests : deux Scenarios de ./engine.sdd (listé et cherchable ; non listé, appelable seulement). Fixture de la recherche : `other` est enregistré après le catalogue.
       Validé le 2026-11-22 (validator : PASS ; trois retouches du développeur principal : libellés LLM « module », commentaires Scenario en français, visibilité crate documentée dans ./modules.sdd).
   [x] #13 Lot 0.4.0-B : le moteur de session n'enregistrant plus le groupe hôte (./engine.sdd #18), @Origin n'a plus de variante pour `host` côté socle (`Origin::Core("host")`) ; @Origin::Host (les fermetures de l'hôte) est inchangé ; retirer des Scenarios et des tests l'attribution au groupe hôte du socle, et vérifier par test qu'aucune fonction `host` brute (`get_env`, `file_*`, `shell_*`) ne figure au catalogue de session.

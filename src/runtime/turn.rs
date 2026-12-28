@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::num::NonZeroU64;
+use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -19,10 +20,11 @@ use crate::clock::{Clock, Timestamp};
 use crate::context::{Budget, CompactionStrategy, UsageTracker, estimate_tokens, replayed_reasoning};
 use crate::scratchpad::{RunEnv, RunStatus, Scratchpad, truncate_middle};
 use crate::session::{
-    Backoff, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History, Message,
-    NativeTool, Outcome, Reasoning, Redactor, RunSignals, Segment, SegmentContext, SessionEdits,
-    SessionError, SessionResult, SessionState, SessionStore, SleepOutcome, TokenCounters, ToolCall,
-    ToolOutcome, TurnGate, TurnId, TurnLock,
+    Backoff, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History,
+    IMAGE_UNAVAILABLE_MENTION, ImageData, ImageRef, ImageStore, KEPT_IMAGE_TURNS, Message, NativeTool,
+    Outcome, Reasoning, Redactor, RunSignals, Segment, SegmentContext, SessionEdits, SessionError, SessionId,
+    SessionResult, SessionState, SessionStore, SleepOutcome, TokenCounters, ToolCall, ToolOutcome, TurnGate,
+    TurnId, TurnLock,
 };
 
 /// Name of the native tool that runs a script in the scratchpad of the session.
@@ -33,6 +35,10 @@ const DEFAULT_MAX_STEPS: u32 = 200;
 
 /// Safety margin, in percent, of the local estimates of the context size.
 const ESTIMATE_MARGIN_PERCENT: u64 = 10;
+
+/// Characters counted for an image actually sent, in the estimate of a request (`agent-sessions/vision#OI-3`,
+/// `src/session/image.sdd`): a flat rate, because the bytes of an image do not follow the tokenizer of the text.
+const SENT_IMAGE_CHARS: u64 = 4_000;
 
 /// Response of a turn that reached its maximum number of model iterations.
 const MAX_STEPS_MESSAGE: &str = "The turn was stopped: the maximum number of model calls was reached.";
@@ -87,6 +93,54 @@ impl UserInbox {
     }
 }
 
+/// The dyn-compatible bridge of [`ImageStore`] that the configuration holds: [`ImageStore`] returns its futures
+/// through `impl Future`, which a trait object cannot erase, so every method boxes its future here. The public trait
+/// stays used through a generic parameter only; the host never sees this bridge (`agent-sessions/vision#DEC-1`).
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
+)]
+pub(crate) trait ImagePort: Send + Sync {
+    /// Boxes [`ImageStore::put`].
+    fn put_image<'port>(
+        &'port self,
+        session: &'port SessionId,
+        image: &'port ImageData,
+    ) -> PortFuture<'port, SessionResult<ImageRef>>;
+
+    /// Boxes [`ImageStore::get`].
+    fn get_image<'port>(
+        &'port self,
+        session: &'port SessionId,
+        image: &'port ImageRef,
+    ) -> PortFuture<'port, SessionResult<Vec<u8>>>;
+}
+
+/// The boxed future used by the image port bridge.
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
+)]
+pub(crate) type PortFuture<'port, T> = Pin<Box<dyn Future<Output = T> + Send + 'port>>;
+
+impl<T: ImageStore + ?Sized> ImagePort for T {
+    fn put_image<'port>(
+        &'port self,
+        session: &'port SessionId,
+        image: &'port ImageData,
+    ) -> PortFuture<'port, SessionResult<ImageRef>> {
+        Box::pin(self.put(session, image))
+    }
+
+    fn get_image<'port>(
+        &'port self,
+        session: &'port SessionId,
+        image: &'port ImageRef,
+    ) -> PortFuture<'port, SessionResult<Vec<u8>>> {
+        Box::pin(self.get(session, image))
+    }
+}
+
 /// Configuration of a turn runner: the collaborators shared with the host and the limits of a turn.
 #[non_exhaustive]
 pub struct TurnConfig {
@@ -99,6 +153,7 @@ pub struct TurnConfig {
     max_steps: u32,
     agent: Option<String>,
     turn_lock: Arc<dyn TurnLock>,
+    image_store: Option<Arc<dyn ImagePort>>,
 }
 
 impl std::fmt::Debug for TurnConfig {
@@ -132,6 +187,7 @@ impl TurnConfig {
             max_steps: DEFAULT_MAX_STEPS,
             agent: None,
             turn_lock: Arc::clone(&GATE),
+            image_store: None,
         }
     }
 
@@ -165,6 +221,16 @@ impl TurnConfig {
     #[must_use]
     pub fn with_turn_lock(mut self, turn_lock: Arc<dyn TurnLock>) -> Self {
         self.turn_lock = turn_lock;
+        self
+    }
+
+    /// Sets the image port of the host: where the bytes of the images a turn is submitted with are stored
+    /// (`agent-sessions/vision#DEC-1`). Without it, a turn submitted with images is refused with
+    /// `StoreUnavailable` before anything else (`agent-sessions/vision#FR-3`).
+    #[must_use]
+    pub fn with_image_store<I: ImageStore + 'static>(mut self, image_store: Arc<I>) -> Self {
+        let erased: Arc<dyn ImagePort> = image_store;
+        self.image_store = Some(erased);
         self
     }
 }
@@ -430,11 +496,14 @@ struct TurnRun {
     /// (`agent-sessions/session#FR-22`). Distinct from `steps`, which limits the iterations of the loop.
     stats: Stats,
     backoff: Backoff,
+    /// The image references the turn submitted at admission: the references the loop knows of the running turn,
+    /// whose images leave the window rule only during it (`src/session/image.sdd`).
+    submitted_images: Vec<ImageRef>,
 }
 
 /// Emits the events of a session, dated by the shared clock.
 struct Emitter {
-    session: crate::session::SessionId,
+    session: SessionId,
     clock: Arc<dyn Clock>,
     sink: Arc<dyn EventSink>,
 }
@@ -628,7 +697,7 @@ fn segment_messages(history: &History) -> &[Message] {
 fn without_instant(message: &Message) -> Message {
     match message {
         Message::System { content, .. } => Message::system(content),
-        Message::User { content, .. } => Message::user(content),
+        Message::User { content, images, .. } => Message::user_with_images(content, images.clone()),
         Message::Assistant {
             content,
             reasoning,
@@ -645,6 +714,37 @@ fn without_instant(message: &Message) -> Message {
         Message::Boundary { kind, .. } => Message::boundary(*kind),
         Message::Discarded { cause, reasoning, .. } => Message::discarded(*cause, reasoning.clone()),
     }
+}
+
+/// The content `text` followed by the unavailable mention, separated by a space when `text` is not empty
+/// (`agent-sessions/vision#FR-4`).
+fn with_unavailable_mention(text: &str) -> String {
+    if text.is_empty() {
+        IMAGE_UNAVAILABLE_MENTION.to_owned()
+    } else {
+        format!("{text} {IMAGE_UNAVAILABLE_MENTION}")
+    }
+}
+
+/// For each message, the number of completed turns that follow it: a completed turn is an assistant message
+/// without a tool call and with non-empty text (`src/session/image.sdd`). A cancelled or failed turn appends no
+/// such message, so it never counts; messages deposited during a turn and the reminders of the loop are user
+/// messages, and never count either.
+fn completed_turns_after(messages: &[Message]) -> Vec<usize> {
+    let mut counts = vec![0; messages.len()];
+    let mut running = 0usize;
+    for (count, message) in counts.iter_mut().rev().zip(messages.iter().rev()) {
+        *count = running;
+        if let Message::Assistant {
+            content, tool_calls, ..
+        } = message
+            && tool_calls.is_empty()
+            && !content.trim().is_empty()
+        {
+            running = running.saturating_add(1);
+        }
+    }
+    counts
 }
 
 /// The same JSON value with every string bounded by [`truncate_middle`] under `cap` characters, as the texts of an
@@ -921,6 +1021,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             reasoning_emitted: 0,
             stats: Stats::default(),
             backoff: Backoff::new(),
+            submitted_images: Vec::new(),
         };
         self.emitter.emit(EventKind::TurnStarted { turn });
         let finish = match self.drive(&mut run, text, stop).await {
@@ -966,6 +1067,118 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             response,
             calls: run.calls,
         })
+    }
+
+    /// Runs one turn for the message `text` with the images `images`, under the cancellation handle `cancel` of the
+    /// turn. The submission checks run before anything else — no event, no model call, no storing, and the session is
+    /// left untouched on any refusal (`agent-sessions/vision#FR-3`, `FR-4`); then every image is stored through the
+    /// host port, the message is appended to the history with the references the port gave it, and the turn runs
+    /// like [`Self::run_turn`], which keeps its meaning (`agent-sessions/vision#FR-1`, `DEC-1`). An empty image list
+    /// carries no image: no check runs, and the turn runs like [`Self::run_turn`].
+    ///
+    /// The bytes of an image never enter a lymaille error, trace, event or `Debug`. The `rig-core` dependency the
+    /// `rig` feature drives does log the body of every request at the `TRACE` level, images included as text: the
+    /// host that enables that level sets the filter itself, to keep image bytes out of its logs
+    /// (`agent-sessions/vision#FR-8`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::Image`] when the submission is refused: the profile does not declare vision, the host
+    /// provided no image store, an image is empty, above the maximum image size, or its first bytes do not match its
+    /// declared media type. [`SessionError::TurnActive`] when a turn is already active for the session,
+    /// [`SessionError::TurnLock`] when the turn gate of the host fails, and [`SessionError::Store`] when the port
+    /// fails to store an image or the save at the end of the turn fails.
+    pub async fn run_turn_with_images(
+        &mut self,
+        text: &str,
+        images: Vec<ImageData>,
+        cancel: &CancelHandle,
+    ) -> SessionResult<TurnOutput> {
+        ImageData::check_submission(self.profile.vision(), self.config.image_store.is_some(), &images)?;
+        let permit = self.config.turn_lock.try_begin(self.state.id().clone()).await?;
+        let lost = permit.lost();
+        let turn = self
+            .state
+            .signals()
+            .keys()
+            .next_back()
+            .map_or(TurnId::new(1), |last| last.next());
+        let mut run = TurnRun {
+            turn,
+            cancel: TurnCancel::new(cancel, &self.config.cancel, &lost),
+            started: self.config.clock.now(),
+            overrun_sent: false,
+            steps: 0,
+            calls: 0,
+            rhai_errors: 0,
+            empty_retry: false,
+            reasoning_emitted: 0,
+            stats: Stats::default(),
+            backoff: Backoff::new(),
+            submitted_images: Vec::new(),
+        };
+        self.emitter.emit(EventKind::TurnStarted { turn });
+        let finish = match self.drive_with_images(&mut run, text, images, &|| false).await {
+            Ok(finish) => finish,
+            // A failure of the loop after `TurnStarted` finalizes the turn as it is prescribed for `run_turn`.
+            Err(error) => {
+                drop(permit);
+                self.fail_after_started(&run, turn);
+                return Err(error);
+            }
+        };
+        // The last reading of the lease-loss signal, just before the save, as in `run_turn_until`.
+        let lease_lost = lost.is_cancelled();
+        let (outcome, response) = if lease_lost {
+            (Outcome::Cancelled, String::new())
+        } else {
+            (finish.outcome, finish.response)
+        };
+        // A turn with images that ends without a valid answer never sends them again: the references it submitted
+        // are marked withheld in the history, before the save of the turn, and the mark survives the save and the
+        // restore (`src/session/image.sdd`).
+        if outcome != Outcome::Valid && !run.submitted_images.is_empty() {
+            self.state.mark_images_withheld(&run.submitted_images);
+        }
+        self.record_signals(&run, outcome);
+        let mut saved = Ok(());
+        if lease_lost {
+            self.emitter.emit(EventKind::TurnLeaseLost { turn });
+        } else {
+            if let Some(hook) = &self.before_save {
+                hook(&mut self.state);
+            }
+            saved = self.store.save(&self.state).await;
+        }
+        drop(permit);
+        self.emitter.emit(self.turn_stats_event(&run, turn));
+        self.emitter.emit(EventKind::TurnEnded {
+            turn,
+            outcome,
+            response: response.clone(),
+        });
+        saved?;
+        Ok(TurnOutput {
+            outcome,
+            response,
+            calls: run.calls,
+        })
+    }
+
+    /// Runs the submission checks of an image submission without storing anything and without opening a turn: the
+    /// profile must declare vision, the host must have provided the image store, and every image must not be empty,
+    /// must not exceed [`crate::session::MAX_IMAGE_BYTES`], and its first bytes must match its declared media type.
+    /// The checks are the ones [`Self::run_turn_with_images`] runs first, in the same order, so the host can refuse
+    /// a send before replying to it (`src/runtime/turn.sdd`). An empty list carries no image: no check runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::Image`] wrapping [`crate::session::ImageError::VisionNotDeclared`],
+    /// [`crate::session::ImageError::StoreUnavailable`], [`crate::session::ImageError::EmptyImage`],
+    /// [`crate::session::ImageError::TooLarge`] or [`crate::session::ImageError::MediaTypeMismatch`]; no error
+    /// carries the bytes of an image. Nothing is stored, no event is emitted, and the session is left untouched.
+    pub fn check_images(&self, images: &[ImageData]) -> SessionResult<()> {
+        ImageData::check_submission(self.profile.vision(), self.config.image_store.is_some(), images)
     }
 
     /// The `TurnStats` event of the turn, measured from its start to now (`agent-sessions/session#FR-22`).
@@ -1014,6 +1227,32 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         if let Some(finish) = self.admit(run, text).await? {
             return Ok(finish);
         }
+        self.iterate(run, stop).await
+    }
+
+    /// The iterations of a turn whose user message carries images: the message is admitted first — every image is
+    /// stored through the host port and the message is appended with its references — then the same iterations as
+    /// [`Self::drive`] (`agent-sessions/vision#FR-1`, `DEC-1`).
+    async fn drive_with_images(
+        &mut self,
+        run: &mut TurnRun,
+        text: &str,
+        images: Vec<ImageData>,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> SessionResult<Finish> {
+        if let Some(finish) = self.admit_images(run, text, images).await? {
+            return Ok(finish);
+        }
+        self.iterate(run, stop).await
+    }
+
+    /// The iterations shared by every drive: each one checks before a request, calls the model, and handles the
+    /// response, until a final response without tool call or a stop.
+    async fn iterate(
+        &mut self,
+        run: &mut TurnRun,
+        stop: &(dyn Fn() -> bool + Sync),
+    ) -> SessionResult<Finish> {
         loop {
             if let Some(finish) = self.begin_iteration(run).await {
                 return Ok(finish);
@@ -1044,6 +1283,53 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         }
         self.state
             .push_message(Message::user(text), self.config.clock.now());
+        self.tokens.added(message);
+        self.drain_inbox()?;
+        Ok(None)
+    }
+
+    /// Checks the incoming message with images against the budget, compacts first when it would not fit, stores every
+    /// image through the host port, and appends the message with the references the port gave it
+    /// (`agent-sessions/vision#DEC-1`). The estimate of the message counts [`SENT_IMAGE_CHARS`] characters per image
+    /// submitted, exactly as the request estimate does (`src/session/image.sdd`): an admission too large compacts
+    /// before the message is placed, or is refused. The submission refusals ran before the turn began; a failure of
+    /// the port here is a [`SessionError::Store`].
+    async fn admit_images(
+        &mut self,
+        run: &mut TurnRun,
+        text: &str,
+        images: Vec<ImageData>,
+    ) -> SessionResult<Option<Finish>> {
+        let image_chars = u64::try_from(images.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(SENT_IMAGE_CHARS);
+        let message = self.tokens.estimate(chars_of(text).saturating_add(image_chars));
+        let system = self.tokens.estimate(context_chars(&self.context));
+        if self.config.budget.check_user_message(system, message).is_err() {
+            return Ok(Some(Finish::failed()));
+        }
+        let due = self
+            .config
+            .budget
+            .needs_compaction(self.tokens.session().saturating_add(message));
+        if due && let Some(finish) = self.compact(run).await {
+            return Ok(Some(finish));
+        }
+        // The submission check refused a missing port before the turn began, and an empty list carries no image:
+        // the port is needed only once there is an image to store.
+        let mut references = Vec::with_capacity(images.len());
+        if let Some(port) = self.config.image_store.as_deref() {
+            for image in &images {
+                references.push(port.put_image(self.state.id(), image).await?);
+            }
+        }
+        self.state.push_message(
+            Message::user_with_images(text, references.clone()),
+            self.config.clock.now(),
+        );
+        // The references the loop stored for this turn: the images of these references leave the window rule only
+        // during the running turn (`src/session/image.sdd`).
+        run.submitted_images = references;
         self.tokens.added(message);
         self.drain_inbox()?;
         Ok(None)
@@ -1126,32 +1412,131 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         }
     }
 
+    /// The bytes of the images the request must carry, parallel to `messages`: entry `i` holds the bytes of the
+    /// images of message `i` to send, in the order of its references.
+    ///
+    /// The window counts turns, not messages (`src/session/image.sdd`): a message sends its images during the turn
+    /// that submitted them — the references the loop knows — and once more while exactly one completed turn follows
+    /// it, a completed turn being an assistant message without a tool call and with non-empty text. The images of a
+    /// turn left without an answer (a failure, a cancellation) never leave again: the turn marks the references it
+    /// submitted withheld in the history, before its save, and a withheld reference is never read back again,
+    /// whatever the completed turns that follow its message and after a restore. Messages deposited during a turn
+    /// and the reminders of the loop are user messages, never turns. An image is read back by the port only while
+    /// its message stays inside the window, and only when the profile of the turn sees (`agent-sessions/vision#FR-1`).
+    /// Beyond the window, or when the profile does not see, the references stay and the provider writes the
+    /// `[image]` mention. A reference that fails to read back leaves the message of the request and the message
+    /// carries [`IMAGE_UNAVAILABLE_MENTION`] instead, so the provider does not write a second mention
+    /// (`agent-sessions/vision#FR-4`); the warning carries no image identifier nor byte. The history is never
+    /// touched: only this copy of the request changes.
+    async fn request_images(&self, messages: &mut [Message], submitted: &[ImageRef]) -> Vec<Vec<ImageData>> {
+        let mut images: Vec<Vec<ImageData>> = messages.iter().map(|_| Vec::new()).collect();
+        if !self.profile.vision() {
+            return images;
+        }
+        let completed_after = completed_turns_after(messages);
+        for ((index, message), completed) in messages.iter_mut().enumerate().zip(completed_after) {
+            let Message::User {
+                content,
+                images: references,
+                ..
+            } = message
+            else {
+                continue;
+            };
+            // The running turn sends the images it submitted, whatever the turns that follow their message; the
+            // next turn sends them once more, while exactly one completed turn follows it. A message carrying a
+            // withheld reference leaves the request untouched — the loop marks the references of a turn together,
+            // when it ends without a valid answer — so its references stay and the provider writes the `[image]`
+            // mention for each.
+            let withheld = references.iter().any(ImageRef::withheld);
+            let submitted_here = references
+                .iter()
+                .any(|reference| submitted.iter().any(|known| known.id() == reference.id()));
+            let kept = !withheld && (submitted_here || completed == KEPT_IMAGE_TURNS.saturating_sub(1));
+            if !kept || references.is_empty() {
+                continue;
+            }
+            let (text, kept_references, sent) = self.image_message(content, references).await;
+            *message = Message::user_with_images(text, kept_references);
+            if let Some(slot) = images.get_mut(index) {
+                *slot = sent;
+            }
+        }
+        images
+    }
+
+    /// The content, the kept references and the bytes to send of one user message, after the read-back of its
+    /// images: a reference that fails to read back leaves the message and the content carries
+    /// [`IMAGE_UNAVAILABLE_MENTION`] in its place (`agent-sessions/vision#FR-4`).
+    async fn image_message(
+        &self,
+        content: &str,
+        references: &[ImageRef],
+    ) -> (String, Vec<ImageRef>, Vec<ImageData>) {
+        let mut text = content.to_owned();
+        let mut kept_references: Vec<ImageRef> = Vec::new();
+        let mut sent: Vec<ImageData> = Vec::new();
+        for reference in references {
+            if let Some(bytes) = self.read_back(reference).await {
+                kept_references.push(reference.clone());
+                sent.push(ImageData::new(reference.media_type(), bytes));
+            } else {
+                tracing::warn!(
+                    "an image could not be read back; the request carries the unavailable mention in its place"
+                );
+                text = with_unavailable_mention(&text);
+            }
+        }
+        (text, kept_references, sent)
+    }
+
+    /// The bytes the port reads back for `reference`, or `None` when the read-back fails or no port is configured:
+    /// without a port the read-back cannot happen, the image is unavailable like a failed read.
+    async fn read_back(&self, reference: &ImageRef) -> Option<Vec<u8>> {
+        match self.config.image_store.as_ref() {
+            Some(port) => port.get_image(self.state.id(), reference).await.ok(),
+            None => None,
+        }
+    }
+
     /// The request for the model: the segment context, the messages of the segment and the replayed reasoning, with the
     /// estimate of its size in tokens. Discarded messages never enter the request, and their reasoning is never
-    /// replayed (`agent-sessions/session#FR-16`).
-    fn build_request(&self) -> (InferenceRequest, u64) {
+    /// replayed (`agent-sessions/session#FR-16`). The images of the kept user messages are read back by the port and
+    /// carried by the request; the estimate counts [`SENT_IMAGE_CHARS`] characters per image actually sent
+    /// (`src/session/image.sdd`).
+    async fn build_request(&self, submitted: &[ImageRef]) -> (InferenceRequest, u64) {
         let context = self
             .state
             .segments()
             .last()
             .map_or(&self.context, Segment::context);
-        let messages: Vec<Message> = segment_messages(self.state.history())
+        let mut messages: Vec<Message> = segment_messages(self.state.history())
             .iter()
             .filter(|message| !matches!(message, Message::Discarded { .. }))
             .map(without_instant)
             .collect();
+        let images = self.request_images(&mut messages, submitted).await;
         let reasoning = replayed_reasoning(&messages, self.profile.replay())
             .into_iter()
             .map(Option::<&Reasoning>::cloned)
             .collect();
-        let chars = context_chars(context).saturating_add(messages_chars(&messages));
+        let sent = images
+            .iter()
+            .fold(0usize, |total, bytes| total.saturating_add(bytes.len()));
+        let image_chars = u64::try_from(sent)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(SENT_IMAGE_CHARS);
+        let chars = context_chars(context)
+            .saturating_add(messages_chars(&messages))
+            .saturating_add(image_chars);
         let request = InferenceRequest::new(
             self.profile.clone(),
             context.system_prompt().to_owned(),
             messages,
             context.tool_definitions().to_vec(),
             reasoning,
-        );
+        )
+        .with_images(images);
         (request, self.tokens.estimate(chars))
     }
 
@@ -1162,7 +1547,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             if run.cancel.is_cancelled() {
                 return Inference::End(Finish::cancelled());
             }
-            let (request, estimated) = self.build_request();
+            let (request, estimated) = self.build_request(&run.submitted_images).await;
             run.calls = run.calls.saturating_add(1);
             let attempt_started = self.config.clock.now();
             let outcome = self.attempt(run, request).await;
@@ -1620,6 +2005,10 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         }
     }
 }
+
+#[cfg(test)]
+#[path = "turn_image_tests.rs"]
+mod turn_image_tests;
 
 #[cfg(test)]
 mod tests {

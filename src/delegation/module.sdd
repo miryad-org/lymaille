@@ -25,7 +25,7 @@ Accepts:
   @result_module: le @ResultCollector partagé du run ; rend le @rhai::Module `result`.
 
 Returns:
-  Module `delegate` : `agents()` rend la liste des noms de sous-agents que la définition autorise ; `start(nom, tâche)` rend l'identifiant du run (texte) sans attendre ; `status(id)` rend une table `#{state, ...}` (`running`, `valid`, `failed`, `cancelled`, `interrupted`) ; `wait(id)` rend la table finale (`state`, `result`, `errors`, `reason`) en attendant la fin ; `cancel(id)` ; `capacity()` rend la capacité courante de sous-agents parallélisables (entier), relue à chaque appel.
+  Module `delegate` : `agents()` rend la liste des noms de sous-agents que la définition autorise ; `start(nom, tâche)` rend l'identifiant du run (texte) sans attendre ; `start(nom, tâche, cible)` fait de même sur la cible désignée, refusée si le lanceur ne l'autorise pas (erreur Rhai à texte fixe, sans la cible ni la tâche) ; la documentation de la fonction dit que la cible est définie par l'hôte ; `status(id)` rend une table `#{state, ...}` (`running`, `valid`, `failed`, `cancelled`, `interrupted`) ; `wait(id)` rend la table finale (`state`, `result`, `errors`, `reason`) en attendant la fin ; `cancel(id)` ; `capacity()` rend la capacité courante de sous-agents parallélisables (entier), relue à chaque appel.
   Module `result` : `submit(valeur)` rend `#{accepted: true}` ou `#{accepted: false, errors: [...], corrections_left: n}` ; `corrections_left` vaut 0 pour une soumission `Exhausted` (décision du lot D7 : le run échoue, aucune correction ne reste) ; `fail(raison)` conclut le run en échec.
 
 Raises:
@@ -34,6 +34,7 @@ Raises:
   Sans runtime courant sur le fil : erreur Rhai à texte fixe « no tokio runtime on this thread ... » (voir Must).
 
 Must:
+  La documentation Rhai de `delegate::start` à trois arguments (commentaire de la fonction, lisible par les métadonnées) dit que la cible est définie par l'hôte.
   Un sous-agent n'a pas le module `delegate` : @delegate_module exige un @MainAgent, que seule une définition `Work` produit ; il n'existe pas de chemin de code qui construise le module pour une définition `Sub` ou `Config` (`agent-sessions/delegation#FR-2` : l'impossibilité tient au type).
   `start` ne choisit que parmi `agents()` ; aucune fonction du module n'accorde de toolset ni ne crée de sous-agent.
   Les fonctions sont synchrones et appellent le registre par `vynil_core::rt::block_on` (comme les modules de `modules`) ; sur un runtime `current_thread`, elles rendent l'erreur explicite de `vynil-core`. `start` ne bloque pas sur le run lui-même.
@@ -115,7 +116,20 @@ Scenario: bout en bout, correction dans le même run
   Then le second appel du modèle voit le refus `accepted` à faux avec `corrections_left` à 3, sans la clé ni la valeur soumises, et delegate::wait rend `valid` avec le résultat corrigé
 
 Tasks:
+  [x] 0.8.0 documentation Rhai de `start` avec cible ; modèle : `FuncRegistration::with_comments` de `watch.rs` ; test d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] 0.8.0 `start` à trois arguments (FR-19) ; après ./run.sdd ; test d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [?] #3 Question soulevée à la tranche 0.4.0-I (`run.sdd` #30) : `agents()` liste les sous-agents déclarés par la définition sans filtrage compat — un sous-agent retiré par `delegable_subagents` (../toolsets/compat.sdd) resterait visible du script, son `start` étant refusé par le registre. `Returns` dit « les noms que la définition autorise » ; DEC-16 et `agent-sessions/toolsets#FR-25` (la liste du contexte fait foi) pourraient imposer le filtrage par les sous-agents compatibles. À trancher par le développeur principal : filtrer `agents()` (alors la signature et les cinq paramètres sont à repenser) ou assumer la visibilité des retirés avec refus au `start`.
   [x] #1 Tests puis implémentation (lot D7). Livré le 2026-10-30 : 24 tests de `module.rs`, dont les trois Scenario ajoutés ci-dessus et les tests hors Scenario de `Must`, `Returns` et `Raises`. Tests de comblement ajoutés après l'implémentation (pas de rouge préalable) : `corrections_left_is_zero_on_exhaustion`, `cancel_ends_the_run_as_cancelled`, `cancelling_the_main_session_cancels_the_started_runs`, `a_failed_run_gives_its_state_and_reason_to_wait_and_status`, `an_interrupted_run_gives_its_state_and_reason`, `fail_after_conclusion_is_a_runtime_error`. Ces tests ont été rattachés à des mutants (voir rapport). Case cochée avant la validation écrite : à confirmer par l'orchestrateur.
   [x] #2 Décisions d'implémentation du lot D7 à valider : `MainAgent` par valeur ; `status` d'un run terminé = table de `wait` ; `corrections_left` = 0 pour `Exhausted` ; `result::fail` après conclusion = erreur Rhai ; garde sans runtime ; masquage de la raison par le @Redactor de la session.
       Validé le 2026-10-31 (accord du développeur principal).
+
+Scenario: déléguer sur une cible
+  Given un agent principal autorisant `reviewer` et un lanceur qui autorise `dev`
+  When un script appelle `delegate::start("reviewer", "tâche", "dev")`, puis avec la cible `prod`
+  Then le premier run porte `dev` ; le second est une erreur Rhai et n'existe pas
+
+Scenario: la cible est documentée
+  When les métadonnées des fonctions du module `delegate` sont lues
+  Then `start` à trois arguments porte un commentaire qui nomme la cible et dit qu'elle est définie par l'hôte

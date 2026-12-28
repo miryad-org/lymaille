@@ -30,6 +30,7 @@ Returns:
   @SessionState::display_title: le titre posé s'il existe ; sinon un titre par défaut `<agent> · <contexte> · <date> — <début du premier message>` : l'agent (empreinte exclue, son identifiant), le nom du contexte, la date de début de la session si l'état la porte (omise sinon), et le début du premier message de l'utilisateur (60 caractères, normalisé, masqué par le @Redactor, section omise si la session n'a aucun message). Le tout borné à 120 caractères comme un titre.
 
 Must:
+  Un message de l'utilisateur qui porte des images est rendu par son texte suivi d'une mention `[image]` par référence (./image.sdd).
   Le titre est un texte brut non fiable : jamais de balisage interprété ici, l'hôte l'échappe à l'affichage. Il est masqué par le @Redactor avant d'être posé et avant tout événement ; un secret déclaré n'apparaît ni dans le titre, ni dans `display_title`, ni dans `TitleChanged`.
   Le titre se persiste dans l'état (champ optionnel : un état ancien se relit sans titre ; si la règle de ./format.sdd l'exige, la version mineure du format augmente, jamais la majeure).
   @EventKind::TitleChanged { title } est émis quand un titre est posé (le texte normalisé et masqué).
@@ -67,6 +68,8 @@ Scenario: un état ancien sans titre se relit
   Then title rend None et le reste de l'état est identique
 
 Tasks:
+  [x] 0.8.0 images : la règle ci-dessus, test d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #1 Tests puis implémentation (lot S2), variante `TitleChanged` dans ./event.sdd, déclaration dans ./mod.rs et ré-export dans ../lib.rs ; vérifier dans ./state.sdd ce que l'état porte de la date de début et du contexte, et le signaler (`[?]`) s'il manque.
       Livré le 2026-11-01 (lot S2) : l'état porte `created_at` et le nom du contexte, rien ne manque ; la date est rendue `AAAA-MM-JJ` (UTC) sans dépendance de date.
   [x] Posé à l'implémentation : @SessionState::title, set_title et display_title sont déclarées dans ./state.rs (le lint `multiple_inherent_impl` interdit un second bloc `impl SessionState`) et délèguent aux fonctions de ./title.rs ; le champ `title` y est un `Option<String>` omis de la sortie quand il est absent, sans changer la version de format (champ optionnel : la mineure reste 1.0). @normalize_title est ré-exporté à la racine de la crate.

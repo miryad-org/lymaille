@@ -568,39 +568,72 @@ impl IntrospectionSource {
     }
 
     /// `find(query)`: the presented elements whose path, signature, documentation or description holds every word of the
-    /// query, ignoring case; the exact names first, then the names containing the first word, then the rest.
+    /// query, ignoring case; the exact names first, then the names containing the first word, then the rest. When no
+    /// element holds every word, the closest ones: those holding the most words of at least three characters, an element
+    /// must hold at least one of them, sorted by that count descending and then as above. The same bound applies.
     fn find(&self, query: &str) -> Result<Array, Box<EvalAltResult>> {
         let words: Vec<String> = query.split_whitespace().map(str::to_lowercase).collect();
         let Some(first) = words.first().cloned() else {
             return Err(Box::<EvalAltResult>::from("find: the query is empty"));
         };
         let whole = query.trim().to_lowercase();
-        let mut found: Vec<(usize, Found)> = self
-            .candidates()
-            .into_iter()
+        let rank = |candidate: &Found| -> usize {
+            let name = candidate.name.to_lowercase();
+            let path = candidate.path.to_lowercase();
+            if name == whole || path == whole {
+                0
+            } else if name.contains(first.as_str()) {
+                1
+            } else {
+                2
+            }
+        };
+        let candidates = self.candidates();
+        let mut found: Vec<Found> = candidates
+            .iter()
             .filter(|candidate| {
                 words
                     .iter()
                     .all(|word| candidate.haystack.contains(word.as_str()))
             })
-            .map(|candidate| {
-                let name = candidate.name.to_lowercase();
-                let path = candidate.path.to_lowercase();
-                let rank = if name == whole || path == whole {
-                    0
-                } else if name.contains(first.as_str()) {
-                    1
-                } else {
-                    2
-                };
-                (rank, candidate)
-            })
+            .cloned()
             .collect();
-        found.sort_by(|left, right| left.0.cmp(&right.0).then_with(|| left.1.path.cmp(&right.1.path)));
+        if found.is_empty() {
+            // No complete match: the closest ones, holding the most words of at least three characters.
+            let long: Vec<&str> = words
+                .iter()
+                .map(String::as_str)
+                .filter(|word| word.chars().count() >= 3)
+                .collect();
+            let mut closest: Vec<(usize, Found)> = candidates
+                .iter()
+                .filter_map(|candidate| {
+                    let held = long
+                        .iter()
+                        .filter(|word| candidate.haystack.contains(*word))
+                        .count();
+                    (held > 0).then(|| (held, candidate.clone()))
+                })
+                .collect();
+            closest.sort_by(|left, right| {
+                right
+                    .0
+                    .cmp(&left.0)
+                    .then_with(|| rank(&left.1).cmp(&rank(&right.1)))
+                    .then_with(|| left.1.path.cmp(&right.1.path))
+            });
+            found = closest.into_iter().map(|(_, candidate)| candidate).collect();
+        } else {
+            found.sort_by(|left, right| {
+                rank(left)
+                    .cmp(&rank(right))
+                    .then_with(|| left.path.cmp(&right.path))
+            });
+        }
         Ok(found
             .into_iter()
             .take(MAX_FIND_RESULTS)
-            .map(|(_, candidate)| {
+            .map(|candidate| {
                 record(vec![
                     ("kind", text(candidate.kind)),
                     ("name", text(&candidate.name)),
@@ -788,7 +821,7 @@ pub(in crate::scratchpad) fn register_introspection(engine: &mut Engine, source:
         engine,
         "find",
         &["query: string", "array"],
-        "/// Search of the presented functions, modules, toolsets and skills: every word of the query must appear in the path, the signature, the documentation or the description. Fails on an empty query.",
+        "/// Returns the elements whose path, signature, documentation or description holds every word of the query; when none does, those holding at least one word of three characters or more, most words first (partial matches, possibly unrelated, possibly none). Fails on an empty query.",
         move |query: ImmutableString| search.find(query.as_str()),
     );
     let rules = Arc::clone(source);
@@ -1120,6 +1153,135 @@ mod tests {
         assert!(
             containing.is_some_and(|at| documented.is_some_and(|doc| at < doc)),
             "the name containing the word before the documentation match: {names:?}"
+        );
+    }
+
+    // Scenario: sans correspondance complète, les plus proches
+    #[test]
+    fn search_without_a_full_match_returns_the_closest() {
+        let mut engine = Engine::new();
+        let presentation = Presentation::new()
+            .with_skill(
+                PresentedSkill::new("sandbox-start", "d\u{e9}marrer une sandbox", None).expect("valid"),
+            )
+            .and_then(|presentation| {
+                presentation.with_skill(PresentedSkill::new("deploy", "d\u{e9}ployer", None).expect("valid"))
+            })
+            .expect("distinct names");
+        let catalog = Catalog::build(&engine, &presentation, &[]).expect("the catalog builds");
+        let source = Arc::new(IntrospectionSource::new(
+            presentation,
+            catalog,
+            ScratchpadLimits::new(),
+        ));
+        register_introspection(&mut engine, &source);
+        let names = column(&engine, "find(\"relancer la sandbox\")", "name");
+        assert!(
+            names.contains(&"sandbox-start".to_owned()),
+            "the closest skill: {names:?}"
+        );
+        assert!(
+            !names.contains(&"deploy".to_owned()),
+            "the skill without any word: {names:?}"
+        );
+        let none = column(&engine, "find(\"zzz introuvable\")", "name");
+        assert!(none.is_empty(), "nothing holds any word: {none:?}");
+    }
+
+    // Scenario: le repli ignore les mots courts
+    #[test]
+    fn search_fallback_ignores_short_words() {
+        let mut engine = Engine::new();
+        let presentation = Presentation::new()
+            .with_skill(PresentedSkill::new("short", "ab", None).expect("valid"))
+            .and_then(|presentation| {
+                presentation.with_skill(PresentedSkill::new("long", "abc", None).expect("valid"))
+            })
+            .expect("distinct names");
+        let catalog = Catalog::build(&engine, &presentation, &[]).expect("the catalog builds");
+        let source = Arc::new(IntrospectionSource::new(
+            presentation,
+            catalog,
+            ScratchpadLimits::new(),
+        ));
+        register_introspection(&mut engine, &source);
+        let names = column(&engine, "find(\"ab zzz\")", "name");
+        assert!(
+            names.is_empty(),
+            "two characters do not count, the fallback is empty: {names:?}"
+        );
+        let matched = column(&engine, "find(\"abc zzz\")", "name");
+        assert_eq!(
+            matched,
+            vec!["long".to_owned()],
+            "three characters count: {matched:?}"
+        );
+    }
+
+    // Scenario: le repli classe par nombre de mots, puis par rang, puis par chemin
+    #[test]
+    fn search_fallback_ranks_by_word_count_then_rank_then_path() {
+        let mut engine = Engine::new();
+        let presentation = Presentation::new()
+            .with_skill(PresentedSkill::new("zeta two", "holds zeta and kappa", None).expect("valid"))
+            .and_then(|presentation| {
+                presentation
+                    .with_skill(PresentedSkill::new("zeta one", "holds zeta only", None).expect("valid"))
+            })
+            .and_then(|presentation| {
+                presentation.with_skill(
+                    PresentedSkill::new("kappa zero", "holds kappa zero only", None).expect("valid"),
+                )
+            })
+            .and_then(|presentation| {
+                presentation.with_skill(
+                    PresentedSkill::new("kappa one", "holds kappa one only", None).expect("valid"),
+                )
+            })
+            .expect("distinct names");
+        let catalog = Catalog::build(&engine, &presentation, &[]).expect("the catalog builds");
+        let source = Arc::new(IntrospectionSource::new(
+            presentation,
+            catalog,
+            ScratchpadLimits::new(),
+        ));
+        register_introspection(&mut engine, &source);
+        let names = column(&engine, "find(\"zeta kappa unknown\")", "name");
+        assert_eq!(
+            names,
+            vec![
+                "zeta two".to_owned(),
+                "zeta one".to_owned(),
+                "kappa one".to_owned(),
+                "kappa zero".to_owned()
+            ],
+            "two words first, then the name holding the first word, then the path order: {names:?}"
+        );
+    }
+
+    // Scenario: le repli respecte la borne
+    #[test]
+    fn search_fallback_respects_the_bound() {
+        let mut engine = Engine::new();
+        let mut presentation = Presentation::new();
+        for index in 0..60 {
+            let name = format!("skill{index}");
+            let description = format!("holds the word alpha number {index}");
+            presentation = presentation
+                .with_skill(PresentedSkill::new(&name, &description, None).expect("valid"))
+                .expect("distinct names");
+        }
+        let catalog = Catalog::build(&engine, &presentation, &[]).expect("the catalog builds");
+        let source = Arc::new(IntrospectionSource::new(
+            presentation,
+            catalog,
+            ScratchpadLimits::new(),
+        ));
+        register_introspection(&mut engine, &source);
+        assert_eq!(
+            rows(&engine, "find(\"alpha zzz\")").len(),
+            50,
+            "the fallback keeps the same bound"
         );
     }
 

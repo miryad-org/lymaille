@@ -132,6 +132,14 @@ Conception retenue (à approuver avant les specs) :
   version 0.7.0.
 - La façade `SessionHost` monte le module quand l'hôte l'a équipée de watchers et de minuteurs.
 
+## Désigner la cible d'un sous-agent
+
+- **FR-19 - MUST:** L'agent principal peut désigner, à la délégation, une cible où le sous-agent travaille (pour l'hôte `vanyline` : une sandbox du
+  projet). La cible est une chaîne que la librairie transporte sans l'interpréter. Sans désignation, la délégation est inchangée. Une cible que l'hôte
+  n'autorise pas est refusée à l'appel ; un hôte qui ne dit rien les refuse toutes. La cible suit le run, sa persistance et sa reprise.
+    - **Source:** user instruction, 2026-12-27
+    - **Verified by:** `AC-15`
+
 ## Idée réservée : MessageBoard
 
 Idée consignée, sans cas d'usage identifié ni exigence : elle reste une idée. Un sous-agent a aujourd'hui sa propre Memory
@@ -215,6 +223,9 @@ Source: user instruction, 2026-10-25 ; enveloppe, sujet et invalidation par l'h�
   avec elle, le watcher demande un tour.
 - **AC-14:** Chaque borne dépassée (nombre, période, longueur) rend une erreur sans valeur fournie et ne pose rien ; une
   borne changée par l'hôte est celle appliquée.
+
+- **AC-15:** `delegate::start("relecteur", tâche, "dev")` chez un hôte qui autorise `dev` lance un run dont la demande porte `dev` ; chez un hôte
+  muet, l'appel échoue et aucun run n'existe.
 
 ## Réalisation SpecDD
 

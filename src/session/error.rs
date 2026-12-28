@@ -1,6 +1,6 @@
 //! Typed error of the session module.
 
-use super::{FormatVersion, SessionId};
+use super::{FormatVersion, ImageError, SessionId};
 
 /// Error of the session module. Texts carry identifiers and versions only, never the content of a session.
 #[derive(Debug, thiserror::Error)]
@@ -59,6 +59,10 @@ pub enum SessionError {
         /// Identifier of the session that was asked for.
         id: SessionId,
     },
+    /// A submission of images was refused: the text and the identifier are those of the refusal itself
+    /// (`agent-sessions/vision#FR-3`, `FR-4`).
+    #[error(transparent)]
+    Image(#[from] ImageError),
 }
 
 /// Result of the session module.
@@ -66,7 +70,7 @@ pub type SessionResult<T> = Result<T, SessionError>;
 
 #[cfg(test)]
 mod tests {
-    use super::{FormatVersion, SessionError, SessionId};
+    use super::{FormatVersion, ImageError, SessionError, SessionId};
 
     #[test]
     fn display_texts_are_stable() {
@@ -134,5 +138,22 @@ mod tests {
                 "each variant must display its documented wording"
             );
         }
+    }
+
+    // Must (src/session/error.sdd) : `SessionError::Image` porte `ImageError` de façon transparente : son texte
+    // et son identifiant sont ceux du refus.
+    #[test]
+    fn the_image_variant_is_transparent() {
+        let refusal = ImageError::MediaTypeMismatch;
+        let error = SessionError::Image(refusal);
+        assert_eq!(
+            error.to_string(),
+            refusal.to_string(),
+            "the variant displays the wording of the refusal itself"
+        );
+        assert!(
+            matches!(error, SessionError::Image(ImageError::MediaTypeMismatch)),
+            "the variant keeps the refusal as its own identity"
+        );
     }
 }

@@ -34,6 +34,7 @@ Raises:
   @AgentsError::ContextSizeUnknown: aucune surcharge de taille de contexte et aucune détection.
 
 Must:
+  `vision` (booléen facultatif, omis à l'écriture quand absent) dit que le modèle voit les images ; absent : il ne les voit pas. Porté par le profil résolu (`agent-sessions/vision#FR-2`).
   La surcharge l'emporte toujours sur la détection, y compris quand la détection annonce une valeur plus grande ou plus petite.
   Un modèle non détecté (aucun @DetectedModel) se résout si et seulement si le profil porte une taille de contexte ; sinon @AgentsError::ContextSizeUnknown (décision par défaut, voir Tasks).
   Le budget de compaction utilise la taille de contexte du profil résolu, pas celle du fournisseur (AC-2).
@@ -97,6 +98,8 @@ Scenario: le plafond de raisonnement fait l'aller-retour
   Then @ResolvedProfile::reasoning_events porte `cap_chars` 1000, le @ModelProfile relu est identique et la déclaration TypeScript marque le champ optionnel avec un `number`
 
 Tasks:
+  [x] 0.8.0 images : voir ../session/image.sdd #1.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #6 Tests manquants : surcharge face à une détection plus grande ET plus petite ; `max_response` et `tools` surchargés puis détectés ; @ResolvedProfile::budget qui dépend de l'indice de tokenisation (le plafond de rendu converti change avec l'indice) ;
       aller-retour sans `tokenization_hint` ni `concurrency` quand ils sont absents.
   [x] #1 Tests puis implémentation.

@@ -1,0 +1,113 @@
+Spec: images d'un message de l'utilisateur
+
+Purpose:
+  Types, bornes et port des images jointes à un message de l'utilisateur (`dsd/agent-sessions/vision.md`, FR-1 à FR-8).
+
+Owns:
+  ./image.rs
+
+Exposes:
+  `ImageMediaType` : `Png`, `Jpeg`, `Webp` (sérialisés `image/png`, `image/jpeg`, `image/webp`), `#[non_exhaustive]`.
+  `ImageData` : une image à soumettre (type, octets). `Debug` ne montre que le type et la taille.
+  `ImageRef` : la référence rangée avec la session (`id` texte, `media_type`, `bytes` : taille), sérialisable.
+  `ImageStore` (`Send + Sync`, trait de l'hôte, asynchrone) : `put(session, &ImageData) -> ImageRef` ; `get(session, &ImageRef) -> octets`.
+  `MAX_IMAGE_BYTES` = 4 Mio. `KEPT_IMAGE_TURNS` = 2. La mention textuelle `[image]` et la mention `[image indisponible]`.
+
+Must:
+  Contrôles à la soumission, avant tout appel au modèle, à tout rangement et à tout événement, dans cet ordre : profil déclaré `vision` ; port d'images
+  fourni par l'hôte ; chaque image non vide, d'au plus @MAX_IMAGE_BYTES, et dont les premiers octets correspondent à son type déclaré. Chaque refus a un
+  identifiant d'erreur stable et distinct ; aucun ne porte d'octet. La session n'est alors pas modifiée. Aucune limite de nombre.
+  Sans aucune image, `run_turn_with_images` se comporte comme `run_turn` : aucun contrôle de vision ni de port.
+  La fenêtre compte des TOURS, pas des messages : un tour achevé est un message d'assistant sans appel d'outil et au texte non vide. Les images partent si
+  elles ont été soumises par le tour COURANT (références connues de la boucle), ou si EXACTEMENT UN tour achevé suit leur message (le tour d'après). Un
+  tour avec images qui se termine sans réponse (toute issue autre que `Valid`) marque leurs références `withheld` dans l'historique, avant la sauvegarde de
+  fin de tour : une référence marquée n'est plus jamais envoyée (mention `[image]`), quels que soient les tours suivants et après restauration. La
+  marque est un champ d'@ImageRef, faux par défaut et omis à l'écriture quand il est faux.
+  Les messages déposés en cours de tour et les rappels de la boucle ne comptent pas. Au-delà, ou si le
+  profil du tour ne voit pas, la requête porte une mention `[image]` par image à la suite du texte. La référence reste dans l'historique.
+  Une relecture par le port qui échoue donne la mention `[image indisponible]` à la place de cette image, un avertissement `tracing` sans octet ni
+  identifiant d'image, et le tour continue.
+  Compactage, résumé et titre ne reçoivent que le texte suivi d'une mention `[image]` par référence, jamais d'octet (../context/strategy.sdd, ../agents/summarizer.sdd, ./title.sdd).
+  L'estimation de jetons compte 4 000 caractères par image réellement envoyée, y compris à l'ADMISSION du message (contrôle de taille, décision de
+  compacter, jetons ajoutés) : une demande trop grosse compacte avant que le message soit posé, ou est refusée.
+  Un sous-agent délégué et un message déposé dans l'`UserInbox` en cours de tour ne portent pas d'image.
+  Aucune erreur, trace de `lymaille`, événement ni `Debug` de `lymaille` ne porte les octets d'une image. La dépendance `rig-core` journalise le corps des
+  requêtes au niveau `TRACE` (images comme texte) : le rustdoc de `run_turn_with_images` le dit à l'hôte, qui règle ce filtre.
+
+Depends on:
+  ./history.sdd, ./error.sdd, `serde`, `thiserror`, `tracing`.
+
+Done when:
+  Les scénarios passent ; `clippy -D warnings` propre.
+
+Scenario: un tour avec image
+  Given un profil qui voit et un port d'images
+  When un tour est lancé avec un texte et une image PNG
+  Then l'image est rangée, le message de l'historique porte sa référence, et la requête au fournisseur porte le texte et les octets
+
+Scenario: refus avant tout appel
+  Given un profil sans vision, puis un hôte sans port, puis une image de 4 Mio et un octet, puis des octets JPEG déclarés PNG
+  When un tour est lancé avec l'image
+  Then chaque cas échoue avec son identifiant, sans appel au modèle ni rangement, et la session est inchangée
+
+Scenario: deux tours puis la mention
+  Given un message avec image suivi de deux tours en texte seul
+  When les requêtes des trois tours sont observées
+  Then les deux premières portent les octets ; la troisième porte le texte suivi de `[image]`
+
+Scenario: rien ne change sans image
+  Given un état de session écrit avant ce changement
+  When il est restauré puis réécrit
+  Then il est identique octet pour octet, et un message sans image ne porte aucun champ `images`
+
+Tasks:
+  [x] #5 0.8.0 marque `withheld` (le compte de tours seul rebloquait la session au 3e tour) ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] #4 0.8.0 les images d'un tour resté sans réponse ne repartent pas ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] #3 0.8.0 corrections de validation (fenêtre en tours, admission, liste vide, tests) ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] #1 0.8.0 module et trait, `Message::User::images`, `ModelProfile::vision` ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] #2 0.8.0 tour avec images, requête au fournisseur (rig), compactage, résumé, titre, estimation ; après #1 ; tests d'abord.
+    Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+
+Scenario: zéro image
+  Given un profil sans vision et un hôte sans port
+  When `run_turn_with_images` est appelé avec une liste vide
+  Then le tour se déroule comme `run_turn`
+
+Scenario: les messages en cours de tour ne chassent pas l'image
+  Given deux messages déjà en attente dans la boîte de l'utilisateur au début d'un tour avec image
+  When la première requête est observée
+  Then elle porte les octets de l'image
+
+Scenario: l'admission compte les images
+  Given un contexte presque plein, où le texte seul tient mais pas le texte et ses images
+  When un tour avec images est lancé
+  Then le compactage a lieu avant que le message soit posé, et la requête du message porte ses images
+
+Scenario: refus au second fichier
+  Given une liste de deux images dont la seconde est invalide
+  When un tour est lancé
+  Then refus, aucun rangement
+
+Scenario: changement de profil
+  Given une session à images, reprise sous un profil qui ne voit pas, puis sans port sous un profil qui voit
+  When un tour en texte est lancé
+  Then la requête porte `[image]` dans le premier cas, `[image indisponible]` dans le second, sans octet
+
+Scenario: une image refusée par le fournisseur ne bloque pas
+  Given un fournisseur qui échoue sur toute requête portant une image
+  When un tour avec image échoue puis un tour en texte est lancé
+  Then la seconde requête porte `[image]`, aucun octet, et le tour s'achève
+
+Scenario: un appel d'outil ne chasse pas l'image
+  Given un tour avec image dont la première réponse porte du texte et un appel d'outil, puis le tour suivant
+  When les requêtes sont observées
+  Then toutes les requêtes de ces deux tours portent les octets
+
+Scenario: la session reste débloquée
+  Given un fournisseur qui échoue sur toute requête portant une image, et de même un tour avec image annulé
+  When quatre tours en texte suivent, avec une restauration de l'état après le deuxième
+  Then aucun ne porte d'octet, tous portent `[image]`, tous s'achèvent

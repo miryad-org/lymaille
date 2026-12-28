@@ -380,6 +380,7 @@ mod tests {
             .with_concurrency(NonZeroU64::new(4).expect("a nonzero concurrency"))
             .with_replay(ReplayMode::IntraTurn)
             .with_reasoning_events(1000)
+            .with_vision(true)
     }
 
     fn minimal_model_profile() -> ModelProfile {
