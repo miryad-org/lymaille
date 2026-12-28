@@ -550,6 +550,78 @@ mod tests {
         .await;
     }
 
+    // Must (src/runtime/turn.sdd) : `TurnRunner::check_images` passe les contrôles de soumission sans rien ranger
+    // ni ouvrir de tour — un profil sans vision refuse avec la même erreur que `run_turn_with_images`.
+    #[tokio::test]
+    async fn check_images_refuses_without_vision_and_stores_nothing() {
+        let images = Arc::new(RecordingImageStore::default());
+        let (runner, sink, calls) = assemble("s-check-no-vision", false, Some(Arc::clone(&images)));
+        let before = runner.state().history().clone();
+
+        let result = runner.check_images(&[png_image()]);
+
+        let refusal = match result {
+            Err(SessionError::Image(refusal)) => refusal,
+            Ok(()) => panic!("the check must refuse a profile without vision"),
+            Err(other) => {
+                panic!("the check must refuse with an image error, got another error: {other}")
+            }
+        };
+        assert_eq!(
+            refusal,
+            ImageError::VisionNotDeclared,
+            "the check keeps the same error as the submission"
+        );
+        assert_eq!(
+            images.put_count(),
+            0,
+            "the check stores nothing, not even a valid image"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the check opens no turn: the model is never called"
+        );
+        assert!(sink.events().is_empty(), "the check emits no event");
+        assert_eq!(
+            runner.state().history(),
+            &before,
+            "the check leaves the session untouched"
+        );
+    }
+
+    // Must (src/runtime/turn.sdd) : `TurnRunner::check_images` accepte une liste valide sans rien ranger ni ouvrir
+    // de tour.
+    #[tokio::test]
+    async fn check_images_accepts_a_valid_list_without_storing_nothing() {
+        let images = Arc::new(RecordingImageStore::default());
+        let (runner, sink, calls) = assemble("s-check-valid", true, Some(Arc::clone(&images)));
+        let before = runner.state().history().clone();
+
+        let result = runner.check_images(&[png_image()]);
+
+        assert!(
+            result.is_ok(),
+            "a valid submission must pass the check, got {result:?}"
+        );
+        assert_eq!(
+            images.put_count(),
+            0,
+            "the check stores nothing: the host may still refuse the send later"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            0,
+            "the check opens no turn: the model is never called"
+        );
+        assert!(sink.events().is_empty(), "the check emits no event");
+        assert_eq!(
+            runner.state().history(),
+            &before,
+            "the check leaves the session untouched"
+        );
+    }
+
     // --- helpers of the request inspection ---------------------------------------------------------------------------
 
     /// The first user message of a request: its text and its image references.

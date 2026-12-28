@@ -1165,6 +1165,22 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         })
     }
 
+    /// Runs the submission checks of an image submission without storing anything and without opening a turn: the
+    /// profile must declare vision, the host must have provided the image store, and every image must not be empty,
+    /// must not exceed [`crate::session::MAX_IMAGE_BYTES`], and its first bytes must match its declared media type.
+    /// The checks are the ones [`Self::run_turn_with_images`] runs first, in the same order, so the host can refuse
+    /// a send before replying to it (`src/runtime/turn.sdd`). An empty list carries no image: no check runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::Image`] wrapping [`crate::session::ImageError::VisionNotDeclared`],
+    /// [`crate::session::ImageError::StoreUnavailable`], [`crate::session::ImageError::EmptyImage`],
+    /// [`crate::session::ImageError::TooLarge`] or [`crate::session::ImageError::MediaTypeMismatch`]; no error
+    /// carries the bytes of an image. Nothing is stored, no event is emitted, and the session is left untouched.
+    pub fn check_images(&self, images: &[ImageData]) -> SessionResult<()> {
+        ImageData::check_submission(self.profile.vision(), self.config.image_store.is_some(), images)
+    }
+
     /// The `TurnStats` event of the turn, measured from its start to now (`agent-sessions/session#FR-22`).
     fn turn_stats_event(&self, run: &TurnRun, turn: TurnId) -> EventKind {
         let elapsed_ms = self
