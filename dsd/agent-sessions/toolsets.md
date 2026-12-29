@@ -140,7 +140,7 @@ uniquement) s'appliquent.
 
 - **FR-19 - MUST:** Un agent de configuration reçoit trois familles de modules, que sa nature de session lui donne (`agent-sessions#BR-2`, `DEC-16`) :
   `contexts` (`check(agent, contexte)` rend les écarts de compatibilité structurelle ; `resolve(agent, contexte)` rend les valeurs (défauts des toolsets de l'agent compris)
-  résolues et les noms des rôles liés, jamais de référence), `inspect` (`open_context(agent, contexte)`, `open_session(id)`,
+  résolues et les noms des rôles liés, jamais de référence), `inspect` (`open_context(agent, contexte)`, `open_session(id)`, `open_mcp(server)` (0.9.0),
   `close()`, `target()` : une seule cible d'inspection à la fois, une nouvelle ouverture remplace la précédente) et la lecture
   des sessions passées (liste, signaux de qualité par run, erreurs, fonctions définies par le LLM), dont les sorties sont
   masquées par le Redactor. Aucun de ces modules n'écrit : les écritures de l'agent de configuration passent par le module

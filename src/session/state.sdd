@@ -83,7 +83,7 @@ Scenario: cible d'inspection d'un serveur MCP
   Then la cible est rendue à l'identique, sous la clé `mcpserver`
 
 Tasks:
-  [ ] 0.9.0 variante `InspectionTargetRef::McpServer { server: String }` ; test d'abord.
+  [x] 0.9.0 variante `InspectionTargetRef::McpServer { server: String }` ; test d'abord.
   [x] #1 Tests puis implémentation.
   [x] #4 Décidé : aucun mutateur public sur @SessionState. La boucle de tour aura des mutateurs `pub(crate)` ; un hôte construit un état par @SessionState::new puis le confie à la librairie.
   [x] #5 Décidé : un état relu puis sauvegardé est réécrit en @FormatVersion::CURRENT (l'étiquette ne doit pas mentir sur le contenu). À réaliser avec son Scenario : relire un document 1.9 avec champ inconnu,

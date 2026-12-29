@@ -106,7 +106,7 @@ Scenario: ouvrir un serveur MCP
     est refusé avec une erreur qui dit d'en donner un ; l'existence du serveur n'est PAS vérifiée ici (l'outil d'inspection la tranche)
 
 Tasks:
-  [ ] 0.9.0 `inspect::open_mcp(server)` ; test d'abord.
+  [x] 0.9.0 `inspect::open_mcp(server)` ; test d'abord.
   [x] #P10 Lot 0.4.0-F : `toolsets_of` (config.rs) et `InspectTool` (../tools/inspect.rs) choisissent les toolsets par @select_toolsets (./selection.sdd), non par `AgentDefinition::toolsets()` ; `contexts::check` et `inspect::open_context` le font pour l'agent désigné et le contexte désigné ; `assemble` est appelé avec les @Capabilities (./assemble.sdd #3). Tests mis à jour, Scenarios inchangés sauf celui des toolsets de l'agent.
       Validé le 2026-11-21 (validator, tranche F groupée) : toolsets par la sélection pour l'agent et le contexte désignés ; Scenario des toolsets de l'agent adapté au contexte, assertions conservées ; tests d'intersection et de restriction hors liste ajoutés.
   [x] #6 Décisions du 2026-10-29 sur les choix de T11 : `config_registration` reçoit un @ConfigStores (regroupe @AgentStore, @ToolsetStore, @ContextTypeStore, @ContextStore, pour respecter la limite de cinq arguments) ; @ScriptError (tour, classe, texte) est le type rendu par `script_errors` ; `contexts::check` rend exactement les écarts qui feraient échouer le démarrage d'un agent de travail (elle passe par `delegable_subagents`, seule à signaler un toolset introuvable) ; `resolve` ignore en silence un toolset absent du stockage (`check` le signale) ; `sessions::errors` rend `{ turn, class, text }` avec les classes `syntax`, `runtime`, `not_found`, `limit`, `cancelled`, `engine`, `internal` ; `open_context` vérifie l'existence de l'agent et du contexte, pas sa nature.
