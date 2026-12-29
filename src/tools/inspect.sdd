@@ -80,7 +80,15 @@ Scenario: chaque affirmation de la description est vraie
   When chaque affirmation est exécutée
   Then chacune se vérifie
 
+Scenario: inspecter un serveur MCP sans contexte
+  Given une cible `McpServer { server }` et un hôte qui décrit ce serveur (deux outils)
+  When `rhai_prod_inspect` liste les modules et les fonctions puis appelle un outil
+  Then le module `mcp` porte les deux outils avec leurs noms, paramètres et documentation, les coquilles des capacités brutes restent présentes,
+    et l'appel rend l'erreur d'inspection seule
+  And un hôte qui ne sait pas décrire le serveur (implémentation par défaut, ou échec) rend son texte d'erreur, sans secret
+
 Tasks:
+  [ ] 0.9.0 `InspectionHost::server_descriptors(server)` à implémentation par défaut (refus « this host cannot describe an MCP server ») et cible `McpServer` ; le module est nommé `mcp` quel que soit le serveur ; la description de l'outil cite `inspect::open_mcp` ; tests d'abord.
   [x] #4 Revue 0.4.0, point C2 : @InspectEnv lit les coquilles des capacités brutes une fois, à la construction (champ `capability_descriptors`, accesseur `pub(crate)`), au lieu de reconstruire un moteur et de re-sérialiser à chaque appel de `rhai_prod_inspect`. Test : `capability_shells_are_read_once_when_the_environment_is_built` (le résultat est celui du registre ; le calcul n'a lieu qu'à la construction, par la structure du champ, sans compteur). Rouge d'abord par erreur de compilation (accesseur absent) : exception signalée, le comportement observable est inchangé par construction.
       Validé le 2026-11-22 (validator : PASS ; trois retouches du développeur principal : libellés LLM « module », commentaires Scenario en français, visibilité crate documentée dans ./modules.sdd).
   [x] #3 Lot 0.4.0-H : `InspectTool` reçoit les @Capabilities de l'hôte (ou en lit la forme descriptive par @InspectionHost, au choix de l'implémentation, sans connexion ni exécution) et en projette les coquilles avec ../scratchpad/inspect.sdd #8 ; la cible `Definition` assemble par @select_toolsets et `assemble(.., &Capabilities, ..)` (../toolsets/assemble.sdd #3, ../toolsets/selection.sdd #1) ; mettre à jour `agent-sessions#AC-6bis` : une fonction d'un module MCP **ou d'une capacité brute** appelée dans `rhai_prod_inspect` rend l'erreur d'inspection seule.
