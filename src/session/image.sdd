@@ -71,6 +71,7 @@ Tasks:
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #2 0.8.0 tour avec images, requête au fournisseur (rig), compactage, résumé, titre, estimation ; après #1 ; tests d'abord.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [ ] 0.10.0 images des outils : collecte pendant le script, rangement, message d'accompagnement après les résultats (../runtime/turn.sdd) ; après modules/mcp ; tests d'abord.
 
 Scenario: zéro image
   Given un profil sans vision et un hôte sans port
@@ -111,3 +112,20 @@ Scenario: la session reste débloquée
   Given un fournisseur qui échoue sur toute requête portant une image, et de même un tour avec image annulé
   When quatre tours en texte suivent, avec une restauration de l'état après le deuxième
   Then aucun ne porte d'octet, tous portent `[image]`, tous s'achèvent
+
+Scenario: une image rendue par un outil atteint le modèle
+  Given un profil qui voit, un port d'images et un script qui appelle un tool MCP rendant une image
+  When l'itération s'achève
+  Then l'image est rangée par le port et un message utilisateur « [images rendues par les outils] » qui porte sa référence
+    suit les résultats d'outils (jamais entre un appel et son résultat) ; la requête suivante porte les octets ; la fenêtre de
+    renvoi et le compactage la traitent comme une image d'utilisateur, et ce message n'ouvre pas un nouveau tour
+
+Scenario: le modèle ne voit pas
+  Given un profil sans vision, ou un hôte sans port, ou un sous-agent délégué
+  When le tool rend une image
+  Then rien n'est rangé ni envoyé, le résultat garde sa ligne `[image …]` suivie de « non visible par ce modèle », et le tour continue
+
+Scenario: trop d'images en un tour
+  Given plus de 8 images rendues par les outils d'un même tour
+  When elles sont collectées
+  Then les 8 premières sont gardées et le message le dit
