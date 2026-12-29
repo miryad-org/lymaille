@@ -42,6 +42,19 @@ pub trait Embedder: Send + Sync {
     /// Returns an [`EmbedderError`] carrying its [`EmbedderErrorKind`] when the batch cannot be embedded. No partial
     /// result is returned: a failure of one slice of a batch fails the whole batch.
     fn embed(&self, texts: &[String]) -> impl Future<Output = Result<Vec<Embedded>, EmbedderError>> + Send;
+
+    /// Embeds `texts` as search queries. The default body delegates to [`Embedder::embed`]: an embedder that
+    /// makes no difference between queries and documents overrides nothing.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Embedder::embed`].
+    fn embed_query(
+        &self,
+        texts: &[String],
+    ) -> impl Future<Output = Result<Vec<Embedded>, EmbedderError>> + Send {
+        self.embed(texts)
+    }
 }
 
 /// Any `Arc<E>` is an embedder when `E` is one: the calls delegate to `E`, with the same results and the same errors, so a
@@ -57,6 +70,13 @@ impl<E: Embedder + ?Sized> Embedder for Arc<E> {
 
     fn embed(&self, texts: &[String]) -> impl Future<Output = Result<Vec<Embedded>, EmbedderError>> + Send {
         (**self).embed(texts)
+    }
+
+    fn embed_query(
+        &self,
+        texts: &[String],
+    ) -> impl Future<Output = Result<Vec<Embedded>, EmbedderError>> + Send {
+        (**self).embed_query(texts)
     }
 }
 
@@ -158,6 +178,9 @@ impl EmbedderError {
 /// Profile of an embedding model: the provider that serves it, the model identifier, the dimension of its vectors, the
 /// maximum number of texts per request, and the input limit in characters.
 ///
+/// It also carries the optional prefixes of the queries and of the documents, set by
+/// [`EmbeddingProfile::with_prefixes`].
+///
 /// It is a different type from the chat model profile: it has no context size and no sampling parameter, and it names
 /// its provider the same way. It holds no address and no secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +192,10 @@ pub struct EmbeddingProfile {
     dimensions: NonZeroUsize,
     max_batch: NonZeroUsize,
     char_limit: NonZeroUsize,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    query_prefix: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    passage_prefix: String,
 }
 
 impl EmbeddingProfile {
@@ -196,7 +223,19 @@ impl EmbeddingProfile {
             dimensions,
             max_batch,
             char_limit,
+            query_prefix: String::new(),
+            passage_prefix: String::new(),
         }
+    }
+
+    /// Returns the profile with the prefix `query_prefix` prepended to the queries and the prefix `passage_prefix`
+    /// prepended to the documents. Both are empty by default: without prefixes, nothing changes. The prefixes are
+    /// omitted from the serialization when they are empty.
+    #[must_use]
+    pub fn with_prefixes(mut self, query_prefix: String, passage_prefix: String) -> Self {
+        self.query_prefix = query_prefix;
+        self.passage_prefix = passage_prefix;
+        self
     }
 
     /// Returns the name of the profile.
@@ -381,6 +420,11 @@ impl fmt::Debug for RigEmbedderConfig {
 /// vectors that come back. It never relays the message of a `rig` error, which carries the address and the body: its
 /// messages are built from the class of the error and from the HTTP status only.
 ///
+/// When the profile carries a document prefix, [`Embedder::model_id`] is the model identifier suffixed with `#` and an
+/// hexadecimal fingerprint of that prefix: a different prefix produces different vectors, and the host invalidates its
+/// index on a change of identifier. A query prefix alone does not change the stored vectors, so it does not change the
+/// identifier.
+///
 /// The host must have installed a rustls crypto provider beforehand: `reqwest` refuses to build its client without one,
 /// even for an `http://` address. The embedder sends no retry: the caller decides what an `Unavailable` error deserves.
 ///
@@ -390,38 +434,42 @@ impl fmt::Debug for RigEmbedderConfig {
 pub struct RigEmbedder {
     model: Model<Embeddings>,
     profile: EmbeddingProfile,
+    model_id: String,
 }
 
 impl RigEmbedder {
     /// Builds the embedder of `config`, without any network call.
     #[must_use]
     pub fn new(config: &RigEmbedderConfig) -> Self {
+        let passage = config.profile.passage_prefix.clone();
+        let model_id = if passage.is_empty() {
+            config.profile.model().to_owned()
+        } else {
+            format!("{}#{:016x}", config.profile.model(), fnv1a(passage.as_bytes()))
+        };
         Self {
             model: config.model(),
             profile: config.profile.clone(),
+            model_id,
         }
     }
-}
 
-impl fmt::Debug for RigEmbedder {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("RigEmbedder").finish_non_exhaustive()
-    }
-}
-
-impl Embedder for RigEmbedder {
-    fn model_id(&self) -> &str {
-        self.profile.model()
-    }
-
-    fn dimensions(&self) -> usize {
-        self.profile.dimensions().get()
-    }
-
-    async fn embed(&self, texts: &[String]) -> Result<Vec<Embedded>, EmbedderError> {
+    /// Embeds `texts` with `prefix` prepended to each input, then truncated to the limit of the profile: the
+    /// truncation counts the prefix. The empty prefix sends the texts unchanged.
+    async fn embed_prefixed(&self, texts: &[String], prefix: &str) -> Result<Vec<Embedded>, EmbedderError> {
         let limit = self.profile.char_limit().get();
         let dimension = self.profile.dimensions().get();
-        let prepared: Vec<(String, bool)> = texts.iter().map(|text| truncate(text, limit)).collect();
+        let prepared: Vec<(String, bool)> = texts
+            .iter()
+            .map(|text| {
+                let prefixed = if prefix.is_empty() {
+                    text.clone()
+                } else {
+                    format!("{prefix}{text}")
+                };
+                truncate(&prefixed, limit)
+            })
+            .collect();
         let mut embedded = Vec::with_capacity(texts.len());
         for batch in prepared.chunks(self.profile.max_batch().get()) {
             let inputs: Vec<String> = batch.iter().map(|(text, _)| text.clone()).collect();
@@ -439,6 +487,30 @@ impl Embedder for RigEmbedder {
             );
         }
         Ok(embedded)
+    }
+}
+
+impl fmt::Debug for RigEmbedder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RigEmbedder").finish_non_exhaustive()
+    }
+}
+
+impl Embedder for RigEmbedder {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn dimensions(&self) -> usize {
+        self.profile.dimensions().get()
+    }
+
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Embedded>, EmbedderError> {
+        self.embed_prefixed(texts, &self.profile.passage_prefix).await
+    }
+
+    async fn embed_query(&self, texts: &[String]) -> Result<Vec<Embedded>, EmbedderError> {
+        self.embed_prefixed(texts, &self.profile.query_prefix).await
     }
 }
 
@@ -573,31 +645,45 @@ fn classify_provider(error: &ProviderError) -> EmbedderError {
 pub struct EmbedderModel;
 
 impl EmbedderModel {
-    /// Builds the `rig` model of the shared embedder `embedder`. No network call happens here.
+    /// Builds the `rig` model of the shared embedder `embedder`, for the documents of the index: the index calls it
+    /// through [`Embedder::embed`]. No network call happens here.
     #[must_use]
     #[expect(
         clippy::new_ret_no_self,
         reason = "the spec fixes the constructor's result to the `rig` model the index takes (embedder.sdd, Accepts and Returns), not a value of this type"
     )]
     pub fn new<E: Embedder + 'static>(embedder: Arc<E>) -> DynModel<EmbeddingOperation> {
+        Self::model_of(embedder, false)
+    }
+
+    /// Builds the `rig` model of the shared embedder `embedder`, for the queries of the index: the index calls it
+    /// through [`Embedder::embed_query`]. No network call happens here.
+    #[must_use]
+    pub fn for_queries<E: Embedder + 'static>(embedder: Arc<E>) -> DynModel<EmbeddingOperation> {
+        Self::model_of(embedder, true)
+    }
+
+    fn model_of<E: Embedder + 'static>(embedder: Arc<E>, queries: bool) -> DynModel<EmbeddingOperation> {
         let capabilities = Capabilities::embedding(usize::MAX, embedder.dimensions());
         let wire = Local::<EmbeddingOperation>::new("embedder")
             .with_id(embedder.model_id().to_owned())
             .with_capabilities(capabilities);
-        Model::new(wire, EmbedderTransport { embedder }).erase()
+        Model::new(wire, EmbedderTransport { embedder, queries }).erase()
     }
 }
 
 /// The transport that `rig` drives in place of a network: each call embeds its texts with the embedder and answers with
-/// the vectors only.
+/// the vectors only. `queries` selects [`Embedder::embed_query`] over [`Embedder::embed`].
 struct EmbedderTransport<E> {
     embedder: Arc<E>,
+    queries: bool,
 }
 
 impl<E> Clone for EmbedderTransport<E> {
     fn clone(&self) -> Self {
         Self {
             embedder: Arc::clone(&self.embedder),
+            queries: self.queries,
         }
     }
 }
@@ -606,11 +692,14 @@ impl<E: Embedder + 'static> Transport<Local<EmbeddingOperation>> for EmbedderTra
     fn send(&self, payload: Vec<String>, exchange: Exchange) -> Opening<Step<EmbeddingOperation>> {
         let _exchange = exchange;
         let shared = Arc::clone(&self.embedder);
+        let queries = self.queries;
         Opening::new(async move {
-            let embedded = shared
-                .embed(&payload)
-                .await
-                .map_err(|error| ProviderError::Provider(error.message().to_owned()))?;
+            let embedded = if queries {
+                shared.embed_query(&payload).await
+            } else {
+                shared.embed(&payload).await
+            }
+            .map_err(|error| ProviderError::Provider(error.message().to_owned()))?;
             // The answer carries the vectors only: the texts never leave the embedder.
             let embeddings = embedded
                 .into_iter()
@@ -641,7 +730,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::sync::Arc;
 
-    use super::{Embedded, Embedder, EmbeddingProfile, TestEmbedder};
+    use super::{Embedded, Embedder, EmbedderError, EmbeddingProfile, TestEmbedder};
 
     fn size(value: usize) -> NonZeroUsize {
         NonZeroUsize::new(value).expect("a test size is not zero")
@@ -797,6 +886,101 @@ mod tests {
         let zero = text.replace("\"max_batch\":32", "\"max_batch\":0");
         let refused = serde_json::from_str::<EmbeddingProfile>(&zero).is_err();
         assert!(refused, "a zero batch is refused");
+    }
+
+    /// Recorded calls of a host embedder: the method of the port and the texts.
+    type Calls = Vec<(String, Vec<String>)>;
+
+    /// An embedder of the host that implements only `embed`, and records what it received.
+    #[derive(Default)]
+    struct Recording {
+        calls: std::sync::Mutex<Calls>,
+    }
+
+    impl Recording {
+        fn recorded(&self) -> Calls {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Embedder for Recording {
+        fn model_id(&self) -> &'static str {
+            "host-embedder"
+        }
+
+        fn dimensions(&self) -> usize {
+            3
+        }
+
+        fn embed(
+            &self,
+            texts: &[String],
+        ) -> impl Future<Output = Result<Vec<Embedded>, EmbedderError>> + Send {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(("embed".to_owned(), texts.to_vec()));
+            std::future::ready(Ok(texts
+                .iter()
+                .map(|_| Embedded::new(vec![1.0, 0.0, 0.0], false))
+                .collect()))
+        }
+    }
+
+    /// Scenario « sans préfixe, rien ne change » : le corps par défaut d'`embed_query` appelle `embed`,
+    /// aussi bien directement que derrière un `Arc`.
+    #[tokio::test]
+    async fn default_embed_query_calls_embed() {
+        let embedder = Recording::default();
+        let inputs = texts(&["chat"]);
+        let direct = Embedder::embed_query(&embedder, &inputs)
+            .await
+            .expect("the host embedder does not fail");
+        assert_eq!(direct.len(), 1);
+        let shared = Arc::new(Recording::default());
+        let through_arc = Embedder::embed_query(&shared, &inputs)
+            .await
+            .expect("the host embedder does not fail");
+        assert_eq!(through_arc.len(), 1);
+        let seen = embedder.recorded();
+        assert_eq!(seen, vec![("embed".to_owned(), texts(&["chat"]))]);
+        let seen_arc = shared.recorded();
+        assert_eq!(seen_arc, vec![("embed".to_owned(), texts(&["chat"]))]);
+    }
+
+    /// Task 0.10.0 : les préfixes sont omis à la sérialisation quand ils sont vides, et un profil
+    /// sérialisé sans préfixe se relit.
+    #[test]
+    fn prefixes_are_omitted_when_empty_and_round_trip_when_set() {
+        let plain = EmbeddingProfile::new(
+            "embed".to_owned(),
+            "local".to_owned(),
+            "bge-small".to_owned(),
+            size(384),
+            size(32),
+            size(8000),
+        );
+        let text = serde_json::to_string(&plain).expect("a profile serializes");
+        assert!(!text.contains("query_prefix"), "{text}");
+        assert!(!text.contains("passage_prefix"), "{text}");
+        let back: EmbeddingProfile = serde_json::from_str(&text).expect("a prefix-less profile deserializes");
+        assert_eq!(back, plain);
+        let prefixed = plain.with_prefixes("query: ".to_owned(), "passage: ".to_owned());
+        let prefixed_text = serde_json::to_string(&prefixed).expect("a profile serializes");
+        assert!(
+            prefixed_text.contains("\"query_prefix\":\"query: \""),
+            "{prefixed_text}"
+        );
+        assert!(
+            prefixed_text.contains("\"passage_prefix\":\"passage: \""),
+            "{prefixed_text}"
+        );
+        let prefixed_back: EmbeddingProfile =
+            serde_json::from_str(&prefixed_text).expect("a prefixed profile deserializes");
+        assert_eq!(prefixed_back, prefixed);
     }
 }
 
@@ -1224,6 +1408,88 @@ mod rig_tests {
         assert_eq!(sent, texts(&["\u{e9}".repeat(10).as_str(), "h\u{e9}llo"]));
     }
 
+    /// Scenario « préfixes de requête et de document » : le serveur reçoit « passage: chat » puis « query: chat ».
+    #[tokio::test]
+    async fn prefixes_reach_the_server_passage_then_query() {
+        let fake = fake(echo).await;
+        let profile = profile(8, 3, 100).with_prefixes("query: ".to_owned(), "passage: ".to_owned());
+        let rig = embedder(&fake.base, None, profile);
+        let _passage = rig
+            .embed(&texts(&["chat"]))
+            .await
+            .expect("the fake service answers");
+        let _query = rig
+            .embed_query(&texts(&["chat"]))
+            .await
+            .expect("the fake service answers");
+        let sent: Vec<Vec<String>> = fake.requests().iter().map(Seen::inputs).collect();
+        assert_eq!(sent, vec![texts(&["passage: chat"]), texts(&["query: chat"])]);
+    }
+
+    /// Scenario « préfixes de requête et de document » : la troncature compte le préfixe.
+    #[tokio::test]
+    async fn truncation_counts_the_prefix() {
+        let fake = fake(echo).await;
+        let profile = profile(8, 3, 10).with_prefixes("query: ".to_owned(), "passage: ".to_owned());
+        let rig = embedder(&fake.base, None, profile);
+        let passage = rig
+            .embed(&texts(&["chat"]))
+            .await
+            .expect("the fake service answers");
+        let query = rig
+            .embed_query(&texts(&["chat"]))
+            .await
+            .expect("the fake service answers");
+        assert!(passage[0].truncated(), "the prefixed input is over the limit");
+        assert!(query[0].truncated(), "the prefixed input is over the limit");
+        let sent: Vec<Vec<String>> = fake.requests().iter().map(Seen::inputs).collect();
+        assert_eq!(sent, vec![texts(&["passage: c"]), texts(&["query: cha"]),]);
+    }
+
+    /// Scenario « préfixes de requête et de document » : `model_id` porte une empreinte du préfixe de document.
+    #[test]
+    fn model_id_carries_a_fingerprint_of_the_passage_prefix_only() {
+        install_tls_provider();
+        let plain = embedder("http://127.0.0.1:1/v1", None, profile(8, 3, 100));
+        assert_eq!(plain.model_id(), "fake-embed");
+        let query_only = profile(8, 3, 100).with_prefixes("query: ".to_owned(), String::new());
+        let query = embedder("http://127.0.0.1:1/v1", None, query_only);
+        assert_eq!(
+            query.model_id(),
+            plain.model_id(),
+            "a query prefix alone does not change the stored vectors"
+        );
+        let passage = profile(8, 3, 100).with_prefixes(String::new(), "passage: ".to_owned());
+        let stamped = embedder("http://127.0.0.1:1/v1", None, passage);
+        assert_ne!(
+            stamped.model_id(),
+            plain.model_id(),
+            "a document prefix changes the stored vectors"
+        );
+        let other = profile(8, 3, 100).with_prefixes(String::new(), "doc: ".to_owned());
+        assert_ne!(
+            stamped.model_id(),
+            embedder("http://127.0.0.1:1/v1", None, other).model_id(),
+            "a different document prefix gives a different identifier"
+        );
+    }
+
+    /// Scenario « sans préfixe, rien ne change » : sans préfixe, `embed_query` envoie le texte tel quel.
+    #[tokio::test]
+    async fn embed_query_without_prefixes_sends_the_text_unchanged() {
+        let fake = fake(echo).await;
+        let rig = embedder(&fake.base, None, profile(8, 3, 100));
+        let batch = rig
+            .embed_query(&texts(&["chat"]))
+            .await
+            .expect("the fake service answers");
+        assert_eq!(batch.len(), 1);
+        assert!(!batch[0].truncated());
+        assert_eq!(rig.model_id(), "fake-embed");
+        let sent = fake.requests().first().map(Seen::inputs).unwrap_or_default();
+        assert_eq!(sent, texts(&["chat"]));
+    }
+
     #[tokio::test]
     async fn key_is_sent_as_bearer_and_absent_when_empty() {
         let fake = fake(echo).await;
@@ -1339,6 +1605,101 @@ mod model_tests {
         let best = hits.first().expect("the index holds three documents");
         assert_eq!(best.2, "alpha beta");
         assert!(best.0 > 0.0);
+    }
+
+    /// An embedder that records which method of the port each call went through.
+    #[derive(Default)]
+    struct QueryRecorder {
+        calls: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl QueryRecorder {
+        fn recorded(&self) -> Vec<String> {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone()
+        }
+    }
+
+    impl Embedder for QueryRecorder {
+        fn model_id(&self) -> &'static str {
+            "query-recorder"
+        }
+
+        fn dimensions(&self) -> usize {
+            3
+        }
+
+        fn embed(
+            &self,
+            texts: &[String],
+        ) -> impl Future<Output = Result<Vec<Embedded>, EmbedderError>> + Send {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push("embed".to_owned());
+            std::future::ready(Ok(texts
+                .iter()
+                .map(|_| Embedded::new(vec![1.0, 0.0, 0.0], false))
+                .collect()))
+        }
+
+        fn embed_query(
+            &self,
+            texts: &[String],
+        ) -> impl Future<Output = Result<Vec<Embedded>, EmbedderError>> + Send {
+            self.calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push("embed_query".to_owned());
+            std::future::ready(Ok(texts
+                .iter()
+                .map(|_| Embedded::new(vec![1.0, 0.0, 0.0], false))
+                .collect()))
+        }
+    }
+
+    /// Scenario « le modèle d'index interroge en requête » : un modèle construit par `for_queries`
+    /// appelle l'`Embedder` par `embed_query`.
+    #[tokio::test]
+    async fn for_queries_model_calls_embed_query() {
+        let embedder = Arc::new(QueryRecorder::default());
+        let model = EmbedderModel::for_queries(Arc::clone(&embedder));
+        assert_eq!(model.id(), Some("query-recorder"));
+        assert_eq!(model.capabilities().ndims, 3);
+        let response = model
+            .call(texts(&["alpha"]))
+            .await
+            .expect("the test embedder does not fail");
+        assert_eq!(response.embeddings.len(), 1);
+        assert_eq!(embedder.recorded(), vec!["embed_query".to_owned()]);
+    }
+
+    /// Scenario « le modèle d'index interroge en requête », côté indexation : un modèle construit par
+    /// `new` appelle l'`Embedder` par `embed`.
+    #[tokio::test]
+    async fn new_model_calls_embed() {
+        let embedder = Arc::new(QueryRecorder::default());
+        let model = EmbedderModel::new(Arc::clone(&embedder));
+        let _response = model
+            .call(texts(&["alpha"]))
+            .await
+            .expect("the test embedder does not fail");
+        assert_eq!(embedder.recorded(), vec!["embed".to_owned()]);
+    }
+
+    /// Task 0.10.0 : derrière un `Arc`, `embed_query` arrive jusqu'à l'`Embedder` par `embed_query`,
+    /// pas par `embed`.
+    #[tokio::test]
+    async fn arc_routes_embed_query_to_the_embedder() {
+        let recorder = Arc::new(QueryRecorder::default());
+        let shared: Arc<Arc<QueryRecorder>> = Arc::new(Arc::clone(&recorder));
+        let batch = Embedder::embed_query(&shared, &texts(&["alpha"]))
+            .await
+            .expect("the test embedder does not fail");
+        assert_eq!(batch.len(), 1);
+        assert_eq!(recorder.recorded(), vec!["embed_query".to_owned()]);
     }
 
     #[tokio::test]
