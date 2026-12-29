@@ -267,12 +267,13 @@ pub trait ImageStore: Send + Sync {
 }
 
 /// The images the tool calls of a turn rendered, gathered as the calls complete: the synchronous bridge of the
-/// modules deposits them here (`src/modules/mcp_module.rs`), and the turn reads them back to store them
-/// (`src/session/image.sdd`, task 0.10.0). The bytes follow [`ImageData`]: the `Debug` of the collector shows the
-/// images, whose `Debug` carries the media type and the size only, never the bytes.
+/// modules deposits them here (`src/modules/mcp_module.rs`), and the turn drains it with [`TurnImageCollector::take`]
+/// after the results of an iteration (`src/session/image.sdd`, task 0.10.0). The bytes follow [`ImageData`]: the
+/// `Debug` of the collector shows the images, whose `Debug` carries the media type and the size only, never the bytes.
 ///
-/// The `dead_code` expectations are the ones of a delivered-ahead-of-use type: the host installs a collector and
-/// the turn reads it back in the rest of the 0.10.0 lot; within the crate, the bridge deposits and the tests read.
+/// The `dead_code` expectations that remain are the ones of a delivered-ahead-of-use type: the host installs a
+/// collector in the rest of the 0.10.0 lot; within the crate, the bridge deposits, the turn drains, and the tests
+/// build and read.
 #[derive(Debug, Default)]
 #[expect(
     clippy::pub_with_shorthand,
@@ -310,7 +311,7 @@ impl TurnImageCollector {
         not(test),
         expect(
             dead_code,
-            reason = "the turn reads the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
+            reason = "the turn drains the collector with `take`; within the crate, only the tests read what the collector holds"
         )
     )]
     pub(crate) fn images(&self) -> Vec<ImageData> {
@@ -319,13 +320,6 @@ impl TurnImageCollector {
 
     /// Gives back the images the collector holds and empties it: what the collector gave back, it does not
     /// give back anymore.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the turn reads the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
-        )
-    )]
     pub(crate) fn take(&self) -> Vec<ImageData> {
         let mut held = self.images.lock().unwrap_or_else(PoisonError::into_inner);
         std::mem::take(&mut held)

@@ -1,29 +1,34 @@
 //! Tests of the turn with images: the Scenarios « deux tours puis la mention », « une image refusée par le
 //! fournisseur ne bloque pas » and « un appel d'outil ne chasse pas l'image », and the image Musts of the request
 //! construction of `src/session/image.sdd` (the failed read-back, the estimation), through `TurnRunner`
-//! (`src/runtime/turn.sdd`).
+//! (`src/runtime/turn.sdd`). The Scenarios of the images the tools render (« une image rendue par un outil
+//! atteint le modèle », « le modèle ne voit pas », « trop d'images en un tour », « textes et cas limites des
+//! images d'outils ») are tested at the end of this file.
 
 mod tests {
     use std::collections::BTreeMap;
+    use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     use super::super::{RHAI_PAD_TOOL, TurnConfig, TurnRunner, context_chars, messages_chars};
     use crate::agents::{
         ErrorClass, InferenceError, InferenceProvider, InferenceRequest, InferenceResponse, ModelProfile,
+        ScriptedProvider,
     };
     use crate::clock::{ManualClock, Timestamp};
     use crate::context::{
         Budget, ContextError, ContextResult, DefaultStrategy, Digest, ReplayMode, Summarizer, estimate_tokens,
     };
     use crate::scratchpad::{Presentation, Scratchpad, ScratchpadEngine, ScratchpadLimits};
+    use crate::session::image::TurnImageCollector;
     use crate::session::{
         AgentRef, BoundaryKind, CancelHandle, EventKind, EventSink, History, IMAGE_UNAVAILABLE_MENTION,
         ImageData, ImageError, ImageMediaType, ImageRef, ImageStore, InMemoryStore, MAX_IMAGE_BYTES, Message,
-        ModelSnapshot, Outcome, RecordingSink, Redactor, SegmentContext, SessionError, SessionId,
+        ModelSnapshot, NativeTool, Outcome, RecordingSink, Redactor, SegmentContext, SessionError, SessionId,
         SessionResult, SessionState, ToolCall,
     };
 
@@ -260,6 +265,37 @@ mod tests {
         ImageData::new(ImageMediaType::Png, png())
     }
 
+    /// The state of one test session.
+    fn test_state(session: &'static str) -> SessionState {
+        SessionState::new(
+            SessionId::new(session).expect("a session identifier"),
+            AgentRef::new("main-agent", "fp-1"),
+            "ctx",
+            BTreeMap::new(),
+            Timestamp::from_millis(0),
+        )
+    }
+
+    /// The image wiring of one test session: whether the profile declares `vision`, the image port when one is
+    /// given, and the collector the tools render into when the session's tools render images.
+    struct ImageWiring {
+        vision: bool,
+        image_store: Option<Arc<RecordingImageStore>>,
+        tool_collector: Option<Arc<TurnImageCollector>>,
+    }
+
+    impl ImageWiring {
+        /// The wiring of a session whose tools render no image: a profile that declares `vision` or not, and the
+        /// image port when one is given.
+        fn plain(vision: bool, image_store: Option<Arc<RecordingImageStore>>) -> Self {
+            Self {
+                vision,
+                image_store,
+                tool_collector: None,
+            }
+        }
+    }
+
     /// Assembles a runner of one session with a given provider: a profile that declares `vision`, and an image port
     /// when one is given. The test keeps the sink shared with the runner.
     fn assemble_with<P: InferenceProvider>(
@@ -269,14 +305,34 @@ mod tests {
         provider: P,
     ) -> Assembled<P> {
         let sink = Arc::new(RecordingSink::new());
-        let state = SessionState::new(
-            SessionId::new(session).expect("a session identifier"),
-            AgentRef::new("main-agent", "fp-1"),
-            "ctx",
-            BTreeMap::new(),
-            Timestamp::from_millis(0),
-        );
-        assemble_on(sink, state, vision, image_store, provider)
+        assemble_on(
+            sink,
+            test_state(session),
+            ImageWiring::plain(vision, image_store),
+            provider,
+        )
+    }
+
+    /// Assembles a runner of one session whose tools render images: the collector the bridge feeds and the turn
+    /// drains, over a profile that declares `vision` or not, and an image port when one is given.
+    fn assemble_tools<P: InferenceProvider>(
+        session: &'static str,
+        vision: bool,
+        image_store: Option<Arc<RecordingImageStore>>,
+        collector: Arc<TurnImageCollector>,
+        provider: P,
+    ) -> Assembled<P> {
+        let sink = Arc::new(RecordingSink::new());
+        assemble_on(
+            sink,
+            test_state(session),
+            ImageWiring {
+                vision,
+                image_store,
+                tool_collector: Some(collector),
+            },
+            provider,
+        )
     }
 
     /// Assembles a runner that takes over `state` — a session resumed under another profile — with a profile that
@@ -284,13 +340,12 @@ mod tests {
     fn assemble_on<P: InferenceProvider>(
         sink: Arc<RecordingSink>,
         state: SessionState,
-        vision: bool,
-        image_store: Option<Arc<RecordingImageStore>>,
+        wiring: ImageWiring,
         provider: P,
     ) -> Assembled<P> {
         let profile = ModelProfile::new("profile-a".to_owned(), "prov".to_owned(), "model".to_owned())
             .with_context_size(100_000)
-            .with_vision(vision)
+            .with_vision(wiring.vision)
             .resolve(None)
             .expect("the profile resolves");
         let context = SegmentContext::new(
@@ -310,8 +365,11 @@ mod tests {
             CancelHandle::new(),
             Budget::new(100_000, 100, 1000, 1000),
         );
-        if let Some(store) = image_store {
+        if let Some(store) = wiring.image_store {
             config = config.with_image_store(store);
+        }
+        if let Some(collector) = wiring.tool_collector {
+            config = config.with_image_collector(collector);
         }
         let strategy = DefaultStrategy::new(UnusedSummarizer, ReplayMode::None);
         let runner = TurnRunner::new(
@@ -1221,8 +1279,7 @@ mod tests {
         let (mut blind, _blind_sink) = assemble_on(
             Arc::new(RecordingSink::new()),
             state.clone(),
-            false,
-            Some(Arc::clone(&images)),
+            ImageWiring::plain(false, Some(Arc::clone(&images))),
             RequestRecorder {
                 requests: Arc::clone(&recorder_blind),
             },
@@ -1257,8 +1314,7 @@ mod tests {
         let (mut portless, _portless_sink) = assemble_on(
             Arc::new(RecordingSink::new()),
             state,
-            true,
-            None,
+            ImageWiring::plain(true, None),
             RequestRecorder {
                 requests: Arc::clone(&recorder_portless),
             },
@@ -1455,8 +1511,7 @@ mod tests {
         let (mut restored, _restored_sink) = assemble_on(
             Arc::new(RecordingSink::new()),
             restored_state,
-            true,
-            Some(Arc::clone(&images)),
+            ImageWiring::plain(true, Some(Arc::clone(&images))),
             ImageRefusingProvider {
                 requests: Arc::clone(&recorder),
             },
@@ -1512,5 +1567,668 @@ mod tests {
                 "the text turn {index} carries no image byte: the marked references never leave again"
             );
         }
+    }
+
+    // --- the images the tools render ---------------------------------------------------------------------------------
+
+    /// The text of one rendered image line, as the connector writes it into the value of the call.
+    fn image_line() -> String {
+        format!("[image image/png, {} octets]", png().len())
+    }
+
+    /// The name of the tool that renders images, as the model calls it.
+    const RENDER_TOOL: &str = "render";
+
+    /// A native tool that renders images the way the MCP bridge does: it deposits them in the collector the turn
+    /// drains, and gives the model the `[image …]` line the connector writes into the value. `per_call` images per
+    /// call; when it holds a cancellation handle, it cancels the turn with it, as a cancellation during the
+    /// iteration.
+    struct RenderTool {
+        collector: Arc<TurnImageCollector>,
+        per_call: usize,
+        cancel: Option<CancelHandle>,
+    }
+
+    impl RenderTool {
+        /// A tool that renders `per_call` images per call.
+        fn new(collector: Arc<TurnImageCollector>, per_call: usize) -> Arc<Self> {
+            Arc::new(Self {
+                collector,
+                per_call,
+                cancel: None,
+            })
+        }
+
+        /// A tool that cancels the handle of the turn after depositing its images.
+        fn cancelling(
+            collector: Arc<TurnImageCollector>,
+            per_call: usize,
+            cancel: CancelHandle,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                collector,
+                per_call,
+                cancel: Some(cancel),
+            })
+        }
+
+        /// The text the model receives: a value followed by one `[image …]` line per rendered image.
+        fn rendered_text(&self) -> String {
+            let mut text = "capture saved".to_owned();
+            for _ in 0..self.per_call {
+                text.push('\n');
+                text.push_str(&image_line());
+            }
+            text
+        }
+    }
+
+    impl NativeTool for RenderTool {
+        fn name(&self) -> &str {
+            RENDER_TOOL
+        }
+
+        fn definition(&self) -> Value {
+            json!({"name": RENDER_TOOL, "description": "renders an image", "parameters": {"type": "object"}})
+        }
+
+        fn call<'call>(
+            &'call self,
+            _arguments: &'call Value,
+            _cancel: &'call CancelHandle,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'call>> {
+            for _ in 0..self.per_call {
+                self.collector.push(png_image());
+            }
+            if let Some(cancel) = &self.cancel {
+                cancel.cancel();
+            }
+            Box::pin(std::future::ready(Ok(self.rendered_text())))
+        }
+    }
+
+    /// A scripted reply: a tool call of the render tool.
+    fn render_call(id: &str) -> InferenceResponse {
+        InferenceResponse::new(
+            Message::assistant("", None, vec![ToolCall::new(id, RENDER_TOOL, json!({}))]),
+            None,
+        )
+    }
+
+    /// A scripted reply: the text of a final answer.
+    fn text_reply(text: &str) -> InferenceResponse {
+        InferenceResponse::new(Message::assistant(text, None, Vec::new()), None)
+    }
+
+    /// A scripted reply: a permanent failure.
+    fn permanent_failure(text: &str) -> InferenceError {
+        InferenceError::new(ErrorClass::Permanent, text.to_owned())
+    }
+
+    /// The content and the references of the last user message of a history that carries image references.
+    fn last_image_user(history: &History) -> (String, Vec<ImageRef>) {
+        history
+            .messages()
+            .iter()
+            .rev()
+            .find_map(|message| {
+                let Message::User {
+                    content,
+                    images: references,
+                    ..
+                } = message
+                else {
+                    return None;
+                };
+                (!references.is_empty()).then(|| (content.clone(), references.clone()))
+            })
+            .expect("the history must hold the image message")
+    }
+
+    /// The index of the last tool result of a history.
+    fn last_tool_result_at(history: &History) -> usize {
+        history
+            .messages()
+            .iter()
+            .rposition(|message| matches!(message, Message::ToolResult { .. }))
+            .expect("the history must hold the tool result")
+    }
+
+    /// The content of the tool result of a history: the history of these tests holds a single tool result.
+    fn tool_result_content(history: &History) -> String {
+        history
+            .messages()
+            .iter()
+            .find_map(|message| {
+                let Message::ToolResult { content, .. } = message else {
+                    return None;
+                };
+                Some(content.clone())
+            })
+            .expect("the history must hold the tool result")
+    }
+
+    // Scenario (src/session/image.sdd): une image rendue par un outil atteint le modèle — un profil qui voit, un
+    // port d'images et un tool qui rend une image : l'image est rangée par le port, un message utilisateur
+    // « [images rendues par les outils] » qui porte sa référence suit les résultats d'outils (jamais entre un appel
+    // et son résultat), et la requête suivante porte les octets.
+    #[tokio::test]
+    async fn a_tool_rendered_image_reaches_the_model() {
+        let images = Arc::new(RecordingImageStore::default());
+        let collector = Arc::new(TurnImageCollector::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Ok(render_call("c1")),
+            Ok(text_reply("bonjour")),
+        ]));
+        let (mut runner, _sink) = assemble_tools(
+            "s-tool-reaches",
+            true,
+            Some(Arc::clone(&images)),
+            Arc::clone(&collector),
+            Arc::clone(&provider),
+        );
+        assert!(
+            runner
+                .with_native_tool(RenderTool::new(Arc::clone(&collector), 1))
+                .is_ok(),
+            "the native tool registers"
+        );
+        let cancel = CancelHandle::new();
+
+        let output = runner
+            .run_turn("regarde", &cancel)
+            .await
+            .expect("the turn whose tool renders an image must succeed");
+
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "the turn ends valid: the image reaches the model and the answer follows"
+        );
+        assert_eq!(
+            images.put_count(),
+            1,
+            "the image is stored exactly once by the port"
+        );
+        let (_media_type, stored_bytes) = images
+            .stored("img-0")
+            .expect("the store must have received the image");
+        assert_eq!(stored_bytes, png(), "the store receives the bytes of the image");
+
+        // Le message d'accompagnement suit les résultats d'outils : jamais entre un appel et son résultat.
+        let history = runner.state().history();
+        let (content, references) = last_image_user(history);
+        assert_eq!(
+            content, "[images rendues par les outils]",
+            "the accompanying message carries the fixed text of the Scenario"
+        );
+        assert_eq!(references.len(), 1, "the message carries exactly one reference");
+        assert_eq!(
+            references[0].id(),
+            "img-0",
+            "the reference is the one the port gave"
+        );
+        let tool_result_at = last_tool_result_at(history);
+        let accompanying_at = history
+            .messages()
+            .iter()
+            .rposition(|message| matches!(message, Message::User { .. }))
+            .expect("the history must hold the accompanying message");
+        assert_eq!(
+            accompanying_at,
+            tool_result_at.saturating_add(1),
+            "the accompanying message follows the results of the tools, never between a call and its result"
+        );
+
+        // La requête suivante porte les octets.
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 2, "the tool call is followed by the final answer");
+        let (sent_references, sent_bytes) = images_of(&requests[1]);
+        assert_eq!(
+            sent_references.len(),
+            1,
+            "the next request keeps the reference of the image"
+        );
+        assert_eq!(
+            sent_bytes.len(),
+            1,
+            "the next request carries the bytes of the image"
+        );
+        assert_eq!(
+            sent_bytes[0].bytes(),
+            png(),
+            "the next request sends the bytes read back by the port"
+        );
+    }
+
+    // Scenario (src/session/image.sdd): une image rendue par un outil atteint le modèle — la fenêtre de renvoi la
+    // traite comme une image d'utilisateur, et ce message n'ouvre pas un nouveau tour : le tour suivant suit
+    // exactement un tour achevé et porte les octets, le second n'en porte plus.
+    #[tokio::test]
+    async fn the_tool_image_window_counts_turns_like_a_user_image() {
+        let images = Arc::new(RecordingImageStore::default());
+        let collector = Arc::new(TurnImageCollector::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Ok(render_call("c1")),
+            Ok(text_reply("bonjour")),
+            Ok(text_reply("fait")),
+            Ok(text_reply("fini")),
+        ]));
+        let (mut runner, _sink) = assemble_tools(
+            "s-tool-window",
+            true,
+            Some(Arc::clone(&images)),
+            Arc::clone(&collector),
+            Arc::clone(&provider),
+        );
+        assert!(
+            runner
+                .with_native_tool(RenderTool::new(Arc::clone(&collector), 1))
+                .is_ok(),
+            "the native tool registers"
+        );
+        let cancel = CancelHandle::new();
+
+        for text in ["regarde", "suite", "encore"] {
+            let output = runner
+                .run_turn(text, &cancel)
+                .await
+                .expect("every turn must succeed");
+            assert_eq!(output.outcome(), Outcome::Valid, "the turn `{text}` ends valid");
+        }
+
+        let requests = provider.requests();
+        assert_eq!(requests.len(), 4, "the first turn makes two iterations");
+        let (same_turn_references, same_turn_bytes) = images_of(&requests[1]);
+        assert_eq!(
+            same_turn_references.len(),
+            1,
+            "the next request of the same turn keeps the reference"
+        );
+        assert_eq!(
+            same_turn_bytes.len(),
+            1,
+            "the next request of the same turn carries the bytes"
+        );
+        let (next_turn_references, next_turn_bytes) = images_of(&requests[2]);
+        assert_eq!(
+            next_turn_references.len(),
+            1,
+            "the next turn keeps the reference: exactly one completed turn follows the message, which opens none"
+        );
+        assert_eq!(
+            next_turn_bytes.len(),
+            1,
+            "the next turn still carries the bytes, like a user image"
+        );
+        let (later_references, later_bytes) = images_of(&requests[3]);
+        assert_eq!(
+            later_references.len(),
+            1,
+            "the second turn after the message keeps the reference: the provider writes `[image]`"
+        );
+        assert!(
+            later_bytes.is_empty(),
+            "the second turn after the message carries no byte: the message left the kept turns"
+        );
+    }
+
+    // Scenario (src/session/image.sdd): le modèle ne voit pas — un profil sans vision : rien n'est rangé ni envoyé,
+    // le résultat garde sa ligne `[image …]` suivie de la ligne `(images non visibles par ce modèle)`, et le tour
+    // continue.
+    #[tokio::test]
+    async fn a_profile_without_vision_keeps_the_line_and_says_the_images_are_not_visible() {
+        let images = Arc::new(RecordingImageStore::default());
+        let collector = Arc::new(TurnImageCollector::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Ok(render_call("c1")),
+            Ok(text_reply("bonjour")),
+        ]));
+        let (mut runner, _sink) = assemble_tools(
+            "s-tool-no-vision",
+            false,
+            Some(Arc::clone(&images)),
+            Arc::clone(&collector),
+            Arc::clone(&provider),
+        );
+        assert!(
+            runner
+                .with_native_tool(RenderTool::new(Arc::clone(&collector), 1))
+                .is_ok(),
+            "the native tool registers"
+        );
+        let cancel = CancelHandle::new();
+
+        let output = runner
+            .run_turn("regarde", &cancel)
+            .await
+            .expect("the turn continues: nothing is stored nor sent");
+
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "the turn continues and ends valid"
+        );
+        assert_eq!(
+            images.put_count(),
+            0,
+            "nothing is stored under a profile that does not see"
+        );
+        assert!(
+            collector.images().is_empty(),
+            "the images the tool rendered are dropped, not kept for a later turn"
+        );
+
+        // Le résultat garde sa ligne `[image …]` suivie de la ligne `(images non visibles par ce modèle)`.
+        let result = tool_result_content(runner.state().history());
+        assert_eq!(
+            result,
+            format!(
+                "capture saved\n{}\n(images non visibles par ce mod\u{e8}le)",
+                image_line()
+            ),
+            "the result keeps its image line followed by the invisible note"
+        );
+
+        // Rien n'est envoyé : aucun message d'accompagnement, aucun octet.
+        assert!(
+            !runner.state().history().messages().iter().any(|message| {
+                matches!(message, Message::User { images: carried, .. } if !carried.is_empty())
+            }),
+            "no accompanying message is added under a profile that does not see"
+        );
+        for request in &provider.requests() {
+            assert!(
+                request.images().iter().all(Vec::is_empty),
+                "no image byte enters any request under a profile that does not see"
+            );
+        }
+    }
+
+    // Scenario (src/session/image.sdd): le modèle ne voit pas — un hôte sans port : rien n'est rangé ni envoyé, le
+    // résultat garde sa ligne `[image …]` suivie de la ligne `(images non visibles par ce modèle)`, et le tour
+    // continue.
+    #[tokio::test]
+    async fn a_host_without_a_port_keeps_the_line_and_says_the_images_are_not_visible() {
+        let collector = Arc::new(TurnImageCollector::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Ok(render_call("c1")),
+            Ok(text_reply("bonjour")),
+        ]));
+        let (mut runner, _sink) = assemble_tools(
+            "s-tool-no-port",
+            true,
+            None,
+            Arc::clone(&collector),
+            Arc::clone(&provider),
+        );
+        assert!(
+            runner
+                .with_native_tool(RenderTool::new(Arc::clone(&collector), 1))
+                .is_ok(),
+            "the native tool registers"
+        );
+        let cancel = CancelHandle::new();
+
+        let output = runner
+            .run_turn("regarde", &cancel)
+            .await
+            .expect("the turn continues: nothing is stored nor sent");
+
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "the turn continues and ends valid"
+        );
+        assert!(
+            collector.images().is_empty(),
+            "without a port, the images the tool rendered are dropped, not stored"
+        );
+        let result = tool_result_content(runner.state().history());
+        assert_eq!(
+            result,
+            format!(
+                "capture saved\n{}\n(images non visibles par ce mod\u{e8}le)",
+                image_line()
+            ),
+            "the result keeps its image line followed by the invisible note"
+        );
+        for request in &provider.requests() {
+            assert!(
+                request.images().iter().all(Vec::is_empty),
+                "no image byte enters any request without a port"
+            );
+        }
+    }
+
+    // Scenario (src/session/image.sdd): trop d'images en un tour — plus de 8 images rendues par les outils d'un
+    // même tour : les 8 premières sont gardées et le message d'accompagnement le dit, en finissant par
+    // `(N images ignorées : 8 au maximum par tour)`.
+    #[tokio::test]
+    async fn more_than_eight_tool_images_keep_the_first_eight_and_the_message_says_so() {
+        let images = Arc::new(RecordingImageStore::default());
+        let collector = Arc::new(TurnImageCollector::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Ok(render_call("c1")),
+            Ok(text_reply("bonjour")),
+        ]));
+        let (mut runner, _sink) = assemble_tools(
+            "s-tool-too-many",
+            true,
+            Some(Arc::clone(&images)),
+            Arc::clone(&collector),
+            Arc::clone(&provider),
+        );
+        assert!(
+            runner
+                .with_native_tool(RenderTool::new(Arc::clone(&collector), 10))
+                .is_ok(),
+            "the native tool registers"
+        );
+        let cancel = CancelHandle::new();
+
+        let output = runner
+            .run_turn("regarde", &cancel)
+            .await
+            .expect("the turn with ten rendered images must succeed");
+
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "the turn ends valid: the first eight images reach the model"
+        );
+        assert_eq!(
+            images.put_count(),
+            8,
+            "the first eight images are stored, the two later ones are ignored"
+        );
+        let (content, references) = last_image_user(runner.state().history());
+        assert_eq!(
+            content, "[images rendues par les outils] (2 images ignor\u{e9}es : 8 au maximum par tour)",
+            "the accompanying message ends with the note of the ignored images"
+        );
+        assert_eq!(
+            references.len(),
+            8,
+            "the accompanying message carries the eight kept references"
+        );
+        let (sent_references, sent_bytes) = images_of(&provider.requests()[1]);
+        assert_eq!(
+            sent_references.len(),
+            8,
+            "the next request keeps the eight references"
+        );
+        assert_eq!(
+            sent_bytes.len(),
+            8,
+            "the next request carries the bytes of the eight kept images"
+        );
+    }
+
+    // Scenario (src/session/image.sdd): textes et cas limites des images d'outils — une itération annulée jette
+    // les images collectées sans les ranger.
+    #[tokio::test]
+    async fn a_cancelled_iteration_throws_its_tool_images_away() {
+        let images = Arc::new(RecordingImageStore::default());
+        let collector = Arc::new(TurnImageCollector::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![Ok(render_call("c1"))]));
+        let (mut runner, _sink) = assemble_tools(
+            "s-tool-cancelled",
+            true,
+            Some(Arc::clone(&images)),
+            Arc::clone(&collector),
+            Arc::clone(&provider),
+        );
+        let cancel = CancelHandle::new();
+        assert!(
+            runner
+                .with_native_tool(RenderTool::cancelling(Arc::clone(&collector), 1, cancel.clone(),))
+                .is_ok(),
+            "the native tool registers"
+        );
+
+        let output = runner
+            .run_turn("regarde", &cancel)
+            .await
+            .expect("a cancellation is an outcome of the turn, not an error");
+
+        assert_eq!(
+            output.outcome(),
+            Outcome::Cancelled,
+            "the turn cancelled during its iteration ends cancelled"
+        );
+        assert_eq!(
+            images.put_count(),
+            0,
+            "a cancelled iteration stores nothing, not even the image the tool rendered"
+        );
+        assert!(
+            collector.images().is_empty(),
+            "the cancelled iteration throws the collected images away: none is left for a later turn"
+        );
+        assert!(
+            !runner.state().history().messages().iter().any(|message| {
+                matches!(message, Message::User { images: carried, .. } if !carried.is_empty())
+            }),
+            "a cancelled iteration adds no accompanying message"
+        );
+    }
+
+    // Scenario (src/session/image.sdd): textes et cas limites des images d'outils — `run_turn_until` marque
+    // `withheld` : un tour qui se termine sans réponse valide ne renvoie plus les références des images rangées
+    // pour ses outils, quels que soient les tours suivants.
+    #[tokio::test]
+    async fn a_turn_without_a_valid_answer_marks_the_tool_images_withheld() {
+        let images = Arc::new(RecordingImageStore::default());
+        let collector = Arc::new(TurnImageCollector::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Ok(render_call("c1")),
+            Err(permanent_failure("boom")),
+        ]));
+        let (mut runner, _sink) = assemble_tools(
+            "s-tool-withheld",
+            true,
+            Some(Arc::clone(&images)),
+            Arc::clone(&collector),
+            Arc::clone(&provider),
+        );
+        assert!(
+            runner
+                .with_native_tool(RenderTool::new(Arc::clone(&collector), 1))
+                .is_ok(),
+            "the native tool registers"
+        );
+        let cancel = CancelHandle::new();
+
+        let first = runner
+            .run_turn("regarde", &cancel)
+            .await
+            .expect("a provider failure is an outcome of the turn, not an error");
+        assert_eq!(
+            first.outcome(),
+            Outcome::Failed,
+            "the turn whose answer permanently fails ends failed"
+        );
+
+        let (_content, references) = last_image_user(runner.state().history());
+        assert_eq!(
+            references.len(),
+            1,
+            "the accompanying message keeps its reference in the history"
+        );
+        assert!(
+            references[0].withheld(),
+            "the reference is marked withheld before the save of the turn"
+        );
+
+        // Le tour en texte suivant ne porte plus d'octet : la référence marquée ne repart jamais.
+        let second = runner
+            .run_turn("suite", &cancel)
+            .await
+            .expect("the text turn is an outcome of the session, not an error");
+        assert_eq!(
+            second.outcome(),
+            Outcome::Failed,
+            "the scripted provider is exhausted: the text turn fails too, after its request"
+        );
+        let requests = provider.requests();
+        let (sent_references, sent_bytes) = images_of(&requests[2]);
+        assert_eq!(
+            sent_references.len(),
+            1,
+            "the text turn keeps the reference: the provider writes `[image]`"
+        );
+        assert!(
+            sent_bytes.is_empty(),
+            "the text turn carries no byte: the marked reference never leaves again"
+        );
+    }
+
+    // Scenario (src/session/image.sdd): textes et cas limites des images d'outils — `run_turn_with_images` marque
+    // `withheld` comme `run_turn_until` : un tour lancé avec des images (ici aucune) dont un tool rend une image et
+    // qui se termine sans réponse valide retient ses références.
+    #[tokio::test]
+    async fn run_turn_with_images_marks_the_tool_images_withheld_too() {
+        let images = Arc::new(RecordingImageStore::default());
+        let collector = Arc::new(TurnImageCollector::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Ok(render_call("c1")),
+            Err(permanent_failure("boom")),
+        ]));
+        let (mut runner, _sink) = assemble_tools(
+            "s-tool-withheld-submission",
+            true,
+            Some(Arc::clone(&images)),
+            Arc::clone(&collector),
+            Arc::clone(&provider),
+        );
+        assert!(
+            runner
+                .with_native_tool(RenderTool::new(Arc::clone(&collector), 1))
+                .is_ok(),
+            "the native tool registers"
+        );
+        let cancel = CancelHandle::new();
+
+        let output = runner
+            .run_turn_with_images("texte", Vec::new(), &cancel)
+            .await
+            .expect("a provider failure is an outcome of the turn, not an error");
+
+        assert_eq!(
+            output.outcome(),
+            Outcome::Failed,
+            "the turn whose answer permanently fails ends failed"
+        );
+        let (_content, references) = last_image_user(runner.state().history());
+        assert_eq!(
+            references.len(),
+            1,
+            "the accompanying message keeps its reference in the history"
+        );
+        assert!(
+            references[0].withheld(),
+            "a turn submitted with images marks the references its tools rendered withheld too"
+        );
     }
 }
