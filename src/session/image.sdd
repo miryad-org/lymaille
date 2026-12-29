@@ -61,6 +61,7 @@ Scenario: rien ne change sans image
   Then il est identique octet pour octet, et un message sans image ne porte aucun champ `images`
 
 Tasks:
+  [ ] 0.10.0 (arbitré 2026-12-29) `TurnImageCollector` vit ici (déplacé de ../modules/mcp.rs, avec ses tests) : ../runtime ne dépend pas de ../modules ; le pont MCP l'alimente, le tour le vide. `Can modify` pour cette tâche : ../modules/mcp.rs, ../modules/mcp_module.rs, ./mod.rs.
   [x] #5 0.8.0 marque `withheld` (le compte de tours seul rebloquait la session au 3e tour) ; tests d'abord.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #4 0.8.0 les images d'un tour resté sans réponse ne repartent pas ; tests d'abord.
@@ -129,3 +130,9 @@ Scenario: trop d'images en un tour
   Given plus de 8 images rendues par les outils d'un même tour
   When elles sont collectées
   Then les 8 premières sont gardées et le message le dit
+
+Scenario: textes et cas limites des images d'outils
+  Then un modèle qui ne voit pas reçoit, à la fin du résultat de l'outil, la ligne `(images non visibles par ce modèle)` ;
+    au-delà de 8, le message d'accompagnement finit par `(N images ignorées : 8 au maximum par tour)` ;
+    une itération annulée jette les images collectées sans les ranger ;
+    `run_turn_until` comme `run_turn_with_images` marquent `withheld`
