@@ -17,7 +17,7 @@ use rmcp::handler::client::ClientHandler;
 )]
 use rmcp::model::LoggingMessageNotificationParam;
 use rmcp::model::{
-    CallToolRequestParams, CallToolResult, CustomNotification, PaginatedRequestParams,
+    CallToolRequestParams, CallToolResult, CustomNotification, ImageContent, PaginatedRequestParams,
     ResourceUpdatedNotificationParam, TaskStatusNotificationParams, Tool,
 };
 use rmcp::service::ClientInitializeError;
@@ -31,8 +31,12 @@ use serde_json::Value;
 use tokio::sync::{Mutex, mpsc};
 use tokio::time::timeout;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+
 use super::mcp::{McpConnector, McpError, McpLister, McpNotification, McpTool};
 use super::mcp_auth::{McpAuth, McpHeaders};
+use crate::session::{ImageData, ImageMediaType, MAX_IMAGE_BYTES};
 
 /// Configuration of a [`RmcpConnector`]: the URL of the server and the time limits.
 #[derive(Clone)]
@@ -57,6 +61,10 @@ const DEFAULT_MAX_TOOLS: usize = 500;
 
 /// The default cap of a listing: 20 pages (`miryad-org/lymaille#41`).
 const DEFAULT_MAX_PAGES: usize = 20;
+
+/// The images of one call at most (task 0.10.0 of ./`mcp_client.sdd`): the images a result renders beyond this
+/// bound are not kept, and a line says so.
+const MAX_IMAGES_PER_CALL: usize = 4;
 
 impl McpClientConfig {
     /// Builds a configuration for the server at `url`, with 30 s per request, 10 s to connect, 1 MiB of answer,
@@ -444,22 +452,121 @@ fn service_error(error: &ServiceError) -> McpError {
     }
 }
 
-/// Converts the result of a tool: the error text, else the structured content, else the concatenated texts.
-fn tool_value(result: &CallToolResult) -> Result<Value, McpError> {
-    let texts: String = result
-        .content
-        .iter()
-        .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
-        .collect();
-    if result.is_error == Some(true) {
+/// The error of a tool result marked as an error: the server text, else the fixed one. `None` when the result
+/// is not an error.
+fn tool_error(result: &CallToolResult) -> Option<McpError> {
+    (result.is_error == Some(true)).then(|| {
+        let texts: String = result
+            .content
+            .iter()
+            .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+            .collect();
         let text = if texts.is_empty() {
             "the tool returned an error".to_owned()
         } else {
             texts
         };
-        return Err(McpError::Failed(text));
+        McpError::Failed(text)
+    })
+}
+
+/// The texts a tool result renders, concatenated.
+fn tool_texts(result: &CallToolResult) -> String {
+    result
+        .content
+        .iter()
+        .filter_map(|block| block.as_text().map(|text| text.text.as_str()))
+        .collect()
+}
+
+/// Converts the result of a tool: the error text, else the structured content, else the concatenated texts.
+fn tool_value(result: &CallToolResult) -> Result<Value, McpError> {
+    if let Some(error) = tool_error(result) {
+        return Err(error);
     }
-    Ok(result.structured_content.clone().unwrap_or(Value::String(texts)))
+    Ok(result
+        .structured_content
+        .clone()
+        .unwrap_or_else(|| Value::String(tool_texts(result))))
+}
+
+/// The media type of `src/session/image.sdd` that the MIME name of an image block names, if any.
+fn media_type_of(mime_type: &str) -> Option<ImageMediaType> {
+    match mime_type {
+        "image/png" => Some(ImageMediaType::Png),
+        "image/jpeg" => Some(ImageMediaType::Jpeg),
+        "image/webp" => Some(ImageMediaType::Webp),
+        _ => None,
+    }
+}
+
+/// Tells whether the first bytes of an image match its declared media type: the PNG signature, the JPEG start of
+/// sequence, or the RIFF and WEBP markers of a WebP container. The check the submission of a user image runs
+/// (`src/session/image.sdd`), which keeps it private.
+fn first_bytes_match(media_type: ImageMediaType, bytes: &[u8]) -> bool {
+    match media_type {
+        ImageMediaType::Png => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        ImageMediaType::Jpeg => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        ImageMediaType::Webp => {
+            bytes.get(..4).is_some_and(|head| head == b"RIFF")
+                && bytes.get(8..12).is_some_and(|tail| tail == b"WEBP")
+        }
+    }
+}
+
+/// Processes one image block of a result: the bounds of `src/session/image.sdd` — a supported media type, a
+/// base64 that reads, a size within [`MAX_IMAGE_BYTES`], and first bytes matching the declared type — then the
+/// bound of four images per call. The kept image goes to `kept`, and the line the value carries for the block
+/// goes to `lines`. A refusal has its line and carries nothing of the content of the image.
+fn image_line(image: &ImageContent, kept: &mut Vec<ImageData>, lines: &mut Vec<String>) {
+    let Some(media_type) = media_type_of(&image.mime_type) else {
+        lines.push("[image refused: unsupported media type]".to_owned());
+        return;
+    };
+    let Ok(bytes) = STANDARD.decode(image.data.as_str()) else {
+        lines.push("[image refused: unreadable base64]".to_owned());
+        return;
+    };
+    if bytes.len() > MAX_IMAGE_BYTES {
+        lines.push("[image refused: image too large]".to_owned());
+        return;
+    }
+    if !first_bytes_match(media_type, &bytes) {
+        lines.push("[image refused: bytes do not match the declared type]".to_owned());
+        return;
+    }
+    if kept.len() >= MAX_IMAGES_PER_CALL {
+        lines.push(format!(
+            "[image not kept: beyond {MAX_IMAGES_PER_CALL} images per call]"
+        ));
+        return;
+    }
+    let size = bytes.len();
+    kept.push(ImageData::new(media_type, bytes));
+    lines.push(format!("[image {}, {size} octets]", image.mime_type));
+}
+
+/// Converts a tool result that may carry image blocks (task 0.10.0 of ./`mcp_client.sdd`): the value follows the
+/// rules of [`tool_value`] — the error text, else the structured content, else the texts followed by one line
+/// per image block — and the kept images come back apart from the value.
+fn tool_result_with_images(result: &CallToolResult) -> Result<(Value, Vec<ImageData>), McpError> {
+    if let Some(error) = tool_error(result) {
+        return Err(error);
+    }
+    let mut images: Vec<ImageData> = Vec::new();
+    let mut lines: Vec<String> = Vec::new();
+    for block in &result.content {
+        if let Some(image) = block.as_image() {
+            image_line(image, &mut images, &mut lines);
+        }
+    }
+    let texts = tool_texts(result);
+    let value = match &result.structured_content {
+        Some(structured) => structured.clone(),
+        None if lines.is_empty() => Value::String(texts),
+        None => Value::String(format!("{texts}\n{}", lines.join("\n"))),
+    };
+    Ok((value, images))
 }
 
 impl<A: McpAuth> McpLister for RmcpConnector<A> {
@@ -470,21 +577,41 @@ impl<A: McpAuth> McpLister for RmcpConnector<A> {
     }
 }
 
+/// The parameters of a `tools/call` request: the arguments of a tool are a JSON object, or null.
+fn call_params(name: &str, arguments: &Value) -> Result<CallToolRequestParams, McpError> {
+    let mut params = CallToolRequestParams::new(name.to_owned());
+    match arguments {
+        Value::Null => {}
+        Value::Object(map) => params = params.with_arguments(map.clone()),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
+            return Err(McpError::Failed(
+                "the arguments of a tool must be a JSON object".to_owned(),
+            ));
+        }
+    }
+    Ok(params)
+}
+
 impl<A: McpAuth> McpConnector for RmcpConnector<A> {
     async fn call_tool(&self, name: &str, arguments: &Value) -> Result<Value, McpError> {
-        let mut params = CallToolRequestParams::new(name.to_owned());
-        match arguments {
-            Value::Null => {}
-            Value::Object(map) => params = params.with_arguments(map.clone()),
-            Value::Bool(_) | Value::Number(_) | Value::String(_) | Value::Array(_) => {
-                return Err(McpError::Failed(
-                    "the arguments of a tool must be a JSON object".to_owned(),
-                ));
-            }
-        }
+        let params = call_params(name, arguments)?;
         let peer = self.peer().await?;
         let result = self.bounded(peer.call_tool(params)).await?;
         tool_value(&result)
+    }
+
+    // The images of the result come back apart from the value, which carries one line per image block
+    // (task 0.10.0 of ./mcp_client.sdd): the bounds are those of `src/session/image.sdd`, four images at most
+    // per call.
+    async fn call_tool_with_images(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> Result<(Value, Vec<ImageData>), McpError> {
+        let params = call_params(name, arguments)?;
+        let peer = self.peer().await?;
+        let result = self.bounded(peer.call_tool(params)).await?;
+        tool_result_with_images(&result)
     }
 
     // The session is dropped; the next listing or call asks the host for fresh headers and opens a new one.
@@ -517,6 +644,10 @@ mod tests {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::timeout;
+
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+
+    use crate::session::{ImageMediaType, MAX_IMAGE_BYTES};
 
     use rmcp::model::ServerJsonRpcMessage;
     use rmcp::service::{RoleClient, serve_directly};
@@ -877,32 +1008,54 @@ mod tests {
                     }
                 }
             },
-            "tools/call" => {
-                let name = message
-                    .pointer("/params/name")
+            "tools/call" => call_answer(mode, message),
+            _ => Err(json!({"code": -32601, "message": "method not found"})),
+        }
+    }
+
+    /// The JSON-RPC result (or error) of the fake server for a `tools/call` request.
+    fn call_answer(mode: Mode, message: &Value) -> Result<Value, Value> {
+        let name = message
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        match name {
+            // The text alone goes beyond 4 KiB (`miryad-org/lymaille#41`).
+            "big" if matches!(mode, Mode::BigCall) => Ok(json!({"content": [text(&big_text())]})),
+            "echo" => {
+                let msg = message
+                    .pointer("/params/arguments/msg")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                match name {
-                    // The text alone goes beyond 4 KiB (`miryad-org/lymaille#41`).
-                    "big" if matches!(mode, Mode::BigCall) => Ok(json!({"content": [text(&big_text())]})),
-                    "echo" => {
-                        let msg = message
-                            .pointer("/params/arguments/msg")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        Ok(json!({"content": [text(msg)]}))
-                    }
-                    "boom" => Ok(json!({"content": [text("kaboom")], "isError": true})),
-                    "structured" => {
-                        Ok(json!({"content": [text("ignored")], "structuredContent": {"answer": 42}}))
-                    }
-                    "multi" => Ok(
-                        json!({"content": [text("a"), text("b"), {"type": "image", "data": "AA==", "mimeType": "image/png"}]}),
-                    ),
-                    _ => Err(json!({"code": -32602, "message": "unknown tool"})),
-                }
+                Ok(json!({"content": [text(msg)]}))
             }
-            _ => Err(json!({"code": -32601, "message": "method not found"})),
+            "boom" => Ok(json!({"content": [text("kaboom")], "isError": true})),
+            "structured" => Ok(json!({"content": [text("ignored")], "structuredContent": {"answer": 42}})),
+            "multi" => Ok(
+                json!({"content": [text("a"), text("b"), {"type": "image", "data": "AA==", "mimeType": "image/png"}]}),
+            ),
+            // A text, a valid PNG, then every refusal case of the Scenario « un résultat avec image »
+            // of ./mcp_client.sdd: an unsupported type, an image above the bound, unreadable base64,
+            // and bytes that do not match the declared type.
+            "shot" => Ok(json!({"content": [
+                text("voici"),
+                image_block(&png_bytes(), "image/png"),
+                image_block(&png_bytes(), "image/gif"),
+                image_block(&oversized_png(), "image/png"),
+                {"type": "image", "data": "!!!not base64!!!", "mimeType": "image/png"},
+                image_block(b"definitely not a png", "image/png"),
+            ]})),
+            // Six valid PNGs: beyond the bound of four images per call (task 0.10.0 of ./mcp_client.sdd).
+            "shots" => Ok(json!({"content": [
+                text("six"),
+                image_block(&png_bytes(), "image/png"),
+                image_block(&png_bytes(), "image/png"),
+                image_block(&png_bytes(), "image/png"),
+                image_block(&png_bytes(), "image/png"),
+                image_block(&png_bytes(), "image/png"),
+                image_block(&png_bytes(), "image/png"),
+            ]})),
+            _ => Err(json!({"code": -32602, "message": "unknown tool"})),
         }
     }
 
@@ -1022,6 +1175,111 @@ mod tests {
             multi,
             json!("ab"),
             "the text contents are concatenated and the image is ignored"
+        );
+    }
+
+    /// A small PNG: its signature followed by a few bytes. Enough for the magic check of the bounds of
+    /// `../session/image.sdd`.
+    fn png_bytes() -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(b"\x00\x00\x00\rIHDR\x00");
+        bytes
+    }
+
+    /// A PNG above [`MAX_IMAGE_BYTES`]: its signature, then bytes up to the bound plus one.
+    fn oversized_png() -> Vec<u8> {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.resize(
+            MAX_IMAGE_BYTES.checked_add(1).expect("the bound fits in a usize"),
+            0,
+        );
+        bytes
+    }
+
+    /// An image content block: its bytes base64-encoded, with the declared MIME type.
+    fn image_block(bytes: &[u8], mime_type: &str) -> Value {
+        json!({"type": "image", "data": STANDARD.encode(bytes), "mimeType": mime_type})
+    }
+
+    // Scenario: un résultat avec image
+    #[tokio::test]
+    async fn a_result_with_images_renders_the_text_and_the_images_apart() {
+        let server = FakeServer::start(Mode::Normal).await;
+        // The oversized image alone goes beyond the default 1 MiB cap: the test lifts it.
+        let config = McpClientConfig::new(&server.url()).with_max_response_bytes(8 * 1024 * 1024);
+        let connector = RmcpConnector::new(config, anonymous());
+        let (value, images) = connector
+            .call_tool_with_images("shot", &json!({}))
+            .await
+            .expect("the call succeeds");
+        let png = png_bytes();
+        assert_eq!(images.len(), 1, "only the valid PNG is kept, got {images:?}");
+        let kept = images.first().expect("one image is kept");
+        assert_eq!(
+            kept.media_type(),
+            ImageMediaType::Png,
+            "the kept image carries its declared media type"
+        );
+        assert_eq!(kept.bytes(), png.as_slice(), "the kept image carries its bytes");
+        let text = value
+            .as_str()
+            .expect("without structured content the value is the text followed by the image lines");
+        assert!(
+            text.starts_with("voici"),
+            "the value starts with the text of the tool, got {text}"
+        );
+        assert!(
+            text.contains(&format!("[image image/png, {} octets]", png.len())),
+            "one line per kept image, got {text}"
+        );
+        // Each refusal has a line, and no line carries the content of a refused image.
+        for refusal in [
+            "[image refused: unsupported media type]",
+            "[image refused: image too large]",
+            "[image refused: unreadable base64]",
+            "[image refused: bytes do not match the declared type]",
+        ] {
+            assert!(
+                text.contains(refusal),
+                "the refusal `{refusal}` must be said, got {text}"
+            );
+        }
+        let refused_content = STANDARD.encode(b"definitely not a png");
+        assert!(
+            !text.contains(&refused_content),
+            "a refusal line must not carry the content of the image, got {text}"
+        );
+        assert!(
+            !text.contains(&STANDARD.encode(&png)),
+            "the image is rendered apart: its bytes never enter the value, got {text}"
+        );
+    }
+
+    // Tâche 0.10.0 de ./mcp_client.sdd : 4 images au plus par appel.
+    #[tokio::test]
+    async fn a_result_with_more_than_four_images_keeps_only_four() {
+        let server = FakeServer::start(Mode::Normal).await;
+        let config = McpClientConfig::new(&server.url());
+        let connector = RmcpConnector::new(config, anonymous());
+        let (value, images) = connector
+            .call_tool_with_images("shots", &json!({}))
+            .await
+            .expect("the call succeeds");
+        assert_eq!(
+            images.len(),
+            4,
+            "four images at most are kept per call, got {images:?}"
+        );
+        let text = value.as_str().expect("the value is the text");
+        let kept_line = format!("[image image/png, {} octets]", png_bytes().len());
+        assert_eq!(
+            text.matches(&kept_line).count(),
+            4,
+            "one line per kept image, got {text}"
+        );
+        assert!(
+            text.contains("[image not kept: beyond 4 images per call]"),
+            "the images beyond the bound are not dropped in silence, got {text}"
         );
     }
 

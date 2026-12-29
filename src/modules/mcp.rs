@@ -8,6 +8,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::session::ImageData;
+
 /// Error of an MCP exchange. Its text never carries an argument of a call nor a secret.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -133,6 +135,27 @@ pub trait McpConnector: McpLister {
         arguments: &Value,
     ) -> impl Future<Output = Result<Value, McpError>> + Send;
 
+    /// Calls the tool and gives back the value it renders together with the images it rendered, apart from the
+    /// value. The default body calls [`Self::call_tool`] and renders no image: a connector that does not read
+    /// the image blocks of the result compiles unchanged. The images carry the bounds of
+    /// `src/session/image.sdd`; how many one call keeps is the bound of the connector.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Self::call_tool`]: [`McpError::Unreachable`] when the server does not answer,
+    /// [`McpError::Failed`] when the server answers with an error, and [`McpError::LimitExceeded`] when its
+    /// answer goes beyond one of the limits of the connector.
+    fn call_tool_with_images(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> impl Future<Output = Result<(Value, Vec<ImageData>), McpError>> + Send {
+        async move {
+            let value = self.call_tool(name, arguments).await?;
+            Ok((value, Vec::new()))
+        }
+    }
+
     /// Re-establishes the connection after a loss.
     fn reconnect(&self) -> impl Future<Output = ()> + Send;
 
@@ -162,6 +185,86 @@ pub trait McpConnector: McpLister {
     /// (`miryad-org/lymaille#32`).
     fn try_next_notification(&self) -> Option<McpNotification> {
         None
+    }
+}
+
+/// The images the tool calls of a turn rendered, gathered as the calls complete: the synchronous bridge of the
+/// modules deposits them here, and the turn reads them back to store them (`src/modules/mcp.sdd`, task 0.10.0).
+/// The bytes follow `src/session/image.sdd`: the `Debug` of the collector shows the images, whose `Debug`
+/// carries the media type and the size only, never the bytes.
+///
+/// The `dead_code` expectation is the one of a delivered-ahead-of-use type: the bridge and the turn feed and
+/// read the collector in the rest of the 0.10.0 lot, and the specs of those files do not grant that wiring yet.
+#[derive(Debug, Default)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
+)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "the bridge (./mcp_module.rs) and the turn consume this collector in the rest of the 0.10.0 lot; nothing constructs it here yet"
+    )
+)]
+pub(crate) struct TurnImageCollector {
+    images: Mutex<Vec<ImageData>>,
+}
+
+impl TurnImageCollector {
+    /// Builds an empty collector.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the bridge feeds the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
+        )
+    )]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Deposits `image`, the image a tool call rendered; the collector keeps the order of the deposits.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the bridge feeds the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
+        )
+    )]
+    pub(crate) fn push(&self, image: ImageData) {
+        self.images
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(image);
+    }
+
+    /// Gives back the images the collector holds, in the order they were deposited; the collector keeps them.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the turn reads the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
+        )
+    )]
+    pub(crate) fn images(&self) -> Vec<ImageData> {
+        self.images.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Gives back the images the collector holds and empties it: what the collector gave back, it does not
+    /// give back anymore.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the turn reads the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
+        )
+    )]
+    pub(crate) fn take(&self) -> Vec<ImageData> {
+        let mut held = self.images.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut held)
     }
 }
 
@@ -352,7 +455,10 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{McpConnector, McpError, McpLister, McpNotification, McpTool, ScriptedConnector};
+    use super::{
+        McpConnector, McpError, McpLister, McpNotification, McpTool, ScriptedConnector, TurnImageCollector,
+    };
+    use crate::session::{ImageData, ImageMediaType};
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -689,6 +795,76 @@ mod tests {
         let value = serde_json::to_value(McpNotification::new("s", "m", json!({"a": 1})))
             .expect("a notification serializes");
         assert_eq!(value, json!({"server": "s", "method": "m", "params": {"a": 1}}));
+    }
+
+    // Scenario: un connecteur sans images
+    #[tokio::test]
+    async fn a_connector_that_only_implements_call_tool_renders_its_value_without_image() {
+        let (value, images) = Silent
+            .call_tool_with_images("echo", &json!({}))
+            .await
+            .expect("the default body answers through `call_tool`");
+        assert_eq!(
+            value,
+            json!(null),
+            "the default body renders the value of `call_tool`"
+        );
+        assert!(
+            images.is_empty(),
+            "the default body renders no image, got {images:?}"
+        );
+    }
+
+    // Scenario: un connecteur sans images (le corps par défaut passe par `call_tool`, valeurs et arguments inclus)
+    #[tokio::test]
+    async fn the_default_body_renders_the_programmed_value_without_image() {
+        let connector = two_tools().with_result("echo", json!({"ok": true}));
+        let (value, images) = connector
+            .call_tool_with_images("echo", &json!({"msg": "hi"}))
+            .await
+            .expect("a call to a programmed tool succeeds");
+        assert_eq!(
+            value,
+            json!({"ok": true}),
+            "the value programmed for the tool is rendered"
+        );
+        assert!(images.is_empty(), "no image is rendered, got {images:?}");
+        assert_eq!(
+            connector.received(),
+            vec![json!({"msg": "hi"})],
+            "the default body calls the tool with its arguments"
+        );
+    }
+
+    // Scenario: les images d'un tool sont rendues à part (collecteur d'images du tour, côté dépôt)
+    #[test]
+    fn the_turn_image_collector_keeps_the_images_in_order_and_drains_on_take() {
+        let collector = TurnImageCollector::new();
+        assert!(collector.images().is_empty(), "a new collector holds no image");
+        let png = ImageData::new(ImageMediaType::Png, vec![1, 2, 3]);
+        let jpeg = ImageData::new(ImageMediaType::Jpeg, vec![4, 5]);
+        collector.push(png.clone());
+        collector.push(jpeg.clone());
+        assert_eq!(
+            collector.images(),
+            vec![png.clone(), jpeg.clone()],
+            "the images are kept in the order they were pushed"
+        );
+        let taken = collector.take();
+        assert_eq!(
+            taken,
+            vec![png, jpeg],
+            "take renders the images the collector holds"
+        );
+        assert!(
+            collector.take().is_empty(),
+            "take drains the collector: a second take finds nothing"
+        );
+    }
+
+    #[test]
+    fn the_turn_image_collector_is_send_and_sync() {
+        assert_send_sync::<TurnImageCollector>();
     }
 
     /// Calls the tool `echo` ten times through the shared connector.
