@@ -610,6 +610,21 @@ fn open_session<X: SessionStore>(
     Ok(())
 }
 
+/// Opens an MCP server as the inspection target, replacing the previous target. An empty or blank name is refused. The
+/// existence of the server is not checked here: the inspection tool decides.
+fn open_mcp(slot: &InspectionSlot, events: &TargetEvents, server: &str) -> Result<(), Box<EvalAltResult>> {
+    if server.trim().is_empty() {
+        return Err(Box::new(runtime_error(
+            "inspect::open_mcp: give the name of the MCP server to open".to_owned(),
+        )));
+    }
+    slot.set(Some(InspectionTargetRef::McpServer {
+        server: server.to_owned(),
+    }));
+    events.opened("mcp", server);
+    Ok(())
+}
+
 /// The text that describes an inspection target.
 fn describe(target: Option<InspectionTargetRef>) -> String {
     match target {
@@ -618,6 +633,7 @@ fn describe(target: Option<InspectionTargetRef>) -> String {
             format!("definition of agent `{agent}` read with context `{context}`")
         }
         Some(InspectionTargetRef::Session(id)) => format!("session `{id}`"),
+        Some(InspectionTargetRef::McpServer { server }) => format!("mcp server `{server}`"),
     }
 }
 
@@ -828,7 +844,8 @@ where
     module
 }
 
-/// The `inspect` module over the inspection slot: `open_session(id)`, `open_context(agent, context)`, `close()`, `target()`.
+/// The `inspect` module over the inspection slot: `open_session(id)`, `open_context(agent, context)`, `open_mcp(server)`,
+/// `close()`, `target()`.
 fn inspect_module<A, C, X>(
     agents: Arc<A>,
     contexts: Arc<C>,
@@ -851,6 +868,11 @@ where
             open_events.as_ref(),
             id.as_str(),
         )
+    });
+    let mcp_slot = Arc::clone(&slot);
+    let mcp_events = Arc::clone(&events);
+    let _open_mcp = module.set_native_fn("open_mcp", move |server: ImmutableString| {
+        open_mcp(mcp_slot.as_ref(), mcp_events.as_ref(), server.as_str())
     });
     let context_slot = Arc::clone(&slot);
     let _open_context = module.set_native_fn(
@@ -1646,6 +1668,83 @@ mod tests {
         );
     }
 
+    // Scenario: ouvrir un serveur MCP
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_mcp_targets_the_server() {
+        let host = Host::new(Index::listing(Vec::new()), InMemoryStore::new());
+        let slot = Arc::clone(&host.slot);
+        let outcome = run(&host.pad(), r#"inspect::open_mcp("grafana"); inspect::target()"#).await;
+        assert_eq!(
+            outcome.status(),
+            RunStatus::Ok,
+            "the run succeeds: {}",
+            outcome.text()
+        );
+        assert!(
+            outcome.text().contains("mcp server `grafana`"),
+            "the target describes the MCP server: {}",
+            outcome.text()
+        );
+        assert_eq!(
+            slot.get(),
+            Some(InspectionTargetRef::McpServer {
+                server: "grafana".to_owned(),
+            }),
+            "the slot holds the MCP server"
+        );
+    }
+
+    // Scenario: ouvrir un serveur MCP (l'événement TargetOpened de genre mcp)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_mcp_emits_target_opened() {
+        let host = Host::new(Index::listing(Vec::new()), InMemoryStore::new());
+        let sink = Arc::clone(&host.sink);
+        let outcome = run(&host.pad(), r#"inspect::open_mcp("grafana")"#).await;
+        assert_eq!(
+            outcome.status(),
+            RunStatus::Ok,
+            "the run succeeds: {}",
+            outcome.text()
+        );
+        assert_eq!(
+            sink.events(),
+            vec![Event::new(
+                config_session(),
+                Timestamp::from_millis(42),
+                EventKind::TargetOpened {
+                    kind: "mcp".to_owned(),
+                    name: "grafana".to_owned(),
+                },
+            )],
+            "one event of kind `mcp`, dated by the injected clock, in the configuration session"
+        );
+    }
+
+    // Scenario: ouvrir un serveur MCP (un nom vide ou blanc est refusé, sans cible ni événement)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn open_mcp_refuses_a_blank_name() {
+        let host = Host::new(Index::listing(Vec::new()), InMemoryStore::new());
+        let slot = Arc::clone(&host.slot);
+        let sink = Arc::clone(&host.sink);
+        let pad = host.pad();
+        for script in [r#"inspect::open_mcp("")"#, r#"inspect::open_mcp("   ")"#] {
+            let outcome = run(&pad, script).await;
+            assert_eq!(
+                outcome.status(),
+                RunStatus::Failed(ScriptErrorClass::Runtime),
+                "{script} fails at run time: {}",
+                outcome.text()
+            );
+            assert!(
+                outcome.text().contains("name"),
+                "{script} says to give a name: {}",
+                outcome.text()
+            );
+        }
+        assert_eq!(slot.get(), None, "the refused openings leave no target");
+        assert!(sink.events().is_empty(), "a refused opening emits nothing");
+    }
+
     /// An event kind with the inspection target seen in the slot when it was emitted.
     type Seen = (EventKind, Option<InspectionTargetRef>);
 
@@ -2132,6 +2231,7 @@ mod tests {
                 "contexts::resolve",
                 "inspect::close",
                 "inspect::open_context",
+                "inspect::open_mcp",
                 "inspect::open_session",
                 "inspect::target",
                 "sessions::errors",

@@ -116,8 +116,10 @@ impl SessionKind {
     }
 }
 
-/// Target of the inspection of a configuration session: an agent definition, with the name of the toolset context it runs
-/// with, or another session. Reserved to a session of the `Config` nature.
+/// Target of the inspection of a configuration session: an agent definition, with the name of the toolset context it
+/// runs with, another session, or an MCP server.
+///
+/// Reserved to a session of the `Config` nature.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 #[serde(rename_all = "lowercase")]
@@ -131,6 +133,11 @@ pub enum InspectionTargetRef {
     },
     /// Another session, by its identifier.
     Session(SessionId),
+    /// The MCP server, by its name. Its existence is not checked here: the inspection tool decides.
+    McpServer {
+        /// Name of the inspected MCP server.
+        server: String,
+    },
 }
 
 /// Persisted state of one session. Built by [`SessionState::new`], read by [`SessionState::from_json`], rendered by
@@ -1105,6 +1112,33 @@ mod tests {
         );
         assert_eq!(
             restored_session, state,
+            "the configuration state must equal the original after a round trip"
+        );
+    }
+
+    // Scenario: cible d'inspection d'un serveur MCP
+    #[test]
+    fn mcp_server_target_round_trips_under_its_key() {
+        let mut state = minimal().with_kind(SessionKind::Config);
+        let target = InspectionTargetRef::McpServer {
+            server: "grafana".to_owned(),
+        };
+        state
+            .set_inspection_target(Some(target.clone()))
+            .expect("a configuration session accepts an MCP server target");
+        let text = state.to_json().expect("the state must serialize");
+        assert!(
+            text.contains(r#""mcpserver":{"server":"grafana"}"#),
+            "the target must be written under the key `mcpserver`, got {text}"
+        );
+        let restored = round_trip(&state);
+        assert_eq!(
+            restored.inspection_target(),
+            Some(&target),
+            "the MCP server target must come back equal to the original"
+        );
+        assert_eq!(
+            restored, state,
             "the configuration state must equal the original after a round trip"
         );
     }

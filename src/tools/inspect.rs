@@ -12,8 +12,8 @@ use serde_json::Value;
 use crate::agents::AgentStore;
 use crate::clock::Clock;
 use crate::scratchpad::{
-    Capabilities, InspectionPad, InspectionTarget, ModuleDescriptor, Presentation, RunEnv, RunStatus,
-    Scratchpad, ScratchpadEngine, descriptors_from_capabilities, descriptors_from_catalog,
+    Capabilities, FunctionDescriptor, InspectionPad, InspectionTarget, ModuleDescriptor, Presentation,
+    RunEnv, RunStatus, Scratchpad, ScratchpadEngine, descriptors_from_capabilities, descriptors_from_catalog,
     rhai_prod_inspect_definition,
 };
 use crate::session::{CancelHandle, InspectionTargetRef, NativeTool, Redactor, SessionId, SessionStore};
@@ -36,6 +36,22 @@ pub trait InspectionHost: Send + Sync {
         &self,
         roles: &[String],
     ) -> impl Future<Output = Result<Vec<ModuleDescriptor>, String>> + Send;
+
+    /// The tools of the MCP server `server`, as function descriptors: one per tool, with its name, its parameter names
+    /// and its documentation. They are projected as the functions of the module `mcp`, whatever the server is named.
+    /// The host only describes, it never calls: no tool of the server is called.
+    ///
+    /// The default implementation refuses: a host that cannot describe an MCP server renders this text.
+    ///
+    /// # Errors
+    ///
+    /// Returns the text of the failure when the server cannot be described. The text carries no secret.
+    fn server_descriptors(
+        &self,
+        _server: &str,
+    ) -> impl Future<Output = Result<Vec<FunctionDescriptor>, String>> + Send {
+        std::future::ready(Err("this host cannot describe an MCP server".to_owned()))
+    }
 }
 
 /// What the inspection tool shares with the configuration session: the base engine that gives the limits, the redactor
@@ -138,6 +154,7 @@ where
         match target {
             InspectionTargetRef::Definition { agent, context } => self.definition_pad(agent, context).await,
             InspectionTargetRef::Session(id) => self.session_pad(id).await,
+            InspectionTargetRef::McpServer { server } => self.server_pad(server).await,
         }
     }
 
@@ -219,6 +236,32 @@ where
         InspectionPad::new(
             &self.env.base,
             &presentation,
+            &modules,
+            InspectionTarget::Definition,
+        )
+        .map_err(|_error| unresolved("the inspection pad does not build"))
+    }
+
+    /// The pad of an MCP server: the tools the host describes, projected as the functions of the module `mcp`, whatever
+    /// the server is named, and the shells of the raw capabilities (a capability named `mcp` yields to the module).
+    async fn server_pad(&self, server: &str) -> Result<InspectionPad, String> {
+        let tools = self.host.server_descriptors(server).await?;
+        let mut module = ModuleDescriptor::new("mcp")
+            .ok_or_else(|| unresolved("the inspection module of the server does not build"))?;
+        for tool in tools {
+            module = module.with_function(tool);
+        }
+        let mut modules = vec![module];
+        modules.extend(
+            self.env
+                .capability_descriptors()
+                .iter()
+                .filter(|descriptor| descriptor.name() != "mcp")
+                .cloned(),
+        );
+        InspectionPad::new(
+            &self.env.base,
+            &Presentation::new(),
             &modules,
             InspectionTarget::Definition,
         )
@@ -352,6 +395,34 @@ mod tests {
                 })
                 .collect();
             std::future::ready(Ok(described))
+        }
+
+        // Scenario: inspecter un serveur MCP sans contexte: the host describes the server `grafana` with two tools, and
+        // refuses any other server with its text.
+        fn server_descriptors(
+            &self,
+            server: &str,
+        ) -> impl Future<Output = Result<Vec<FunctionDescriptor>, String>> + Send {
+            if server == "grafana" {
+                std::future::ready(Ok(vec![
+                    FunctionDescriptor::new("query_logs", &["expr"], Some("Runs a log query")),
+                    FunctionDescriptor::new("list_dashboards", &[], Some("Lists the dashboards")),
+                ]))
+            } else {
+                std::future::ready(Err(format!("unknown server `{server}`")))
+            }
+        }
+    }
+
+    /// A host that knows no MCP server: it takes the default implementation of `server_descriptors`, which refuses.
+    struct UnawareHost;
+
+    impl InspectionHost for UnawareHost {
+        fn role_descriptors(
+            &self,
+            _roles: &[String],
+        ) -> impl Future<Output = Result<Vec<ModuleDescriptor>, String>> + Send {
+            std::future::ready(Ok(Vec::new()))
         }
     }
 
@@ -534,6 +605,100 @@ mod tests {
             requests,
             vec![vec!["grafana".to_owned()]],
             "the host received one request for descriptors, of the bound roles"
+        );
+    }
+
+    // Scenario: inspecter un serveur MCP sans contexte
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_mcp_server_target_projects_the_module_mcp() {
+        let fixture = fixture();
+        fixture.slot.set(Some(InspectionTargetRef::McpServer {
+            server: "grafana".to_owned(),
+        }));
+        let modules = call(&fixture, "modules()").await.expect("modules runs");
+        assert!(modules.contains("mcp"), "the module `mcp` is listed: {modules}");
+        assert!(
+            modules.contains("host"),
+            "the shells of the raw capabilities stay present: {modules}"
+        );
+        let first = call(
+            &fixture,
+            r#"let f = functions("mcp")[0]; f.path + " | " + f.signature + " | " + f.doc"#,
+        )
+        .await
+        .expect("the first listing runs");
+        assert!(
+            first.contains("mcp::list_dashboards | list_dashboards() | Lists the dashboards"),
+            "a tool keeps its name, its parameters and its documentation: {first}"
+        );
+        let second = call(
+            &fixture,
+            r#"let f = functions("mcp")[1]; f.path + " | " + f.signature + " | " + f.doc"#,
+        )
+        .await
+        .expect("the second listing runs");
+        assert!(
+            second.contains("mcp::query_logs | query_logs(expr) | Runs a log query"),
+            "the other tool keeps its name, its parameters and its documentation: {second}"
+        );
+        let called = call(&fixture, r#"mcp::query_logs("x")"#).await;
+        let Err(failure) = called else {
+            panic!("the call must fail: {called:?}");
+        };
+        assert!(
+            failure.contains("mcp::query_logs") && failure.contains("not executed"),
+            "the call is the inspection-only error: {failure}"
+        );
+    }
+
+    // Scenario: inspecter un serveur MCP sans contexte (un hôte qui ne sait pas décrire le serveur rend son texte d'erreur)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_host_that_cannot_describe_a_server_renders_its_text() {
+        let stores = ConfigStores::new(
+            InMemoryCatalog::new(),
+            InMemoryToolsets::new(10_000),
+            InMemoryToolsets::new(10_000),
+            InMemoryToolsets::new(10_000),
+        );
+        let slot = Arc::new(InspectionSlot::new());
+        let sessions = Arc::new(InMemoryStore::new());
+        let base = ScratchpadEngine::builder(ScratchpadLimits::new(), Presentation::new())
+            .build()
+            .expect("the base engine builds");
+        let env = InspectEnv::new(
+            base,
+            Redactor::new(),
+            Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+            Capabilities::compiled(),
+        );
+        let tool = InspectTool::new(stores, sessions, Arc::clone(&slot), UnawareHost, env);
+        slot.set(Some(InspectionTargetRef::McpServer {
+            server: "grafana".to_owned(),
+        }));
+        let result = tool.call(&json!({"script": "1 + 1"}), &CancelHandle::new()).await;
+        let Err(failure) = result else {
+            panic!("the call must fail: {result:?}");
+        };
+        assert!(
+            failure.contains("this host cannot describe an MCP server"),
+            "the refusal text of the default implementation is rendered: {failure}"
+        );
+    }
+
+    // Scenario: inspecter un serveur MCP sans contexte (un échec de l'hôte rend son texte d'erreur, sans secret)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failing_host_description_renders_its_text() {
+        let fixture = fixture();
+        fixture.slot.set(Some(InspectionTargetRef::McpServer {
+            server: "prometheus".to_owned(),
+        }));
+        let result = call(&fixture, "1 + 1").await;
+        let Err(failure) = result else {
+            panic!("the call must fail: {result:?}");
+        };
+        assert!(
+            failure.contains("unknown server `prometheus`"),
+            "the text of the host is rendered: {failure}"
         );
     }
 
