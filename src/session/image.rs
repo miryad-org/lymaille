@@ -3,6 +3,8 @@
 //! session state: a message carries a reference, and the host port reads the bytes back only when a request is built
 //! (`agent-sessions/vision#DEC-1`).
 
+use std::sync::{Mutex, PoisonError};
+
 use serde::{Deserialize, Serialize};
 
 use super::{SessionId, SessionResult};
@@ -263,6 +265,73 @@ pub trait ImageStore: Send + Sync {
         image: &ImageRef,
     ) -> impl Future<Output = SessionResult<Vec<u8>>> + Send;
 }
+
+/// The images the tool calls of a turn rendered, gathered as the calls complete: the synchronous bridge of the
+/// modules deposits them here (`src/modules/mcp_module.rs`), and the turn reads them back to store them
+/// (`src/session/image.sdd`, task 0.10.0). The bytes follow [`ImageData`]: the `Debug` of the collector shows the
+/// images, whose `Debug` carries the media type and the size only, never the bytes.
+///
+/// The `dead_code` expectations are the ones of a delivered-ahead-of-use type: the host installs a collector and
+/// the turn reads it back in the rest of the 0.10.0 lot; within the crate, the bridge deposits and the tests read.
+#[derive(Debug, Default)]
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
+)]
+pub(crate) struct TurnImageCollector {
+    images: Mutex<Vec<ImageData>>,
+}
+
+impl TurnImageCollector {
+    /// Builds an empty collector.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the host installs the collector in the rest of the 0.10.0 lot; within the crate, only the tests build it"
+        )
+    )]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Deposits `image`, the image a tool call rendered; the collector keeps the order of the deposits.
+    pub(crate) fn push(&self, image: ImageData) {
+        self.images
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(image);
+    }
+
+    /// Gives back the images the collector holds, in the order they were deposited; the collector keeps them.
+    #[must_use]
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the turn reads the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
+        )
+    )]
+    pub(crate) fn images(&self) -> Vec<ImageData> {
+        self.images.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Gives back the images the collector holds and empties it: what the collector gave back, it does not
+    /// give back anymore.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the turn reads the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
+        )
+    )]
+    pub(crate) fn take(&self) -> Vec<ImageData> {
+        let mut held = self.images.lock().unwrap_or_else(PoisonError::into_inner);
+        std::mem::take(&mut held)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -271,7 +340,7 @@ mod tests {
 
     use super::{
         IMAGE_MENTION, IMAGE_UNAVAILABLE_MENTION, ImageData, ImageError, ImageMediaType, ImageRef,
-        ImageStore, KEPT_IMAGE_TURNS, MAX_IMAGE_BYTES, SessionId, SessionResult,
+        ImageStore, KEPT_IMAGE_TURNS, MAX_IMAGE_BYTES, SessionId, SessionResult, TurnImageCollector,
     };
     use crate::session::SessionError;
 
@@ -515,5 +584,37 @@ mod tests {
             matches!(result, Err(SessionError::Store(_))),
             "a read of a reference the store never received must fail with a store error, got {result:?}"
         );
+    }
+
+    // Scenario: les images d'un tool sont rendues à part (collecteur d'images du tour, côté dépôt)
+    #[test]
+    fn the_turn_image_collector_keeps_the_images_in_order_and_drains_on_take() {
+        let collector = TurnImageCollector::new();
+        assert!(collector.images().is_empty(), "a new collector holds no image");
+        let png = ImageData::new(ImageMediaType::Png, vec![1, 2, 3]);
+        let jpeg = ImageData::new(ImageMediaType::Jpeg, vec![4, 5]);
+        collector.push(png.clone());
+        collector.push(jpeg.clone());
+        assert_eq!(
+            collector.images(),
+            vec![png.clone(), jpeg.clone()],
+            "the images are kept in the order they were pushed"
+        );
+        let taken = collector.take();
+        assert_eq!(
+            taken,
+            vec![png, jpeg],
+            "take renders the images the collector holds"
+        );
+        assert!(
+            collector.take().is_empty(),
+            "take drains the collector: a second take finds nothing"
+        );
+    }
+
+    #[test]
+    fn the_turn_image_collector_is_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<TurnImageCollector>();
     }
 }

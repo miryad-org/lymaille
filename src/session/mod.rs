@@ -10,7 +10,11 @@ mod event;
 mod format;
 mod history;
 mod id;
-mod image;
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
+)]
+pub(crate) mod image;
 mod label;
 mod native_tool;
 mod notice;

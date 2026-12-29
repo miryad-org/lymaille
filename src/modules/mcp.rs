@@ -188,86 +188,6 @@ pub trait McpConnector: McpLister {
     }
 }
 
-/// The images the tool calls of a turn rendered, gathered as the calls complete: the synchronous bridge of the
-/// modules deposits them here, and the turn reads them back to store them (`src/modules/mcp.sdd`, task 0.10.0).
-/// The bytes follow `src/session/image.sdd`: the `Debug` of the collector shows the images, whose `Debug`
-/// carries the media type and the size only, never the bytes.
-///
-/// The `dead_code` expectation is the one of a delivered-ahead-of-use type: the bridge and the turn feed and
-/// read the collector in the rest of the 0.10.0 lot, and the specs of those files do not grant that wiring yet.
-#[derive(Debug, Default)]
-#[expect(
-    clippy::pub_with_shorthand,
-    reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
-)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the bridge (./mcp_module.rs) and the turn consume this collector in the rest of the 0.10.0 lot; nothing constructs it here yet"
-    )
-)]
-pub(crate) struct TurnImageCollector {
-    images: Mutex<Vec<ImageData>>,
-}
-
-impl TurnImageCollector {
-    /// Builds an empty collector.
-    #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the bridge feeds the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
-        )
-    )]
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    /// Deposits `image`, the image a tool call rendered; the collector keeps the order of the deposits.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the bridge feeds the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
-        )
-    )]
-    pub(crate) fn push(&self, image: ImageData) {
-        self.images
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(image);
-    }
-
-    /// Gives back the images the collector holds, in the order they were deposited; the collector keeps them.
-    #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the turn reads the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
-        )
-    )]
-    pub(crate) fn images(&self) -> Vec<ImageData> {
-        self.images.lock().unwrap_or_else(PoisonError::into_inner).clone()
-    }
-
-    /// Gives back the images the collector holds and empties it: what the collector gave back, it does not
-    /// give back anymore.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the turn reads the collector in the rest of the 0.10.0 lot; nothing calls it here yet"
-        )
-    )]
-    pub(crate) fn take(&self) -> Vec<ImageData> {
-        let mut held = self.images.lock().unwrap_or_else(PoisonError::into_inner);
-        std::mem::take(&mut held)
-    }
-}
-
 /// Scripted connector for tests: a fake server with the tools it exposes, the results of its tools, and programmed
 /// failures. It performs no I/O and can be shared between threads.
 #[derive(Debug)]
@@ -455,10 +375,7 @@ mod tests {
 
     use serde_json::json;
 
-    use super::{
-        McpConnector, McpError, McpLister, McpNotification, McpTool, ScriptedConnector, TurnImageCollector,
-    };
-    use crate::session::{ImageData, ImageMediaType};
+    use super::{McpConnector, McpError, McpLister, McpNotification, McpTool, ScriptedConnector};
 
     fn assert_send_sync<T: Send + Sync>() {}
 
@@ -834,37 +751,6 @@ mod tests {
             vec![json!({"msg": "hi"})],
             "the default body calls the tool with its arguments"
         );
-    }
-
-    // Scenario: les images d'un tool sont rendues à part (collecteur d'images du tour, côté dépôt)
-    #[test]
-    fn the_turn_image_collector_keeps_the_images_in_order_and_drains_on_take() {
-        let collector = TurnImageCollector::new();
-        assert!(collector.images().is_empty(), "a new collector holds no image");
-        let png = ImageData::new(ImageMediaType::Png, vec![1, 2, 3]);
-        let jpeg = ImageData::new(ImageMediaType::Jpeg, vec![4, 5]);
-        collector.push(png.clone());
-        collector.push(jpeg.clone());
-        assert_eq!(
-            collector.images(),
-            vec![png.clone(), jpeg.clone()],
-            "the images are kept in the order they were pushed"
-        );
-        let taken = collector.take();
-        assert_eq!(
-            taken,
-            vec![png, jpeg],
-            "take renders the images the collector holds"
-        );
-        assert!(
-            collector.take().is_empty(),
-            "take drains the collector: a second take finds nothing"
-        );
-    }
-
-    #[test]
-    fn the_turn_image_collector_is_send_and_sync() {
-        assert_send_sync::<TurnImageCollector>();
     }
 
     /// Calls the tool `echo` ten times through the shared connector.
