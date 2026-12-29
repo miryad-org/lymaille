@@ -68,7 +68,7 @@ pub enum EventKind {
     /// A configuration agent opened an inspection target. Carries the nature of the target and its name, never a content
     /// of the session nor a value.
     TargetOpened {
-        /// Nature of the target: `definition` or `session`.
+        /// Nature of the target: `definition`, `session` or `mcp`.
         kind: String,
         /// Name of the target: the agent with its context for a definition, the identifier for a session.
         name: String,

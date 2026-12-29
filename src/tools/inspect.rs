@@ -12,8 +12,8 @@ use serde_json::Value;
 use crate::agents::AgentStore;
 use crate::clock::Clock;
 use crate::scratchpad::{
-    Capabilities, FunctionDescriptor, InspectionPad, InspectionTarget, ModuleDescriptor, Presentation,
-    RunEnv, RunStatus, Scratchpad, ScratchpadEngine, descriptors_from_capabilities, descriptors_from_catalog,
+    Capabilities, InspectionPad, InspectionTarget, ModuleDescriptor, Presentation, RunEnv, RunStatus,
+    Scratchpad, ScratchpadEngine, descriptors_from_capabilities, descriptors_from_catalog,
     rhai_prod_inspect_definition,
 };
 use crate::session::{CancelHandle, InspectionTargetRef, NativeTool, Redactor, SessionId, SessionStore};
@@ -37,9 +37,10 @@ pub trait InspectionHost: Send + Sync {
         roles: &[String],
     ) -> impl Future<Output = Result<Vec<ModuleDescriptor>, String>> + Send;
 
-    /// The tools of the MCP server `server`, as function descriptors: one per tool, with its name, its parameter names
-    /// and its documentation. They are projected as the functions of the module `mcp`, whatever the server is named.
-    /// The host only describes, it never calls: no tool of the server is called.
+    /// The shell module of the MCP server `server`: the host obtains it with
+    /// [`mcp_shell_descriptor`](crate::modules::mcp_shell_descriptor) `"mcp"` and a listing connector, so the functions
+    /// carry the real names, parameters and documentation of the listing. It is projected as the module `mcp`, whatever
+    /// the server is named. The host only describes, it never calls: no tool of the server is called.
     ///
     /// The default implementation refuses: a host that cannot describe an MCP server renders this text.
     ///
@@ -49,7 +50,7 @@ pub trait InspectionHost: Send + Sync {
     fn server_descriptors(
         &self,
         _server: &str,
-    ) -> impl Future<Output = Result<Vec<FunctionDescriptor>, String>> + Send {
+    ) -> impl Future<Output = Result<ModuleDescriptor, String>> + Send {
         std::future::ready(Err("this host cannot describe an MCP server".to_owned()))
     }
 }
@@ -242,15 +243,10 @@ where
         .map_err(|_error| unresolved("the inspection pad does not build"))
     }
 
-    /// The pad of an MCP server: the tools the host describes, projected as the functions of the module `mcp`, whatever
-    /// the server is named, and the shells of the raw capabilities (a capability named `mcp` yields to the module).
+    /// The pad of an MCP server: the shell module the host describes (named `mcp` whatever the server is named), and
+    /// the shells of the raw capabilities (a capability named `mcp` yields to the module).
     async fn server_pad(&self, server: &str) -> Result<InspectionPad, String> {
-        let tools = self.host.server_descriptors(server).await?;
-        let mut module = ModuleDescriptor::new("mcp")
-            .ok_or_else(|| unresolved("the inspection module of the server does not build"))?;
-        for tool in tools {
-            module = module.with_function(tool);
-        }
+        let module = self.host.server_descriptors(server).await?;
         let mut modules = vec![module];
         modules.extend(
             self.env
@@ -275,7 +271,7 @@ where
             .and_then(Value::as_str)
             .ok_or_else(|| "the argument `script` (a string) is missing".to_owned())?;
         let target = self.slot.get().ok_or_else(|| {
-            "No inspection target: open one with `inspect::open_context(agent, context)` or `inspect::open_session(id)` first."
+            "No inspection target: open one with `inspect::open_context(agent, context)`, `inspect::open_session(id)` or `inspect::open_mcp(server)` first."
                 .to_owned()
         })?;
         let pad = self.pad_of(&target).await?;
@@ -346,6 +342,7 @@ mod tests {
     use super::{InspectEnv, InspectTool, InspectionHost};
     use crate::agents::{AgentDefinition, AgentKind, AgentStore as _, InMemoryCatalog};
     use crate::clock::{ManualClock, Timestamp};
+    use crate::modules::{McpTool, ScriptedConnector, mcp_shell_descriptor};
     use crate::scratchpad::{
         Capabilities, FunctionDescriptor, ModuleDescriptor, Presentation, ScratchpadEngine, ScratchpadLimits,
         descriptors_from_capabilities,
@@ -397,20 +394,14 @@ mod tests {
             std::future::ready(Ok(described))
         }
 
-        // Scenario: inspecter un serveur MCP sans contexte: the host describes the server `grafana` with two tools, and
-        // refuses any other server with its text.
+        // Scenario: inspecter un serveur MCP sans contexte: the host describes the server `grafana` with the shell of
+        // the listing, built by `mcp_shell_descriptor("mcp", lister)` as a real host builds it, and refuses any other
+        // server with its text.
         fn server_descriptors(
             &self,
             server: &str,
-        ) -> impl Future<Output = Result<Vec<FunctionDescriptor>, String>> + Send {
-            if server == "grafana" {
-                std::future::ready(Ok(vec![
-                    FunctionDescriptor::new("query_logs", &["expr"], Some("Runs a log query")),
-                    FunctionDescriptor::new("list_dashboards", &[], Some("Lists the dashboards")),
-                ]))
-            } else {
-                std::future::ready(Err(format!("unknown server `{server}`")))
-            }
+        ) -> impl Future<Output = Result<ModuleDescriptor, String>> + Send {
+            described(server)
         }
     }
 
@@ -424,6 +415,25 @@ mod tests {
         ) -> impl Future<Output = Result<Vec<ModuleDescriptor>, String>> + Send {
             std::future::ready(Ok(Vec::new()))
         }
+    }
+
+    /// The shell of the server `grafana`, built the way a real host builds it: `mcp_shell_descriptor("mcp", lister)`,
+    /// with the real names, parameters and documentation of the listing. Any other server is refused with its text.
+    async fn described(server: &str) -> Result<ModuleDescriptor, String> {
+        if server != "grafana" {
+            return Err(format!("unknown server `{server}`"));
+        }
+        let lister = ScriptedConnector::new(vec![
+            McpTool::new("query_logs", "Runs a log query", json!({"type": "object"})),
+            McpTool::new(
+                "list_dashboards",
+                "Lists the dashboards",
+                json!({"type": "object"}),
+            ),
+        ]);
+        mcp_shell_descriptor("mcp", &lister)
+            .await
+            .map_err(|error| error.to_string())
     }
 
     type Tool = InspectTool<
@@ -628,8 +638,12 @@ mod tests {
         .await
         .expect("the first listing runs");
         assert!(
-            first.contains("mcp::list_dashboards | list_dashboards() | Lists the dashboards"),
+            first.contains("mcp::list_dashboards | list_dashboards(arguments) | Lists the dashboards"),
             "a tool keeps its name, its parameters and its documentation: {first}"
+        );
+        assert!(
+            first.contains("MCP tool: list_dashboards"),
+            "the documentation is the real one of the listing: {first}"
         );
         let second = call(
             &fixture,
@@ -638,7 +652,7 @@ mod tests {
         .await
         .expect("the second listing runs");
         assert!(
-            second.contains("mcp::query_logs | query_logs(expr) | Runs a log query"),
+            second.contains("mcp::query_logs | query_logs(arguments) | Runs a log query"),
             "the other tool keeps its name, its parameters and its documentation: {second}"
         );
         let called = call(&fixture, r#"mcp::query_logs("x")"#).await;
@@ -863,8 +877,10 @@ mod tests {
         let fixture = fixture();
         let shown = text(call(&fixture, "1 + 1").await);
         assert!(
-            shown.contains("inspect::open_context") && shown.contains("inspect::open_session"),
-            "the message names both ways: {shown}"
+            shown.contains("inspect::open_context")
+                && shown.contains("inspect::open_session")
+                && shown.contains("inspect::open_mcp"),
+            "the message names the three ways to open a target: {shown}"
         );
     }
 

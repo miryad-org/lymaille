@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 const INSPECT_TOOL: &str = "rhai_prod_inspect";
 
 /// Description of the inspection tool, as the model reads it. Each claim is checked by a test.
-const DESCRIPTION: &str = "Run one Rhai script in the read-only inspection pad of the current target, chosen with `inspect::open_context` or `inspect::open_session`. Introspection runs for real: `vars()`, `modules()`, `functions()`, `toolsets()`, `skills()`, `find(\"words\")`, `rules()`. The functions of the target's toolset and MCP modules have their real names, signatures and documentation, but every call returns an inspection-only error: nothing is executed and no server is contacted. For a past session the variables can be read and not written. Nothing is saved. Errors come back as text.";
+const DESCRIPTION: &str = "Run one Rhai script in the read-only inspection pad of the current target, chosen with `inspect::open_context`, `inspect::open_session` or `inspect::open_mcp`. Introspection runs for real: `vars()`, `modules()`, `functions()`, `toolsets()`, `skills()`, `find(\"words\")`, `rules()`. The functions of the target's toolset and MCP modules have their real names, signatures and documentation, but every call returns an inspection-only error: nothing is executed and no server is contacted. For a past session the variables can be read and not written. Nothing is saved. Errors come back as text.";
 
 /// Definition of the `rhai_prod_inspect` tool for the inference request.
 ///
@@ -69,7 +69,7 @@ mod tests {
     fn description_is_the_text_of_the_spec() {
         assert_eq!(
             DESCRIPTION,
-            "Run one Rhai script in the read-only inspection pad of the current target, chosen with `inspect::open_context` or `inspect::open_session`. Introspection runs for real: `vars()`, `modules()`, `functions()`, `toolsets()`, `skills()`, `find(\"words\")`, `rules()`. The functions of the target's toolset and MCP modules have their real names, signatures and documentation, but every call returns an inspection-only error: nothing is executed and no server is contacted. For a past session the variables can be read and not written. Nothing is saved. Errors come back as text."
+            "Run one Rhai script in the read-only inspection pad of the current target, chosen with `inspect::open_context`, `inspect::open_session` or `inspect::open_mcp`. Introspection runs for real: `vars()`, `modules()`, `functions()`, `toolsets()`, `skills()`, `find(\"words\")`, `rules()`. The functions of the target's toolset and MCP modules have their real names, signatures and documentation, but every call returns an inspection-only error: nothing is executed and no server is contacted. For a past session the variables can be read and not written. Nothing is saved. Errors come back as text."
         );
     }
 }
