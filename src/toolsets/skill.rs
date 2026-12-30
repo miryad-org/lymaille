@@ -321,7 +321,9 @@ impl<'de> Deserialize<'de> for Skill {
             body: String,
             license: Option<String>,
             compatibility: Option<String>,
+            #[serde(default)]
             metadata: BTreeMap<String, String>,
+            #[serde(default)]
             annexes: BTreeMap<String, String>,
         }
         let record = Record::deserialize(deserializer)?;
@@ -848,6 +850,28 @@ mod tests {
         assert!(
             serde_json::from_str::<Skill>(text).is_err(),
             "an invalid name must fail to deserialize"
+        );
+    }
+
+    // Scenario: un skill sans métadonnées ni annexes (skill.sdd 0.10.0)
+    #[test]
+    fn a_skill_without_metadata_or_annexes_deserializes() {
+        let text = r#"{"name":"grafana","description":"a short description","body":"the body"}"#;
+        let deserialized: Skill =
+            serde_json::from_str(text).expect("a skill with only name, description and body deserializes");
+        assert_eq!(deserialized.name(), "grafana");
+        assert!(
+            deserialized.metadata().is_empty(),
+            "the metadata is empty when the field is absent"
+        );
+        assert!(
+            deserialized.annexes().is_empty(),
+            "the annexes are empty when the field is absent"
+        );
+        let without_description = r#"{"name":"grafana","body":"the body"}"#;
+        assert!(
+            serde_json::from_str::<Skill>(without_description).is_err(),
+            "a skill without a description stays refused"
         );
     }
 
