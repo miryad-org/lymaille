@@ -6,6 +6,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::Value;
 
@@ -16,10 +17,16 @@ use crate::scratchpad::{
     Scratchpad, ScratchpadEngine, descriptors_from_capabilities, descriptors_from_catalog,
     rhai_prod_inspect_definition,
 };
-use crate::session::{CancelHandle, InspectionTargetRef, NativeTool, Redactor, SessionId, SessionStore};
+use crate::session::{
+    CancelHandle, EventKind, InspectionTargetRef, NativeTool, Redactor, ScriptInput, ScriptRecord, SessionId,
+    SessionStore,
+};
 use crate::toolsets::{
     ConfigStores, ContextStore, InspectionSlot, Toolset, ToolsetStore, assemble, select_toolsets,
 };
+
+/// The agent name the inspection runs under: the pad runs its scripts as this agent, and the event names it.
+const INSPECTION_AGENT: &str = "inspection";
 
 /// The host side of the inspection: what only the host can tell about the target.
 ///
@@ -275,7 +282,7 @@ where
                 .to_owned()
         })?;
         let pad = self.pad_of(&target).await?;
-        let env = RunEnv::new("inspection", &self.env.redactor, &*self.env.clock);
+        let env = RunEnv::new(INSPECTION_AGENT, &self.env.redactor, &*self.env.clock);
         let outcome = pad.run(script, cancel, &env).await;
         let text = outcome.text().to_owned();
         match outcome.status() {
@@ -328,6 +335,26 @@ where
     ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'call>> {
         Box::pin(self.execute(arguments, cancel))
     }
+
+    fn event(&self, arguments: &Value, outcome: Result<&str, &str>) -> Option<EventKind> {
+        // A call without a `script` argument never ran a script: there is nothing to report. The turn loop hands the
+        // arguments masked and bounded, and the outcome as the rendered text; the record masks again and bounds the
+        // result to the cap of the base engine, as every audit record does. The duration is unknown here: the event
+        // carries zero.
+        let script = arguments.get("script").and_then(Value::as_str)?;
+        let (text, error) = match outcome {
+            Ok(text) => (text, None),
+            Err(text) => (text, Some(text)),
+        };
+        let input = ScriptInput::new(INSPECTION_AGENT, script, text, Duration::ZERO);
+        let input = error.into_iter().fold(input, ScriptInput::with_error);
+        let record = ScriptRecord::new(
+            &self.env.redactor,
+            self.env.base.limits().render_cap_chars(),
+            input.with_inspection(),
+        );
+        Some(EventKind::Script(record))
+    }
 }
 
 #[cfg(test)]
@@ -348,8 +375,8 @@ mod tests {
         descriptors_from_capabilities,
     };
     use crate::session::{
-        AgentRef, CancelHandle, InMemoryStore, InspectionTargetRef, NativeTool, Redactor, SessionId,
-        SessionState, SessionStore as _, TaggedValue,
+        AgentRef, CancelHandle, EventKind, InMemoryStore, InspectionTargetRef, NativeTool, Redactor,
+        SessionId, SessionState, SessionStore as _, TaggedValue,
     };
     use crate::toolsets::{
         ConfigStores, ContextLevel, ContextStore as _, InMemoryToolsets, InspectionSlot, Toolset,
@@ -1100,6 +1127,108 @@ mod tests {
         assert_eq!(
             tool.definition().get("name"),
             Some(&Value::from("rhai_prod_inspect"))
+        );
+    }
+
+    // Scenario: l'inspection se voit: a successful call is reported as a `Script` event marked as an inspection,
+    // carrying the script and the rendered result.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_successful_call_is_reported_as_an_inspection_script_event() {
+        let fixture = fixture();
+        target_definition(&fixture).await;
+        let arguments = json!({"script": "1 + 1"});
+        let rendered = fixture
+            .tool
+            .call(&arguments, &CancelHandle::new())
+            .await
+            .expect("the script runs");
+        let event = fixture.tool.event(&arguments, Ok(rendered.as_str()));
+        let Some(EventKind::Script(record)) = event else {
+            panic!("the tool must report a Script event, got {event:?}");
+        };
+        assert!(
+            record.inspection,
+            "the event must be marked as an inspection: {record:?}"
+        );
+        assert_eq!(record.script, "1 + 1", "the event carries the script");
+        assert_eq!(record.result, rendered, "the event carries the rendered result");
+        assert_eq!(
+            record.error, None,
+            "a successful call carries no error, got {:?}",
+            record.error
+        );
+    }
+
+    // Scenario: l'inspection se voit: a failed call is reported as a `Script` event marked as an inspection,
+    // carrying the script and the error.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_call_is_reported_as_an_inspection_script_event() {
+        let fixture = fixture();
+        target_definition(&fixture).await;
+        let arguments = json!({"script": "1 +"});
+        let failure = fixture
+            .tool
+            .call(&arguments, &CancelHandle::new())
+            .await
+            .expect_err("a broken script fails");
+        let event = fixture.tool.event(&arguments, Err(failure.as_str()));
+        let Some(EventKind::Script(record)) = event else {
+            panic!("the tool must report a Script event, got {event:?}");
+        };
+        assert!(
+            record.inspection,
+            "the event must be marked as an inspection: {record:?}"
+        );
+        assert_eq!(record.script, "1 +", "the event carries the script");
+        assert_eq!(
+            record.error.as_deref(),
+            Some(failure.as_str()),
+            "the event carries the error text"
+        );
+        assert_eq!(
+            record.result, failure,
+            "the result holds the error text, as the failed record of a pad run does"
+        );
+    }
+
+    // Scenario: l'inspection se voit: the event carries the script masked, and the result masked.
+    #[test]
+    fn the_inspection_event_carries_the_texts_masked() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("tok-123456")
+            .expect("a seven-character secret is accepted");
+        let fixture = fixture_with(redactor);
+        let arguments = json!({"script": r#"call("tok-123456")"#});
+        let event = fixture.tool.event(&arguments, Ok("answer tok-123456"));
+        let Some(EventKind::Script(record)) = event else {
+            panic!("the tool must report a Script event, got {event:?}");
+        };
+        assert!(
+            record.inspection,
+            "the event must be marked as an inspection: {record:?}"
+        );
+        assert!(
+            !record.script.contains("tok-123456"),
+            "the script must be masked, got {}",
+            record.script
+        );
+        assert!(
+            !record.result.contains("tok-123456"),
+            "the result must be masked, got {}",
+            record.result
+        );
+    }
+
+    // Scenario: l'inspection se voit (choix posé à l'implémentation): a call without a `script` argument never ran
+    // a script, it is not reported.
+    #[test]
+    fn a_call_without_a_script_is_not_reported() {
+        let fixture = fixture();
+        let event = fixture.tool.event(&json!({}), Ok("anything"));
+        assert_eq!(
+            event, None,
+            "a call that ran no script is not reported, got {event:?}"
         );
     }
 }
