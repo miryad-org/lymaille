@@ -1,0 +1,37 @@
+# Changelog
+
+Format inspiré de [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/). L'API reste
+instable avant `1.0` : un changement de version mineure peut être cassant.
+
+La section de la version taguée devient la description de la release GitHub : elle doit
+exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites ici.
+
+## [Unreleased]
+
+## [0.10.0]
+
+### Ajouté
+
+- Images rendues par un outil MCP : les blocs `image` d'un résultat atteignent un modèle qui voit,
+  dans un message « [images rendues par les outils] » placé après les résultats (8 images au plus par
+  tour, 4 par appel). L'hôte donne le même `TurnImageCollector` à `McpEnv::with_image_collector` et à
+  `TurnConfig::with_image_collector` ;
+  sans cela, les images ne sont pas transmises, mais la valeur d'un tool qui en rend gagne tout de
+  même une ligne `[image …]` par bloc (un script qui la lisait comme du JSON seul est à revoir).
+  Un collecteur par runner ; pour un sous-agent délégué, le donner aux deux sans port d'images fait
+  dire au résultat que les images ne sont pas visibles. `SessionHost` n'a pas encore ce branchement.
+  Un connecteur qui en enveloppe un autre doit transmettre
+  `McpConnector::call_tool_with_images`. La limite de taille d'une réponse MCP (1 Mio par défaut)
+  reste à relever pour recevoir des images de plus de 750 Kio environ.
+- Préfixes d'embedding : `EmbeddingProfile::with_prefixes`, `Embedder::embed_query`,
+  `EmbedderModel::for_queries`, pour les modèles qui vectorisent autrement une question et un document.
+  L'index n'appelle son modèle que pour les requêtes : avec des préfixes, le construire par
+  `for_queries` et non par `new`, sans quoi les questions partent avec le préfixe de document.
+- `rhai_prod_inspect` est observable : l'appel émet un événement `Script` avec `inspection = true`.
+
+### Modifié
+
+- Un skill se lit sans `metadata` ni `annexes`.
+- `ScriptRecord` porte un champ `inspection` : un hôte qui compte ou affiche les événements `Script`
+  voit désormais aussi ceux de l'inspection.
+- Avec un préfixe de document, `model_id` change : les vecteurs déjà calculés sont à refaire.

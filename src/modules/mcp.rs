@@ -8,6 +8,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use serde::Serialize;
 use serde_json::Value;
 
+use crate::session::ImageData;
+
 /// Error of an MCP exchange. Its text never carries an argument of a call nor a secret.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -132,6 +134,27 @@ pub trait McpConnector: McpLister {
         name: &str,
         arguments: &Value,
     ) -> impl Future<Output = Result<Value, McpError>> + Send;
+
+    /// Calls the tool and gives back the value it renders together with the images it rendered, apart from the
+    /// value. The default body calls [`Self::call_tool`] and renders no image: a connector that does not read
+    /// the image blocks of the result compiles unchanged. The images carry the bounds of
+    /// `src/session/image.sdd`; how many one call keeps is the bound of the connector.
+    ///
+    /// # Errors
+    ///
+    /// The same errors as [`Self::call_tool`]: [`McpError::Unreachable`] when the server does not answer,
+    /// [`McpError::Failed`] when the server answers with an error, and [`McpError::LimitExceeded`] when its
+    /// answer goes beyond one of the limits of the connector.
+    fn call_tool_with_images(
+        &self,
+        name: &str,
+        arguments: &Value,
+    ) -> impl Future<Output = Result<(Value, Vec<ImageData>), McpError>> + Send {
+        async move {
+            let value = self.call_tool(name, arguments).await?;
+            Ok((value, Vec::new()))
+        }
+    }
 
     /// Re-establishes the connection after a loss.
     fn reconnect(&self) -> impl Future<Output = ()> + Send;
@@ -689,6 +712,45 @@ mod tests {
         let value = serde_json::to_value(McpNotification::new("s", "m", json!({"a": 1})))
             .expect("a notification serializes");
         assert_eq!(value, json!({"server": "s", "method": "m", "params": {"a": 1}}));
+    }
+
+    // Scenario: un connecteur sans images
+    #[tokio::test]
+    async fn a_connector_that_only_implements_call_tool_renders_its_value_without_image() {
+        let (value, images) = Silent
+            .call_tool_with_images("echo", &json!({}))
+            .await
+            .expect("the default body answers through `call_tool`");
+        assert_eq!(
+            value,
+            json!(null),
+            "the default body renders the value of `call_tool`"
+        );
+        assert!(
+            images.is_empty(),
+            "the default body renders no image, got {images:?}"
+        );
+    }
+
+    // Scenario: un connecteur sans images (le corps par défaut passe par `call_tool`, valeurs et arguments inclus)
+    #[tokio::test]
+    async fn the_default_body_renders_the_programmed_value_without_image() {
+        let connector = two_tools().with_result("echo", json!({"ok": true}));
+        let (value, images) = connector
+            .call_tool_with_images("echo", &json!({"msg": "hi"}))
+            .await
+            .expect("a call to a programmed tool succeeds");
+        assert_eq!(
+            value,
+            json!({"ok": true}),
+            "the value programmed for the tool is rendered"
+        );
+        assert!(images.is_empty(), "no image is rendered, got {images:?}");
+        assert_eq!(
+            connector.received(),
+            vec![json!({"msg": "hi"})],
+            "the default body calls the tool with its arguments"
+        );
     }
 
     /// Calls the tool `echo` ten times through the shared connector.

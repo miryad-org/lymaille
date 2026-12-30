@@ -149,3 +149,20 @@ Tasks:
   [x] #4 Tests puis implémentation de @EmbedderModel (Scenario « le modèle d'index passe par les garde-fous »), avec `futures-core` optionnelle sous la feature `embedder` (vérifier `cargo deny` et que `cargo tree -e normal` par défaut est inchangé) : `Model::new(Local::<EmbeddingOp>::new(..).with_id(model_id).with_capabilities(..), transport maison).erase()` ; test avec `InMemoryVectorStore` de `rig`. `capabilities` : voir Must.
   [x] #5 Comportement sans la feature (Scenario « sans la feature ») : `cargo check --no-default-features` et `cargo check` (features par défaut) restent verts et `cargo tree` par défaut ne contient pas de dépendance nouvelle ; les tests de la feature tournent sous `--features embedder`. Voir comment ../../scripts/check couvre déjà les features (`rig`, `mcp-http`) et l'étendre à `embedder` SANS toucher aux garde-fous : STOP et rapporter si `scripts/check` (fichier du harnais) doit changer.
       Validé le 2026-11-22 (validator, #1 à #5, mutations tuées) : 22 tests de la feature, scripts/check vert, `--no-default-features` vert, graphe par défaut inchangé. Décisions : `futures-core` optionnelle (accord du 2026-11-22), `max_documents = usize::MAX`, `EmbedderModel::new` rend le `DynModel` de `rig`, couplage au texte d'erreur de `rig` limité à `count_reported_by_rig` (version épinglée).
+  [x] 0.10.0 préfixes : `Embedder::embed_query` (corps par défaut `embed`, aussi pour `Arc<E>`), `EmbeddingProfile::with_prefixes(query, passage)` (champs omis à la sérialisation quand vides), `EmbedderModel::for_queries` ; `model_id` de @RigEmbedder suffixé d'une empreinte du préfixe de document quand il est non vide ; tests d'abord.
+
+Scenario: préfixes de requête et de document
+  Given un @RigEmbedder dont le profil porte `query_prefix = "query: "` et `passage_prefix = "passage: "`
+  When embed puis embed_query reçoivent « chat »
+  Then le serveur reçoit « passage: chat » puis « query: chat » ; la troncature compte le préfixe ; `model_id` diffère de celui
+    du même modèle sans préfixe de document, et lui est identique quand seul `query_prefix` est posé
+
+Scenario: sans préfixe, rien ne change
+  Given un profil sans préfixe et un @Embedder d'hôte qui n'implémente que `embed`
+  When embed_query est appelé
+  Then le texte part tel quel, `model_id` est inchangé, et le corps par défaut d'`embed_query` appelle `embed`
+
+Scenario: le modèle d'index interroge en requête
+  Given un @EmbedderModel construit par `for_queries`
+  When l'index reçoit une requête
+  Then l'@Embedder est appelé par `embed_query`

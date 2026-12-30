@@ -19,6 +19,7 @@ use crate::agents::{
 use crate::clock::{Clock, Timestamp};
 use crate::context::{Budget, CompactionStrategy, UsageTracker, estimate_tokens, replayed_reasoning};
 use crate::scratchpad::{RunEnv, RunStatus, Scratchpad, truncate_middle};
+use crate::session::image::TurnImageCollector;
 use crate::session::{
     Backoff, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History,
     IMAGE_UNAVAILABLE_MENTION, ImageData, ImageRef, ImageStore, KEPT_IMAGE_TURNS, Message, NativeTool,
@@ -58,6 +59,20 @@ const CANCELLED_RESULT: &str = "tool call cancelled";
 
 /// Result given to the model for a call of `rhai_pad` without a `script` argument.
 const MISSING_SCRIPT: &str = "the rhai_pad tool requires a string argument `script`";
+
+/// Maximum number of images the tool calls of one turn send to the model (`src/session/image.sdd`, scenario « trop
+/// d'images en un tour »): the first ones rendered are kept, the later ones are ignored, and the accompanying
+/// message says so.
+const TOOL_IMAGES_PER_TURN: usize = 8;
+
+/// Fixed text of the user message that accompanies the images the tool calls of a turn rendered
+/// (`src/session/image.sdd`, task 0.10.0). It carries no session data and is never masked.
+const TOOL_IMAGES_MESSAGE: &str = "[images rendues par les outils]";
+
+/// Line the result of a tool call gains when the images it rendered are not visible to the model — the profile
+/// declares no vision or the host provided no image port (`src/session/image.sdd`, scenario « le modèle ne voit
+/// pas »). The `[image …]` line the tool wrote stays; nothing is stored nor sent.
+const TOOL_IMAGES_INVISIBLE: &str = "(images non visibles par ce mod\u{e8}le)";
 
 /// The sessions that have an active turn in this process. A session has at most one active turn per process, whatever the
 /// runner that drives it (`agent-sessions/session#FR-4`). Behind an `Arc`, it is the default turn gate of every runner
@@ -154,6 +169,9 @@ pub struct TurnConfig {
     agent: Option<String>,
     turn_lock: Arc<dyn TurnLock>,
     image_store: Option<Arc<dyn ImagePort>>,
+    /// The collector the tools render their images into: the MCP bridge of the modules deposits them there as the
+    /// calls complete, and the turn drains it after the results (`src/session/image.sdd`, task 0.10.0).
+    image_collector: Option<Arc<TurnImageCollector>>,
 }
 
 impl std::fmt::Debug for TurnConfig {
@@ -188,6 +206,7 @@ impl TurnConfig {
             agent: None,
             turn_lock: Arc::clone(&GATE),
             image_store: None,
+            image_collector: None,
         }
     }
 
@@ -231,6 +250,16 @@ impl TurnConfig {
     pub fn with_image_store<I: ImageStore + 'static>(mut self, image_store: Arc<I>) -> Self {
         let erased: Arc<dyn ImagePort> = image_store;
         self.image_store = Some(erased);
+        self
+    }
+
+    /// Installs the collector the tools of the session render their images into: the MCP bridge of the modules
+    /// deposits them there as the calls complete, and the turn drains it after the results of an iteration, stores
+    /// them through the image port and accompanies them with a user message (`src/session/image.sdd`, task
+    /// 0.10.0). Without one, the images a tool renders are dropped and the value still reaches the model.
+    #[must_use]
+    pub fn with_image_collector(mut self, image_collector: Arc<TurnImageCollector>) -> Self {
+        self.image_collector = Some(image_collector);
         self
     }
 }
@@ -496,9 +525,17 @@ struct TurnRun {
     /// (`agent-sessions/session#FR-22`). Distinct from `steps`, which limits the iterations of the loop.
     stats: Stats,
     backoff: Backoff,
-    /// The image references the turn submitted at admission: the references the loop knows of the running turn,
-    /// whose images leave the window rule only during it (`src/session/image.sdd`).
+    /// The image references the turn knows of: the ones it submitted at admission and the ones its tool calls
+    /// rendered and the loop stored (`src/session/image.sdd`). Their images leave the window rule only during the
+    /// running turn, and a turn that ends without a valid answer marks them withheld.
     submitted_images: Vec<ImageRef>,
+    /// The images the tool calls of the turn rendered and the loop has not stored yet: gathered per call as the
+    /// calls complete, up to [`TOOL_IMAGES_PER_TURN`], then stored through the host port with the accompanying
+    /// message after the results of the iteration (`src/session/image.sdd`, task 0.10.0).
+    tool_images_pending: Vec<ImageData>,
+    /// The number of rendered images the turn ignored because it reached [`TOOL_IMAGES_PER_TURN`]: the
+    /// accompanying message ends with the note that says so.
+    tool_images_ignored: usize,
 }
 
 /// Emits the events of a session, dated by the shared clock.
@@ -1022,6 +1059,8 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             stats: Stats::default(),
             backoff: Backoff::new(),
             submitted_images: Vec::new(),
+            tool_images_pending: Vec::new(),
+            tool_images_ignored: 0,
         };
         self.emitter.emit(EventKind::TurnStarted { turn });
         let finish = match self.drive(&mut run, text, stop).await {
@@ -1042,6 +1081,13 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         } else {
             (finish.outcome, finish.response)
         };
+        // A turn that ends without a valid answer never sends the images it stored again: the references of its
+        // message — the ones its tools rendered, as the ones it submitted — are marked withheld in the history,
+        // before the save of the turn (`src/session/image.sdd`, scenario « textes et cas limites des images
+        // d'outils »).
+        if outcome != Outcome::Valid && !run.submitted_images.is_empty() {
+            self.state.mark_images_withheld(&run.submitted_images);
+        }
         self.record_signals(&run, outcome);
         let mut saved = Ok(());
         if lease_lost {
@@ -1116,6 +1162,8 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             stats: Stats::default(),
             backoff: Backoff::new(),
             submitted_images: Vec::new(),
+            tool_images_pending: Vec::new(),
+            tool_images_ignored: 0,
         };
         self.emitter.emit(EventKind::TurnStarted { turn });
         let finish = match self.drive_with_images(&mut run, text, images, &|| false).await {
@@ -1134,9 +1182,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         } else {
             (finish.outcome, finish.response)
         };
-        // A turn with images that ends without a valid answer never sends them again: the references it submitted
-        // are marked withheld in the history, before the save of the turn, and the mark survives the save and the
-        // restore (`src/session/image.sdd`).
+        // A turn that ends without a valid answer never sends the images it stored again: the references of its
+        // message — the ones it submitted and the ones its tools rendered — are marked withheld in the history,
+        // before the save of the turn, and the mark survives the save and the restore (`src/session/image.sdd`).
         if outcome != Outcome::Valid && !run.submitted_images.is_empty() {
             self.state.mark_images_withheld(&run.submitted_images);
         }
@@ -1824,6 +1872,10 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             return Ok(Some(Finish::cancelled()));
         }
         self.drain_inbox()?;
+        // The images the tools of the iteration rendered follow the results, the inbox messages included: the
+        // accompanying message never enters between a call and its result, and the inbox message keeps its place
+        // right after the results (`src/runtime/turn.sdd`, `src/session/image.sdd` task 0.10.0).
+        self.store_tool_images(run).await?;
         if stop() {
             return Ok(Some(Finish::valid(masked_content)));
         }
@@ -1836,7 +1888,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         let mut cancelled = false;
         for call in calls {
             let masked = self.mask_call(call);
-            let output = if cancelled || run.cancel.is_cancelled() {
+            let mut output = if cancelled || run.cancel.is_cancelled() {
                 ToolOutput {
                     text: CANCELLED_RESULT.to_owned(),
                     original_chars: None,
@@ -1860,6 +1912,10 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             };
             cancelled = cancelled || output.cancelled;
             self.apply_session_edits();
+            // The images the call rendered join the turn here, as the call completed, before its result is built:
+            // the result carries the invisible note when the model does not see, and the collector never holds the
+            // images of a later call (`src/session/image.sdd`, task 0.10.0).
+            self.gather_call_images(run, &mut output);
             let mut result =
                 Message::tool_result(masked.id(), masked.name(), output.text, output.original_chars);
             if let Some(outcome) = output.outcome {
@@ -1869,6 +1925,97 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             self.state.push_message(result, self.config.clock.now());
         }
         cancelled
+    }
+
+    /// Gathers the images the tool call rendered into the collector of the turn: the synchronous bridge of the
+    /// modules deposited them as the call completed. The images join the pending images of the turn, up to
+    /// [`TOOL_IMAGES_PER_TURN`]; the later ones are ignored, and the accompanying message ends with the note that
+    /// says so. When the model does not see — the profile declares no vision, or the host provided no image port —
+    /// nothing joins the turn and the result gains the [`TOOL_IMAGES_INVISIBLE`] line after the `[image …]` line
+    /// the tool wrote; when the call was cancelled, the images the collector held are thrown away without being
+    /// stored (`src/session/image.sdd`, task 0.10.0). A turn without a collector keeps its behaviour: the images
+    /// are dropped and the value still reaches the model.
+    fn gather_call_images(&self, run: &mut TurnRun, output: &mut ToolOutput) {
+        let Some(collector) = self.config.image_collector.as_ref() else {
+            return;
+        };
+        let rendered = collector.take();
+        if rendered.is_empty() {
+            return;
+        }
+        if output.cancelled || run.cancel.is_cancelled() {
+            // A cancelled iteration throws the images it collected away, without storing them
+            // (`src/session/image.sdd`, scenario « textes et cas limites des images d'outils »).
+            return;
+        }
+        if !self.profile.vision() || self.config.image_store.is_none() {
+            output.text.push('\n');
+            output.text.push_str(TOOL_IMAGES_INVISIBLE);
+            return;
+        }
+        let room = TOOL_IMAGES_PER_TURN.saturating_sub(run.tool_images_pending.len());
+        let (kept, ignored) = rendered.split_at(room.min(rendered.len()));
+        run.tool_images_pending.extend_from_slice(kept);
+        run.tool_images_ignored = run.tool_images_ignored.saturating_add(ignored.len());
+    }
+
+    /// Stores the images the tool calls of the turn rendered through the host port, and appends the user message
+    /// that accompanies them: the fixed text [`TOOL_IMAGES_MESSAGE`], followed by the note of the ignored images
+    /// when the turn reached [`TOOL_IMAGES_PER_TURN`]. The message follows the results of the iteration, never
+    /// between a call and its result, and it opens no turn: the sending window and the compaction treat its
+    /// references like the ones of a user image. The references join the images the turn knows, so the next
+    /// request carries the bytes, and a turn that ends without a valid answer marks them withheld
+    /// (`src/session/image.sdd`, task 0.10.0).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionError::Store`] when the port fails to store an image; the message carries no image byte.
+    async fn store_tool_images(&mut self, run: &mut TurnRun) -> SessionResult<()> {
+        if run.tool_images_pending.is_empty() {
+            return Ok(());
+        }
+        if run.cancel.is_cancelled() {
+            // A cancellation seen after the results throws the collected images away too, without storing them.
+            run.tool_images_pending.clear();
+            run.tool_images_ignored = 0;
+            return Ok(());
+        }
+        // The gathering kept images only under a profile that sees and a host that provided a port; the port is
+        // read again here, as the admission of a user image reads it (`src/session/image.sdd`).
+        let Some(port) = self.config.image_store.as_deref() else {
+            run.tool_images_pending.clear();
+            run.tool_images_ignored = 0;
+            return Ok(());
+        };
+        let mut references = Vec::with_capacity(run.tool_images_pending.len());
+        for image in &run.tool_images_pending {
+            references.push(port.put_image(self.state.id(), image).await?);
+        }
+        let content = if run.tool_images_ignored > 0 {
+            format!(
+                "{TOOL_IMAGES_MESSAGE} ({} images ignor\u{e9}es : {TOOL_IMAGES_PER_TURN} au maximum par tour)",
+                run.tool_images_ignored
+            )
+        } else {
+            TOOL_IMAGES_MESSAGE.to_owned()
+        };
+        let image_chars = u64::try_from(references.len())
+            .unwrap_or(u64::MAX)
+            .saturating_mul(SENT_IMAGE_CHARS);
+        let tokens = self
+            .tokens
+            .estimate(chars_of(&content).saturating_add(image_chars));
+        self.state.push_message(
+            Message::user_with_images(content, references.clone()),
+            self.config.clock.now(),
+        );
+        // The references the loop stored for this turn leave the window rule only during it, like the images
+        // submitted at admission (`src/session/image.sdd`).
+        run.submitted_images.extend(references);
+        self.tokens.added(tokens);
+        run.tool_images_pending.clear();
+        run.tool_images_ignored = 0;
+        Ok(())
     }
 
     /// Empties the cell of session edits and applies what it held: the title, then the review flags in order. The texts

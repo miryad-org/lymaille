@@ -97,3 +97,14 @@ Tasks:
       Validé le 2026-12-06 (validator, PASS ; scripts/check complet vert) : drain FIFO et None à la troisième, `next_notification` tari après le drain (poll explicite) ; mutant « override retiré » tué. Clause « corps par défaut rend None » couverte à l'exécution par un assert sur le connecteur `Silent` (complément du 2026-12-06).
   [x] #8 `miryad-org/lymaille#41` : variante `McpError::LimitExceeded(String)` dans ./mcp.rs (message `the MCP server answered beyond a limit: {0}`), avec son test d'affichage, et le seul `match` exhaustif de la crate sur `McpError` (`failure_of` de ./mcp_module.rs) : `LimitExceeded` y devient `CallFailure::Failed` (texte fixe, jamais retenté). Ne touche pas ./mcp_client.rs (tâche #8 de ./mcp_client.sdd).
       Validé le 2026-12-15 (validator : mutations tuées sur plafonds d'outils, de pages, valeurs par défaut, transport JSON ; `SKIP=deny scripts/check` vert ; le trou SSE relevé est traité par #9 et la limite de `rmcp` documentée dans Raises).
+  [x] 0.10.0 `McpConnector::call_tool_with_images` (corps par défaut : `call_tool`, sans image) et collecteur d'images du tour alimenté par le pont ; tests d'abord.
+
+Scenario: les images d'un tool sont rendues à part
+  Given un @McpConnector dont `call_tool_with_images` rend une valeur et une image PNG
+  When le pont synchrone appelle le tool
+  Then le script reçoit la valeur, et l'image est déposée dans le collecteur d'images du tour
+
+Scenario: un connecteur sans images
+  Given un connecteur qui n'implémente que `call_tool`
+  When `call_tool_with_images` est appelé
+  Then le corps par défaut rend la valeur de `call_tool` et aucune image

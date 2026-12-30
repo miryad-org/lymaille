@@ -61,6 +61,7 @@ Scenario: rien ne change sans image
   Then il est identique octet pour octet, et un message sans image ne porte aucun champ `images`
 
 Tasks:
+  [x] 0.10.0 (arbitré 2026-12-29) `TurnImageCollector` vit ici (déplacé de ../modules/mcp.rs, avec ses tests) : ../runtime ne dépend pas de ../modules ; le pont MCP l'alimente, le tour le vide. `Can modify` pour cette tâche : ../modules/mcp.rs, ../modules/mcp_module.rs, ./mod.rs.
   [x] #5 0.8.0 marque `withheld` (le compte de tours seul rebloquait la session au 3e tour) ; tests d'abord.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #4 0.8.0 les images d'un tour resté sans réponse ne repartent pas ; tests d'abord.
@@ -71,6 +72,11 @@ Tasks:
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #2 0.8.0 tour avec images, requête au fournisseur (rig), compactage, résumé, titre, estimation ; après #1 ; tests d'abord.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [x] 0.10.0 le collecteur est branchable par un hôte (Scenario « un hôte branche les images d'outils ») : publics
+    `lymaille::TurnImageCollector` (`new`, `Default`), `McpEnv::with_image_collector`, `TurnConfig::with_image_collector` ;
+    les `expect(dead_code)` devenus sans objet retirés ; test d'intégration d'abord. `Can modify` : ./mod.rs, ../lib.rs,
+    ../modules/mcp_module.rs, ../runtime/turn.rs, ../../tests/tool_images.rs.
+  [x] 0.10.0 images des outils : collecte pendant le script, rangement, message d'accompagnement après les résultats (../runtime/turn.sdd) ; après modules/mcp ; tests d'abord.
 
 Scenario: zéro image
   Given un profil sans vision et un hôte sans port
@@ -111,3 +117,33 @@ Scenario: la session reste débloquée
   Given un fournisseur qui échoue sur toute requête portant une image, et de même un tour avec image annulé
   When quatre tours en texte suivent, avec une restauration de l'état après le deuxième
   Then aucun ne porte d'octet, tous portent `[image]`, tous s'achèvent
+
+Scenario: une image rendue par un outil atteint le modèle
+  Given un profil qui voit, un port d'images et un script qui appelle un tool MCP rendant une image
+  When l'itération s'achève
+  Then l'image est rangée par le port et un message utilisateur « [images rendues par les outils] » qui porte sa référence
+    suit les résultats d'outils (jamais entre un appel et son résultat) ; la requête suivante porte les octets ; la fenêtre de
+    renvoi et le compactage la traitent comme une image d'utilisateur, et ce message n'ouvre pas un nouveau tour
+
+Scenario: le modèle ne voit pas
+  Given un profil sans vision, ou un hôte sans port, ou un sous-agent délégué
+  When le tool rend une image
+  Then rien n'est rangé ni envoyé, le résultat garde sa ligne `[image …]` suivie de « non visible par ce modèle », et le tour continue
+
+Scenario: trop d'images en un tour
+  Given plus de 8 images rendues par les outils d'un même tour
+  When elles sont collectées
+  Then les 8 premières sont gardées et le message le dit
+
+Scenario: textes et cas limites des images d'outils
+  Then un modèle qui ne voit pas reçoit, à la fin du résultat de l'outil, la ligne `(images non visibles par ce modèle)` ;
+    au-delà de 8, le message d'accompagnement finit par `(N images ignorées : 8 au maximum par tour)` ;
+    une itération annulée jette les images collectées sans les ranger ;
+    `run_turn_until` comme `run_turn_with_images` marquent `withheld`
+
+Scenario: un hôte branche les images d'outils
+  Given la seule API publique de la crate : un même `TurnImageCollector` donné à `McpEnv` (rôle monté par `mcp_module`) et
+    à `TurnConfig`, un profil qui voit, un port d'images
+  When le modèle appelle, par le script, un tool dont `call_tool_with_images` rend une image
+  Then la requête suivante porte les octets ; sans port d'images (sous-agent délégué), le résultat porte
+    `(images non visibles par ce modèle)`. Un hôte qui ne donne le collecteur qu'à `McpEnv` ne montre rien.

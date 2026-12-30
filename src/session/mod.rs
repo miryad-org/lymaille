@@ -10,7 +10,11 @@ mod event;
 mod format;
 mod history;
 mod id;
-mod image;
+#[expect(
+    clippy::pub_with_shorthand,
+    reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
+)]
+pub(crate) mod image;
 mod label;
 mod native_tool;
 mod notice;
@@ -35,7 +39,7 @@ pub use history::{DiscardCause, History, Message, Reasoning, ToolCall, ToolOutco
 pub use id::{RunId, SessionId, TurnId};
 pub use image::{
     IMAGE_MENTION, IMAGE_UNAVAILABLE_MENTION, ImageData, ImageError, ImageMediaType, ImageRef, ImageStore,
-    KEPT_IMAGE_TURNS, MAX_IMAGE_BYTES,
+    KEPT_IMAGE_TURNS, MAX_IMAGE_BYTES, TurnImageCollector,
 };
 pub use label::{Label, LabelAuthor, LabelTarget, Labels, ReviewState, review_state};
 pub use native_tool::NativeTool;

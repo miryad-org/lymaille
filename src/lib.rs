@@ -99,8 +99,8 @@ pub use session::{
     PendingEdits, Provenance, Reasoning, RecordingSink, Redactor, ReviewState, RunId, RunSignals,
     ScriptInput, ScriptRecord, Segment, SegmentContext, SessionEdits, SessionError, SessionId, SessionKind,
     SessionResult, SessionState, SessionStore, SleepOutcome, TaggedValue, TokenCounters, ToolCall,
-    ToolOutcome, TurnGate, TurnId, TurnLock, TurnPermit, normalize_title, restore_notices, review_state,
-    unresolved_call_notices,
+    ToolOutcome, TurnGate, TurnId, TurnImageCollector, TurnLock, TurnPermit, normalize_title,
+    restore_notices, review_state, unresolved_call_notices,
 };
 pub use tools::{InspectEnv, InspectTool, InspectionHost, session_tool_definitions};
 pub use toolsets::{

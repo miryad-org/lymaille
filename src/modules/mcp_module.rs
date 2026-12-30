@@ -17,7 +17,8 @@ use vynil_core::rt::block_on;
 use super::{McpConnector, McpError, McpLister, McpTool, ModulesError, ModulesResult, name_tools};
 use crate::clock::{Clock, Timestamp};
 use crate::scratchpad::{FunctionDescriptor, ModuleDescriptor};
-use crate::session::{Event, EventKind, EventSink, McpInput, McpRecord, Redactor, SessionId};
+use crate::session::image::TurnImageCollector;
+use crate::session::{Event, EventKind, EventSink, ImageData, McpInput, McpRecord, Redactor, SessionId};
 
 /// Retry policy of a lost connection: the number of attempts and the delay before the first one. The delay doubles at each
 /// attempt.
@@ -68,6 +69,9 @@ pub struct McpEnv {
     clock: Arc<dyn Clock>,
     session: SessionId,
     retry: McpRetryPolicy,
+    /// The collector the turn drains: the images a tool call renders are deposited here as the calls complete.
+    /// Without one, the images a tool renders are dropped and the value still reaches the script.
+    images: Option<Arc<TurnImageCollector>>,
 }
 
 impl std::fmt::Debug for McpEnv {
@@ -95,7 +99,17 @@ impl McpEnv {
             clock,
             session,
             retry,
+            images: None,
         }
+    }
+
+    /// Installs the collector the turn drains: the images a tool call renders are deposited here as the calls
+    /// complete (`src/session/image.sdd`, task 0.10.0). Without one, the images a tool renders are dropped and
+    /// the value still reaches the script.
+    #[must_use]
+    pub fn with_image_collector(mut self, images: Arc<TurnImageCollector>) -> Self {
+        self.images = Some(images);
+        self
     }
 }
 
@@ -431,8 +445,12 @@ impl<C: McpConnector> ToolCall<C> {
             shared.needs_reconnect.store(false, Ordering::Release);
         }
         match self.attempt(arguments).await {
+            Ok((value, images)) => {
+                self.deposit(images);
+                return Ok(value);
+            }
             Err(McpError::Unreachable(_)) => {}
-            other => return other.map_err(failure_of),
+            Err(error) => return Err(failure_of(error)),
         }
         let delays = shared.env.retry.delays();
         let mut attempts: u32 = 0;
@@ -446,17 +464,35 @@ impl<C: McpConnector> ToolCall<C> {
             tokio::time::sleep(delay).await;
             shared.connector.reconnect().await;
             match self.attempt(arguments).await {
+                Ok((value, images)) => {
+                    self.deposit(images);
+                    return Ok(value);
+                }
                 Err(McpError::Unreachable(_)) => {}
-                other => return other.map_err(failure_of),
+                Err(error) => return Err(failure_of(error)),
             }
         }
         shared.needs_reconnect.store(true, Ordering::Release);
         Err(CallFailure::Unreachable(attempts))
     }
 
-    /// One call to the tool by its original name.
-    async fn attempt(&self, arguments: &Value) -> Result<Value, McpError> {
-        self.shared.connector.call_tool(&self.original, arguments).await
+    /// One call to the tool by its original name. The images the call rendered come back apart from the value.
+    async fn attempt(&self, arguments: &Value) -> Result<(Value, Vec<ImageData>), McpError> {
+        self.shared
+            .connector
+            .call_tool_with_images(&self.original, arguments)
+            .await
+    }
+
+    /// Deposits the images a successful call rendered into the collector the turn drains
+    /// (`src/session/image.sdd`, task 0.10.0). Without a collector, the images are dropped and the value still
+    /// reaches the script.
+    fn deposit(&self, images: Vec<ImageData>) {
+        if let Some(collector) = &self.shared.env.images {
+            for image in images {
+                collector.push(image);
+            }
+        }
     }
 
     /// Emits the record of a call, dated and timed by the injected clock.
@@ -514,7 +550,10 @@ mod tests {
     use crate::clock::{Clock, ManualClock, Timestamp};
     use crate::modules::{McpConnector, McpError, McpLister, McpTool, ModulesError, ScriptedConnector};
     use crate::scratchpad::{ScratchpadError, shell_module};
-    use crate::session::{EventKind, EventSink, McpRecord, RecordingSink, Redactor, SessionId};
+    use crate::session::image::TurnImageCollector;
+    use crate::session::{
+        EventKind, EventSink, ImageData, ImageMediaType, McpRecord, RecordingSink, Redactor, SessionId,
+    };
 
     /// A clock that moves forward by 5 ms each time it is read.
     struct StepClock(AtomicU64);
@@ -1561,5 +1600,107 @@ mod tests {
         assert!(joined.is_err(), "the call is abandoned");
         assert_eq!(reconnects_of(&sink).len(), 1, "only the first wait began");
         assert_eq!(connector.reconnects(), 0, "the abandoned attempt did not go on");
+    }
+
+    /// A connector whose tool renders a value and images apart from it: the bridge must read the images through
+    /// `call_tool_with_images`; a call through `call_tool` gives a marker value the tests refuse.
+    struct RenderingConnector {
+        value: Value,
+        images: Vec<ImageData>,
+        calls: AtomicUsize,
+        tools: Vec<McpTool>,
+    }
+
+    impl RenderingConnector {
+        fn new(value: Value, images: Vec<ImageData>) -> Self {
+            Self {
+                value,
+                images,
+                calls: AtomicUsize::new(0),
+                tools: vec![McpTool::new(
+                    "shot",
+                    "Renders a picture.",
+                    json!({"type": "object"}),
+                )],
+            }
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::Relaxed)
+        }
+    }
+
+    impl McpLister for RenderingConnector {
+        fn list_tools(&self) -> impl Future<Output = Result<Vec<McpTool>, McpError>> + Send {
+            std::future::ready(Ok(self.tools.clone()))
+        }
+    }
+
+    impl McpConnector for RenderingConnector {
+        fn call_tool(
+            &self,
+            _name: &str,
+            _arguments: &Value,
+        ) -> impl Future<Output = Result<Value, McpError>> + Send {
+            std::future::ready(Ok(json!({"wrong": "the bridge must not call `call_tool`"})))
+        }
+
+        fn call_tool_with_images(
+            &self,
+            _name: &str,
+            _arguments: &Value,
+        ) -> impl Future<Output = Result<(Value, Vec<ImageData>), McpError>> + Send {
+            let _previous = self.calls.fetch_add(1, Ordering::Relaxed);
+            std::future::ready(Ok((self.value.clone(), self.images.clone())))
+        }
+
+        fn reconnect(&self) -> impl Future<Output = ()> + Send {
+            std::future::ready(())
+        }
+    }
+
+    // Scenario: les images d'un tool sont rendues à part (le pont dépose l'image dans le collecteur du tour)
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_bridge_deposits_the_images_a_tool_call_rendered() {
+        let first = ImageData::new(ImageMediaType::Png, vec![1, 2, 3]);
+        let second = ImageData::new(ImageMediaType::Jpeg, vec![4, 5, 6]);
+        let connector = Arc::new(RenderingConnector::new(
+            json!({"ok": true}),
+            vec![first.clone(), second.clone()],
+        ));
+        let collector = Arc::new(TurnImageCollector::new());
+        let sink = Arc::new(RecordingSink::new());
+        let env = env(&sink, quick()).with_image_collector(Arc::clone(&collector));
+        let engine = engine_with(&connector, env).await;
+        let result: Map = engine.eval("grafana::shot(#{})").expect("the call succeeds");
+        assert!(
+            result.contains_key("ok"),
+            "the script receives the value of the tool, not the `call_tool` marker: {result:?}"
+        );
+        assert_eq!(
+            collector.take(),
+            vec![first, second],
+            "the images the call rendered are deposited in the collector, in order"
+        );
+        assert_eq!(connector.calls(), 1, "one call reaches the connector");
+    }
+
+    // Must: sans collecteur installé, les images rendues sont laissées et la valeur atteint le script quand même
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_a_collector_the_value_still_reaches_the_script() {
+        let png = ImageData::new(ImageMediaType::Png, vec![1, 2, 3]);
+        let connector = Arc::new(RenderingConnector::new(json!({"ok": true}), vec![png]));
+        let sink = Arc::new(RecordingSink::new());
+        let engine = engine_with(&connector, env(&sink, quick())).await;
+        let result: Map = engine.eval("grafana::shot(#{})").expect("the call succeeds");
+        assert!(
+            result.contains_key("ok"),
+            "the script receives the value of the tool, not the `call_tool` marker: {result:?}"
+        );
+        assert_eq!(
+            connector.calls(),
+            1,
+            "the call goes through `call_tool_with_images`"
+        );
     }
 }

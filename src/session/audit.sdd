@@ -85,6 +85,7 @@ Scenario: un enregistrement écrit avant ce changement se relit
   Then la relecture réussit et les deux accesseurs rendent `None`
 
 Tasks:
+  [x] 0.10.0 `ScriptRecord::inspection: bool` (faux par défaut, omis à la sérialisation quand faux) ; avec ../tools/inspect.sdd.
   [x] #1 Tests puis implémentation.
   [x] #2 @ScriptRecord::new (7 paramètres) et @McpRecord::new (6) portent un `#[expect(clippy::too_many_arguments)]` ; décidé le 2026-10-27 : regrouper en structure d'entrée nommée (nouveau type public), sans exception de lint.
       Fait (voir #3).

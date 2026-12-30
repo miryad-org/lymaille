@@ -154,3 +154,11 @@ Tasks:
       Validé le 2026-12-15 (validator : mutations tuées sur plafonds d'outils, de pages, valeurs par défaut, transport JSON ; `SKIP=deny scripts/check` vert ; le trou SSE relevé est traité par #9 et la limite de `rmcp` documentée dans Raises).
   [x] #9 `miryad-org/lymaille#41`, après validation (après #8) : le Scenario SSE ci-dessus, test seul, sans changer le code de production : il doit tuer le mutant « retrait du branchement de `max_sse_event_size` » (survivant à la validation : avec la ligne retirée l'événement est lu). Le faux serveur sait répondre en `text/event-stream` (`respond_with_notifications`). La mention « rmcp 3.8.0 » du commentaire de `classify_text` est déjà corrigée en 3.11.0.
       Validé le 2026-12-15 (validator PASS ; mutations manuelles tuées ; `SKIP=deny scripts/check` vert, 1674 tests).
+  [x] 0.10.0 blocs image d'un résultat (bornes de ../session/image.sdd, 4 images au plus par appel) ; tests d'abord.
+
+Scenario: un résultat avec image
+  Given un faux serveur dont le tool rend un bloc texte et un bloc image `image/png`, puis un bloc `image/gif` et un de 4 Mio et un octet
+  When `call_tool_with_images` est appelé
+  Then la valeur est le texte suivi d'une ligne `[image image/png, N octets]` par image retenue et l'image est rendue à part ;
+    un type non pris en charge, une image trop grosse, un base64 illisible ou dont les premiers octets ne correspondent pas
+    ne sont pas retenus : une ligne le dit, sans le contenu

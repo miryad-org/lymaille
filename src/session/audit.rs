@@ -14,7 +14,8 @@ use crate::scratchpad::{ScriptErrorClass, ScriptPosition};
 /// Inputs of a script record, grouped so that [`ScriptRecord::new`] keeps a short signature.
 ///
 /// Build it with [`ScriptInput::new`] and, when the script raised an error, [`ScriptInput::with_error`], optionally
-/// with [`ScriptInput::with_error_class`] and [`ScriptInput::with_error_position`].
+/// with [`ScriptInput::with_error_class`] and [`ScriptInput::with_error_position`]. When the script ran inside an
+/// inspection, mark it with [`ScriptInput::with_inspection`].
 #[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub struct ScriptInput<'input> {
@@ -32,6 +33,8 @@ pub struct ScriptInput<'input> {
     error_class: Option<ScriptErrorClass>,
     /// Position of the error, structural data that never goes through the redactor.
     error_position: Option<ScriptPosition>,
+    /// Whether the script ran inside an inspection, marked on the record.
+    inspection: bool,
 }
 
 impl<'input> ScriptInput<'input> {
@@ -51,6 +54,7 @@ impl<'input> ScriptInput<'input> {
             error: None,
             error_class: None,
             error_position: None,
+            inspection: false,
         }
     }
 
@@ -72,6 +76,13 @@ impl<'input> ScriptInput<'input> {
     #[must_use]
     pub const fn with_error_position(mut self, position: ScriptPosition) -> Self {
         self.error_position = Some(position);
+        self
+    }
+
+    /// Marks the script as run inside an inspection, so the record carries the mark.
+    #[must_use]
+    pub const fn with_inspection(mut self) -> Self {
+        self.inspection = true;
         self
     }
 }
@@ -101,6 +112,9 @@ pub struct ScriptRecord {
     /// Position of the error, structural data that never goes through the redactor. Absent when Rhai gives no position.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_position: Option<ScriptPosition>,
+    /// Whether the script ran inside an inspection: false by default, omitted from the written form when it is false.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub inspection: bool,
 }
 
 impl ScriptRecord {
@@ -122,6 +136,7 @@ impl ScriptRecord {
             // nor from the error text, so they never pass through the redactor.
             error_class: input.error_class,
             error_position: input.error_position,
+            inspection: input.inspection,
         }
     }
 
@@ -136,6 +151,16 @@ impl ScriptRecord {
     pub const fn error_position(&self) -> Option<ScriptPosition> {
         self.error_position
     }
+}
+
+/// The `skip_serializing_if` predicate of the inspection mark: false is not written, so a record written before the
+/// mark keeps the same text and reads back as a plain record.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if hands the field over by reference, and cannot take it by value"
+)]
+const fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// Inputs of an MCP call record, grouped so that [`McpRecord::new`] keeps a short signature.
@@ -443,6 +468,58 @@ mod tests {
             back.error_position(),
             None,
             "a record without the field must read the position as None"
+        );
+    }
+
+    // Scenario: l'inspection se voit (audit.sdd 0.10.0): a record built without the mark is not an inspection, the
+    // mark is false by default and omitted from the written form when it is false.
+    #[test]
+    fn a_plain_record_is_not_marked_inspection_and_omits_the_mark() {
+        let redactor = Redactor::new();
+        let record = script_record(&redactor, 20, "print(1)", "0123456789", None);
+        assert!(
+            !record.inspection,
+            "a record built without the mark must not be an inspection"
+        );
+        let json = serde_json::to_string(&record).expect("a script record serializes");
+        assert!(
+            !json.contains("inspection"),
+            "the false mark must be omitted from the written form, got {json}"
+        );
+        let back: ScriptRecord = serde_json::from_str(&json).expect("the record reads back");
+        assert_eq!(back, record, "the record must round-trip through JSON");
+    }
+
+    // Scenario: l'inspection se voit (audit.sdd 0.10.0): a record marked as an inspection carries the mark, and it
+    // is written when it is true.
+    #[test]
+    fn a_marked_record_carries_the_inspection_mark() {
+        let redactor = Redactor::new();
+        let input = ScriptInput::new("agent-a", "print(1)", "2", Duration::from_millis(3)).with_inspection();
+        let record = ScriptRecord::new(&redactor, 20, input);
+        assert!(
+            record.inspection,
+            "a record built with the mark must be an inspection"
+        );
+        let json = serde_json::to_string(&record).expect("a script record serializes");
+        assert!(
+            json.contains("\"inspection\":true"),
+            "the mark must be written when it is true, got {json}"
+        );
+        let back: ScriptRecord = serde_json::from_str(&json).expect("the record reads back");
+        assert_eq!(back, record, "the record must round-trip through JSON");
+    }
+
+    // Scenario: l'inspection se voit (audit.sdd 0.10.0): a record written before the mark still reads: without the
+    // field, the mark reads as false.
+    #[test]
+    fn a_record_written_without_the_mark_reads_back_as_plain() {
+        let legacy = r#"{"agent":"agent-a","script":"print(1)","result":"","original_len":0,"truncated":false,"duration_ms":12,"error":null}"#;
+        let back: ScriptRecord =
+            serde_json::from_str(legacy).expect("a record written before the mark reads back");
+        assert!(
+            !back.inspection,
+            "a record without the field must read the mark as false"
         );
     }
 }
