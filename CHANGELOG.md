@@ -15,9 +15,14 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 - Images rendues par un outil MCP : les blocs `image` d'un résultat atteignent un modèle qui voit,
   dans un message « [images rendues par les outils] » placé après les résultats (8 images au plus par
   tour, 4 par appel). L'hôte donne le même `TurnImageCollector` à `McpEnv::with_image_collector` et à
-  `TurnConfig::with_image_collector` ; sans cela, rien ne change. Un connecteur qui en enveloppe un
-  autre doit transmettre `McpConnector::call_tool_with_images`. La limite de taille d'une réponse MCP
-  (1 Mio par défaut) reste à relever pour recevoir des images de plus de 750 Kio environ.
+  `TurnConfig::with_image_collector` ;
+  sans cela, les images ne sont pas transmises, mais la valeur d'un tool qui en rend gagne tout de
+  même une ligne `[image …]` par bloc (un script qui la lisait comme du JSON seul est à revoir).
+  Un collecteur par runner ; pour un sous-agent délégué, le donner aux deux sans port d'images fait
+  dire au résultat que les images ne sont pas visibles. `SessionHost` n'a pas encore ce branchement.
+  Un connecteur qui en enveloppe un autre doit transmettre
+  `McpConnector::call_tool_with_images`. La limite de taille d'une réponse MCP (1 Mio par défaut)
+  reste à relever pour recevoir des images de plus de 750 Kio environ.
 - Préfixes d'embedding : `EmbeddingProfile::with_prefixes`, `Embedder::embed_query`,
   `EmbedderModel::for_queries`, pour les modèles qui vectorisent autrement une question et un document.
   L'index n'appelle son modèle que pour les requêtes : avec des préfixes, le construire par

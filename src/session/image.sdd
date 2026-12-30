@@ -61,7 +61,7 @@ Scenario: rien ne change sans image
   Then il est identique octet pour octet, et un message sans image ne porte aucun champ `images`
 
 Tasks:
-  [ ] 0.10.0 (arbitré 2026-12-29) `TurnImageCollector` vit ici (déplacé de ../modules/mcp.rs, avec ses tests) : ../runtime ne dépend pas de ../modules ; le pont MCP l'alimente, le tour le vide. `Can modify` pour cette tâche : ../modules/mcp.rs, ../modules/mcp_module.rs, ./mod.rs.
+  [x] 0.10.0 (arbitré 2026-12-29) `TurnImageCollector` vit ici (déplacé de ../modules/mcp.rs, avec ses tests) : ../runtime ne dépend pas de ../modules ; le pont MCP l'alimente, le tour le vide. `Can modify` pour cette tâche : ../modules/mcp.rs, ../modules/mcp_module.rs, ./mod.rs.
   [x] #5 0.8.0 marque `withheld` (le compte de tours seul rebloquait la session au 3e tour) ; tests d'abord.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #4 0.8.0 les images d'un tour resté sans réponse ne repartent pas ; tests d'abord.
@@ -72,11 +72,11 @@ Tasks:
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #2 0.8.0 tour avec images, requête au fournisseur (rig), compactage, résumé, titre, estimation ; après #1 ; tests d'abord.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
-  [ ] 0.10.0 le collecteur est branchable par un hôte (Scenario « un hôte branche les images d'outils ») : publics
+  [x] 0.10.0 le collecteur est branchable par un hôte (Scenario « un hôte branche les images d'outils ») : publics
     `lymaille::TurnImageCollector` (`new`, `Default`), `McpEnv::with_image_collector`, `TurnConfig::with_image_collector` ;
     les `expect(dead_code)` devenus sans objet retirés ; test d'intégration d'abord. `Can modify` : ./mod.rs, ../lib.rs,
     ../modules/mcp_module.rs, ../runtime/turn.rs, ../../tests/tool_images.rs.
-  [ ] 0.10.0 images des outils : collecte pendant le script, rangement, message d'accompagnement après les résultats (../runtime/turn.sdd) ; après modules/mcp ; tests d'abord.
+  [x] 0.10.0 images des outils : collecte pendant le script, rangement, message d'accompagnement après les résultats (../runtime/turn.sdd) ; après modules/mcp ; tests d'abord.
 
 Scenario: zéro image
   Given un profil sans vision et un hôte sans port

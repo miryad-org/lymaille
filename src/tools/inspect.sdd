@@ -88,7 +88,7 @@ Scenario: inspecter un serveur MCP sans contexte
   And un hôte qui ne sait pas décrire le serveur (implémentation par défaut, ou échec) rend son texte d'erreur, sans secret
 
 Tasks:
-  [ ] 0.10.0 l'appel est observable : `NativeTool::event` rend un `EventKind::Script` marqué (Scenario « l'inspection se voit ») ; tests d'abord.
+  [x] 0.10.0 l'appel est observable : `NativeTool::event` rend un `EventKind::Script` marqué (Scenario « l'inspection se voit ») ; tests d'abord.
   [x] 0.9.0 `InspectionHost::server_descriptors(server)` rend le @ModuleDescriptor de la coquille (l'hôte l'obtient par `mcp_shell_descriptor("mcp", lister)` : noms et documentation réels), à implémentation par défaut (refus « this host cannot describe an MCP server ») et cible `McpServer` ; le module est nommé `mcp` quel que soit le serveur ; la description de l'outil ET le message « No inspection target » citent `inspect::open_mcp` ; tests d'abord.
   [x] #4 Revue 0.4.0, point C2 : @InspectEnv lit les coquilles des capacités brutes une fois, à la construction (champ `capability_descriptors`, accesseur `pub(crate)`), au lieu de reconstruire un moteur et de re-sérialiser à chaque appel de `rhai_prod_inspect`. Test : `capability_shells_are_read_once_when_the_environment_is_built` (le résultat est celui du registre ; le calcul n'a lieu qu'à la construction, par la structure du champ, sans compteur). Rouge d'abord par erreur de compilation (accesseur absent) : exception signalée, le comportement observable est inchangé par construction.
       Validé le 2026-11-22 (validator : PASS ; trois retouches du développeur principal : libellés LLM « module », commentaires Scenario en français, visibilité crate documentée dans ./modules.sdd).

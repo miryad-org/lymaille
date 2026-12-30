@@ -101,7 +101,7 @@ Scenario: les documents annexes ne sont pas dans le texte
   Then le texte ne contient ni le nom ni le contenu du document, et le skill relu n'a plus de document annexe
 
 Tasks:
-  [ ] 0.10.0 `metadata` et `annexes` facultatifs à la lecture d'un skill (absents = vides) ; test d'abord.
+  [x] 0.10.0 `metadata` et `annexes` facultatifs à la lecture d'un skill (absents = vides) ; test d'abord.
   [x] #1 Tests puis implémentation, vérifié le 2026-10-31.
   [x] #4 Description blanche et clé de `metadata` en double refusées (voir `Must`), avec leurs tests.
       Validé le 2026-10-29 (validator, mutations manuelles) sous `SKIP=deny scripts/check`.
