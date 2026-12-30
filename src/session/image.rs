@@ -266,34 +266,25 @@ pub trait ImageStore: Send + Sync {
     ) -> impl Future<Output = SessionResult<Vec<u8>>> + Send;
 }
 
-/// The images the tool calls of a turn rendered, gathered as the calls complete: the synchronous bridge of the
-/// modules deposits them here (`src/modules/mcp_module.rs`), and the turn drains it with [`TurnImageCollector::take`]
-/// after the results of an iteration (`src/session/image.sdd`, task 0.10.0). The bytes follow [`ImageData`]: the
-/// `Debug` of the collector shows the images, whose `Debug` carries the media type and the size only, never the bytes.
+/// The images the tool calls of a turn rendered, gathered as the calls complete.
 ///
-/// The `dead_code` expectations that remain are the ones of a delivered-ahead-of-use type: the host installs a
-/// collector in the rest of the 0.10.0 lot; within the crate, the bridge deposits, the turn drains, and the tests
-/// build and read.
+/// The synchronous bridge of the modules deposits them here (`src/modules/mcp_module.rs`), and the turn
+/// drains it with `TurnImageCollector::take` after the results of an iteration (`src/session/image.sdd`,
+/// task 0.10.0). The bytes follow [`ImageData`]: the `Debug` of the collector shows the images, whose
+/// `Debug` carries the media type and the size only, never the bytes.
+///
+/// The host builds one collector and gives it to the MCP environment of the modules and to the turn
+/// configuration (the scenario `un hôte branche les images d'outils` of `src/session/image.sdd`); within
+/// the crate, the bridge deposits, the turn drains, and the tests build and read.
 #[derive(Debug, Default)]
-#[expect(
-    clippy::pub_with_shorthand,
-    reason = "rustfmt rewrites pub(in crate) into pub(crate), which this lint refuses: both are the crate visibility that unreachable_pub requires"
-)]
-pub(crate) struct TurnImageCollector {
+pub struct TurnImageCollector {
     images: Mutex<Vec<ImageData>>,
 }
 
 impl TurnImageCollector {
     /// Builds an empty collector.
     #[must_use]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the host installs the collector in the rest of the 0.10.0 lot; within the crate, only the tests build it"
-        )
-    )]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self::default()
     }
 

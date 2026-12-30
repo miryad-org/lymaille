@@ -106,15 +106,8 @@ impl McpEnv {
     /// Installs the collector the turn drains: the images a tool call renders are deposited here as the calls
     /// complete (`src/session/image.sdd`, task 0.10.0). Without one, the images a tool renders are dropped and
     /// the value still reaches the script.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the host installs the collector in the rest of the 0.10.0 lot; within the crate, only the tests install it"
-        )
-    )]
     #[must_use]
-    pub(crate) fn with_image_collector(mut self, images: Arc<TurnImageCollector>) -> Self {
+    pub fn with_image_collector(mut self, images: Arc<TurnImageCollector>) -> Self {
         self.images = Some(images);
         self
     }

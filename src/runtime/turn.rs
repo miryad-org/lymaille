@@ -257,15 +257,8 @@ impl TurnConfig {
     /// deposits them there as the calls complete, and the turn drains it after the results of an iteration, stores
     /// them through the image port and accompanies them with a user message (`src/session/image.sdd`, task
     /// 0.10.0). Without one, the images a tool renders are dropped and the value still reaches the model.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the host installs the collector in the rest of the 0.10.0 lot; within the crate, only the tests install it"
-        )
-    )]
     #[must_use]
-    pub(crate) fn with_image_collector(mut self, image_collector: Arc<TurnImageCollector>) -> Self {
+    pub fn with_image_collector(mut self, image_collector: Arc<TurnImageCollector>) -> Self {
         self.image_collector = Some(image_collector);
         self
     }

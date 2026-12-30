@@ -39,7 +39,7 @@ pub use history::{DiscardCause, History, Message, Reasoning, ToolCall, ToolOutco
 pub use id::{RunId, SessionId, TurnId};
 pub use image::{
     IMAGE_MENTION, IMAGE_UNAVAILABLE_MENTION, ImageData, ImageError, ImageMediaType, ImageRef, ImageStore,
-    KEPT_IMAGE_TURNS, MAX_IMAGE_BYTES,
+    KEPT_IMAGE_TURNS, MAX_IMAGE_BYTES, TurnImageCollector,
 };
 pub use label::{Label, LabelAuthor, LabelTarget, Labels, ReviewState, review_state};
 pub use native_tool::NativeTool;
