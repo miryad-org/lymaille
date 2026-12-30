@@ -14,14 +14,19 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 
 - Images rendues par un outil MCP : les blocs `image` d'un résultat atteignent un modèle qui voit,
   dans un message « [images rendues par les outils] » placé après les résultats (8 images au plus par
-  tour, 4 par appel). `McpConnector::call_tool_with_images` (corps par défaut : sans image).
+  tour, 4 par appel). L'hôte donne le même `TurnImageCollector` à `McpEnv::with_image_collector` et à
+  `TurnConfig::with_image_collector` ; sans cela, rien ne change. Un connecteur qui en enveloppe un
+  autre doit transmettre `McpConnector::call_tool_with_images`. La limite de taille d'une réponse MCP
+  (1 Mio par défaut) reste à relever pour recevoir des images de plus de 750 Kio environ.
 - Préfixes d'embedding : `EmbeddingProfile::with_prefixes`, `Embedder::embed_query`,
   `EmbedderModel::for_queries`, pour les modèles qui vectorisent autrement une question et un document.
+  L'index n'appelle son modèle que pour les requêtes : avec des préfixes, le construire par
+  `for_queries` et non par `new`, sans quoi les questions partent avec le préfixe de document.
 - `rhai_prod_inspect` est observable : l'appel émet un événement `Script` avec `inspection = true`.
 
 ### Modifié
 
 - Un skill se lit sans `metadata` ni `annexes`.
-- `ScriptRecord` et `EventKind::Script` portent un champ `inspection` : un hôte qui les construit ou
-  les filtre champ par champ doit l'ajouter.
+- `ScriptRecord` porte un champ `inspection` : un hôte qui compte ou affiche les événements `Script`
+  voit désormais aussi ceux de l'inspection.
 - Avec un préfixe de document, `model_id` change : les vecteurs déjà calculés sont à refaire.

@@ -72,6 +72,10 @@ Tasks:
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #2 0.8.0 tour avec images, requête au fournisseur (rig), compactage, résumé, titre, estimation ; après #1 ; tests d'abord.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
+  [ ] 0.10.0 le collecteur est branchable par un hôte (Scenario « un hôte branche les images d'outils ») : publics
+    `lymaille::TurnImageCollector` (`new`, `Default`), `McpEnv::with_image_collector`, `TurnConfig::with_image_collector` ;
+    les `expect(dead_code)` devenus sans objet retirés ; test d'intégration d'abord. `Can modify` : ./mod.rs, ../lib.rs,
+    ../modules/mcp_module.rs, ../runtime/turn.rs, ../../tests/tool_images.rs.
   [ ] 0.10.0 images des outils : collecte pendant le script, rangement, message d'accompagnement après les résultats (../runtime/turn.sdd) ; après modules/mcp ; tests d'abord.
 
 Scenario: zéro image
@@ -136,3 +140,10 @@ Scenario: textes et cas limites des images d'outils
     au-delà de 8, le message d'accompagnement finit par `(N images ignorées : 8 au maximum par tour)` ;
     une itération annulée jette les images collectées sans les ranger ;
     `run_turn_until` comme `run_turn_with_images` marquent `withheld`
+
+Scenario: un hôte branche les images d'outils
+  Given la seule API publique de la crate : un même `TurnImageCollector` donné à `McpEnv` (rôle monté par `mcp_module`) et
+    à `TurnConfig`, un profil qui voit, un port d'images
+  When le modèle appelle, par le script, un tool dont `call_tool_with_images` rend une image
+  Then la requête suivante porte les octets ; sans port d'images (sous-agent délégué), le résultat porte
+    `(images non visibles par ce modèle)`. Un hôte qui ne donne le collecteur qu'à `McpEnv` ne montre rien.
