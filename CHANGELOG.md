@@ -8,6 +8,19 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 
 ## [Unreleased]
 
+## [0.11.0]
+
+### Modifié
+
+- Rupture : les connecteurs `feeds`, `prometheus` et `loki` viennent de `miryad-connectors` 0.1 et non plus de
+  `vynil-core`, qui passe en 0.11. Les noms de features de `lymaille` et les noms de modules du registre ne changent
+  pas ; en revanche le type `QueryClient` reçu par l'hôte change de crate :
+  `Capabilities::with_prometheus` et `Capabilities::with_loki` prennent un
+  `miryad_connectors::query_client::QueryClient` au lieu du `vynil_core::query_client::QueryClient`. Les features
+  `feeds`, `prometheus`, `loki` et `query_client` de `vynil-core` ne sont plus activées. Un hôte qui appelle
+  `vynil_core::set_client_name` avant toute requête réelle passe par le ré-export
+  `miryad_connectors::set_client_name` (la même fonction, toujours requise).
+
 ## [0.10.0]
 
 ### Ajouté

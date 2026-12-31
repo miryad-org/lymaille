@@ -19,8 +19,18 @@ live: an agent definition carries no module list, and a subagent can only restri
   function of each Memory module) and of skills (`query` argument of the `skill` tool). The host builds and maintains
   the indexes behind the `SemanticSearch` port; the library stores no vector and never reindexes by itself.
 - `ts-rs` (off by default): TypeScript derivation of the definition types. The library writes no TypeScript file.
-- `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki`, `diag` (all off by
-  default): relays of the `vynil-core` features of the same name, compiled into `Capabilities`.
+- `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`, `diag` (all off by default): relays of the
+  `vynil-core` features of the same name, compiled into `Capabilities`.
+- `feeds`, `prometheus`, `loki` (all off by default): relays of the features of the same name of `miryad-connectors`
+  (since 0.11.0), compiled into `Capabilities`.
+
+## Breaking changes in 0.11.0
+
+- The `feeds`, `prometheus` and `loki` connectors come from `miryad-connectors` 0.1 instead of `vynil-core`: the feature
+  names of this crate and the module names in the registry do not change, but the crate behind them does.
+- `Capabilities::with_prometheus` and `Capabilities::with_loki` take a `miryad_connectors::query_client::QueryClient`,
+  built by the host, instead of a `vynil_core::query_client::QueryClient`. The features `feeds`, `prometheus` and `loki`
+  of `vynil-core` are no longer activated by this crate; `vynil-core` is required at 0.11.
 
 ## Breaking changes in 0.7.0
 
