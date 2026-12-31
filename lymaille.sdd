@@ -75,8 +75,9 @@ Forbids:
   /spikes
 
 Tasks:
-  [ ] 0.11.0 connecteurs depuis `miryad-connectors` et `vynil-core` 0.11 (./src/scratchpad/capabilities.sdd) ; version 0.11.0 et CHANGELOG ;
+  [x] 0.11.0 connecteurs depuis `miryad-connectors` et `vynil-core` 0.11 (./src/scratchpad/capabilities.sdd) ; version 0.11.0 et CHANGELOG ;
     tests d'abord.
+    Validé 2026-12-31 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.8.0 images : `tracing` devient dépendance directe (version déjà au graphe, sans feature nouvelle), pour l'avertissement de ./src/session/image.sdd.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #20 Lot 0.4.0-C (prérequis de ./src/scratchpad/capabilities.sdd #1) : features Cargo de `agent-sessions#NFR-6` : `fs`, `shell` (existent), `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki`, chacune relais de la feature de même nom de `vynil-core`, hors de `default` ; commentaire d'en-tête de `[features]` par groupe. Test de non-régression : `cargo tree -e normal` avec les features par défaut est inchangé.

@@ -475,7 +475,8 @@ Scenario: une sauvegarde d'étape qui échoue ne fait pas échouer le tour
 
 
 Tasks:
-  [ ] 0.11.0 `TurnConfig::with_step_save` (voir et suivre la sous-conversation pendant qu'elle tourne) ; tests d'abord.
+  [x] 0.11.0 `TurnConfig::with_step_save` (voir et suivre la sous-conversation pendant qu'elle tourne) ; tests d'abord.
+    Validé 2026-12-31 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.8.0 images : voir ../session/image.sdd #2.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.7.6 débit de décodage (../session/event.sdd, `tokens_per_second_milli`) : les quatre Scenario « TurnStats porte les mesures du tour » et « le débit … », tests d'abord.

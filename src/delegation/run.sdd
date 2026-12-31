@@ -327,7 +327,8 @@ Scenario: la limite d'appels au modèle est nommée
 
 
 Tasks:
-  [ ] 0.11.0 raison d'échec sur la limite d'appels au modèle ; test d'abord.
+  [x] 0.11.0 raison d'échec sur la limite d'appels au modèle ; test d'abord.
+    Validé 2026-12-31 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.8.0 cible : reprise autorisée, erreur et Debug sans cible, tests du nom transmis et des cibles blanches ; tests d'abord.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.8.0 cible d'un run (FR-19) ; tests d'abord.
