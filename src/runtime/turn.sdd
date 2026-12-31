@@ -83,6 +83,10 @@ Must:
   Raisonnement en flux (`agent-sessions/session#FR-21`, `miryad-org/lymaille#48`) : @TurnRunner utilise @InferenceProvider::stream_events. Les fragments `Text` suivent la règle `TextDelta` ci-dessus. Quand @ResolvedProfile::reasoning_events est `Some`, les fragments `Reasoning` sont masqués avec un report indépendant de celui du texte, vidé à la fin de chaque réponse, puis leur cumul par tour est borné par `cap_chars`, réessais compris et sans remise à zéro entre les tentatives ; le texte au-delà de la borne restante est tronqué sans couper de caractère et les fragments suivants sont omis. Sans configuration ou avec `cap_chars` nul, aucun `ReasoningDelta` n'est émis. L'historique persisté et @replayed_reasoning restent inchangés : afficher ne change pas le rejeu. La réponse finale ne rajoute pas un second raisonnement si des fragments `Reasoning` ont déjà été émis.
   Statistiques (`agent-sessions/session#FR-22`, `miryad-org/lymaille#49`) : après `TurnStarted`, @TurnRunner mesure `elapsed_ms` depuis le début du tour, `inference_ms` comme la somme des durées de toutes les tentatives d'inférence du runner principal, réessais compris mais résumeur de compaction exclu, et `tools_ms` comme la somme des durées murales des appels d'outils exécutés par le runner (scripts, tools natifs et MCP imbriqués), sans compter deux fois les durées imbriquées. `TurnStats` est émis une fois immédiatement avant `TurnEnded`, y compris pour `Failed` et `Cancelled`. `ttft_ms` contient une entrée par tentative, mesurée entre le début de l'appel et le premier fragment `Text`, avec `None` si aucun fragment texte n'a été reçu ; les autres champs et formules sont ceux de ../session/event.sdd. Aucun appel serveur supplémentaire n'est fait ; les durées et cumuls utilisent des calculs saturants. Si `drive` rend un `SessionError` après `TurnStarted`, @TurnRunner émet aussi `TurnStats` puis `TurnEnded` avec l'issue `Failed` et une réponse vide, sans enregistrer de signaux ni sauvegarder, puis rend l'erreur ; si le bail est perdu en même temps, cette finalisation `Failed` prime et aucun `TurnLeaseLost` n'est émis (décisions du développeur principal des 2026-12-21).
   Jauge de contexte (`agent-sessions/context-window#FR-12`, `miryad-org/lymaille#49`) : après chaque réponse d'inférence réussie, @TurnRunner émet `ContextUsage` avec `used` égal à @UsageTracker::session_tokens, `max` égal à @ResolvedProfile::context_size et `estimated` égal à @UsageTracker::estimated. Après une compaction réussie, il émet `ContextCompacted { before, after }` avec les tailles avant/après en tokens ; une compaction échouée n'émet pas cet événement.
+  0.11.0, `TurnConfig::with_step_save` (chaîné, absent par défaut : rien ne change) : après chaque itération qui a ajouté les
+    résultats de ses appels d'outils, et si le bail n'est pas perdu, le runner appelle le crochet de `with_before_save` puis
+    `SessionStore::save` sur son état, pour que l'hôte puisse lire la session pendant le tour. L'échec d'une telle sauvegarde
+    est tracé à message fixe (`tracing::warn!`) et n'arrête pas le tour ; la sauvegarde de fin de tour garde ses règles.
 
 Must not:
   Lire l'horloge système ou dormir en dehors de @Clock et de @CancelHandle::sleep ; ouvrir un fichier ou un processus.
@@ -444,7 +448,21 @@ Scenario: l'événement d'un tool natif est borné et masqué
   When la boucle émet l'événement et enregistre le résultat
   Then chaque texte de l'événement (arguments compris) et `outcome.error` sont masqués et bornés par le plafond de rendu de la @Budget
 
+Scenario: la sauvegarde à chaque étape est offerte à l'hôte
+  Given un @TurnConfig à `with_step_save`, un stockage qui enregistre chaque sauvegarde et un fournisseur qui appelle
+    `rhai_pad` deux fois puis répond
+  When le tour s'exécute
+  Then le stockage reçoit trois sauvegardes : après chacune des deux étapes d'outils, puis en fin de tour ; chacune porte les
+    appels d'outils avec leurs résultats ; sans `with_step_save`, une seule
+
+Scenario: une sauvegarde d'étape qui échoue ne fait pas échouer le tour
+  Given le même runner et un stockage qui refuse la première sauvegarde seulement
+  When le tour s'exécute
+  Then le tour est `Valid` et la sauvegarde de fin de tour a lieu
+
+
 Tasks:
+  [ ] 0.11.0 `TurnConfig::with_step_save` (voir et suivre la sous-conversation pendant qu'elle tourne) ; tests d'abord.
   [x] 0.8.0 images : voir ../session/image.sdd #2.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.7.6 débit de décodage (../session/event.sdd, `tokens_per_second_milli`) : les quatre Scenario « TurnStats porte les mesures du tour » et « le débit … », tests d'abord.
