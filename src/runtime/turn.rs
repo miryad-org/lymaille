@@ -4541,37 +4541,43 @@ mod tests {
     // Scenario (turn.sdd, 0.11.0) : pas de sauvegarde d'étape sur un tour annulé ou privé de son bail (annulation)
     #[tokio::test]
     async fn a_cancelled_turn_takes_no_step_save() {
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        // The engine holds the cancellation, and `cancel(); 1` lets the script finish after the signal: the step save
+        // would come right after this iteration that did run its call, and must be omitted.
         let provider = Arc::new(ScriptedProvider::new(vec![
-            Ok(InferenceResponse::new(
-                Message::assistant(
-                    "",
-                    None,
-                    vec![
-                        ToolCall::new("c1", RHAI_PAD_TOOL, json!({"script": "loop { }"})),
-                        ToolCall::new("c2", RHAI_PAD_TOOL, json!({"script": "1"})),
-                    ],
-                ),
-                None,
-            )),
+            run_script("c1", "cancel(); 1"),
             say("never"),
         ]));
         let store = Arc::new(RecordingStore::new());
-        let mut runner = step_save_runner(
-            "t-step-cancelled",
+        let mut runner = TurnRunner::new(
             provider,
+            NeverCompacts,
+            ModelProfile::new("p".to_owned(), "prov".to_owned(), "m".to_owned())
+                .with_context_size(100_000)
+                .resolve(None)
+                .expect("the profile resolves"),
+            segment_context(),
+            Scratchpad::new(engine_with(move |engine| {
+                let _cancel = engine.register_fn("cancel", move || trigger.cancel());
+            })),
             Arc::clone(&store),
-            Arc::new(TestImageStore::default()),
+            new_state("t-step-cancelled"),
+            TurnConfig::new(
+                Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+                Redactor::new(),
+                Arc::new(RecordingSink::new()),
+                CancelHandle::new(),
+                Budget::new(100_000, 100, 1000, 1000),
+            )
+            .with_step_save(),
         );
-        let cancel = CancelHandle::new();
-        let trigger = cancel.clone();
-        let (output, ()) = tokio::join!(runner.run_turn("go", &cancel), async move {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            trigger.cancel();
-        });
+        let output = runner
+            .run_turn("go", &cancel)
+            .await
+            .expect("a cancellation is not an error of the function");
         assert_eq!(
-            output
-                .expect("a cancellation is not an error of the function")
-                .outcome(),
+            output.outcome(),
             Outcome::Cancelled,
             "the cancelled turn ends as a cancellation"
         );
@@ -4579,7 +4585,8 @@ mod tests {
         assert_eq!(
             texts.len(),
             1,
-            "no step save after the signal: only the save of the turn, which keeps its own rules"
+            "no step save after the signal, even though the script reached its end: only the save of the turn, \
+             which keeps its own rules, got {texts:?}"
         );
     }
 
@@ -4589,17 +4596,9 @@ mod tests {
         let gate = Arc::new(TestGate::new(shared_state()));
         let signal = gate.signal();
         let lock: Arc<dyn TurnLock> = gate;
-        let provider = Arc::new(ScriptedProvider::new(vec![Ok(InferenceResponse::new(
-            Message::assistant(
-                "",
-                None,
-                vec![
-                    ToolCall::new("c1", RHAI_PAD_TOOL, json!({"script": "lose(); loop { }"})),
-                    ToolCall::new("c2", RHAI_PAD_TOOL, json!({"script": "1"})),
-                ],
-            ),
-            None,
-        ))]));
+        // `lose(); 1` lets the script finish after the signal: the step save would come right after this iteration
+        // that did run its call, and must be omitted.
+        let provider = Arc::new(ScriptedProvider::new(vec![run_script("c1", "lose(); 1")]));
         let losing = signal;
         let store = Arc::new(RecordingStore::new());
         let mut runner = TurnRunner::new(

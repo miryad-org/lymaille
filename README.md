@@ -39,7 +39,9 @@ context's list.
   lost, the runner calls the `TurnRunner::with_before_save` hook and then saves a copy of its state where the images
   of the running turn are marked withheld, so that the host can read the session during the turn. The state the
   runner keeps is not marked: the save at the end of the turn decides the definitive mark. A step save that fails is
-  logged with a fixed message and never fails the turn; without `with_step_save`, nothing changes.
+  logged with a fixed message and never fails the turn; without `with_step_save`, nothing changes. A cancelled turn, or
+  one that lost its lease, takes no step save: the signal is read again right after the tool results, even when the
+  script that raised it still reached its end.
 
 ## Breaking changes in 0.7.0
 

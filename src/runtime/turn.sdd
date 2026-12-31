@@ -464,7 +464,7 @@ Scenario: une sauvegarde d'étape ne laisse pas repartir les images d'un tour sa
   Then l'image y est marquée retenue ; et après un tour `Valid`, la sauvegarde de fin de tour ne la marque pas
 
 Scenario: pas de sauvegarde d'étape sur un tour annulé ou privé de son bail
-  Given un runner à `with_step_save` dont le tour est annulé, ou dont le bail est perdu, pendant un appel d'outil
+  Given un runner à `with_step_save` dont le tour est annulé, ou dont le bail est perdu, pendant un appel d'outil qui se termine
   When le tour se termine
   Then aucune sauvegarde d'étape n'a lieu après le signal
 

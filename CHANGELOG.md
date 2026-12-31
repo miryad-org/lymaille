@@ -18,7 +18,8 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
   pendant le tour. L'état gardé par le runner n'est pas marqué : la sauvegarde de fin de tour décide de la marque
   définitive (`src/session/image.sdd`). Une sauvegarde d'étape qui échoue est tracée à
   message fixe et ne fait pas échouer le tour ; sans `with_step_save`, rien ne change : l'état n'est sauvegardé
-  qu'en fin de tour.
+  qu'en fin de tour. Un tour annulé, ou privé de son bail, ne reçoit aucune sauvegarde d'étape : le signal est relu
+  juste après les résultats des appels d'outils, même quand le script qui l'a émis s'achève quand même.
 - `TurnOutput::reached_model_call_limit` : vrai si et seulement si l'issue est `Failed` et que la réponse est le
   message fixe de la limite d'appels au modèle ; un hôte qui délègue distingue ainsi un sous-agent qui boucle d'un
   autre échec sans relire le texte de la réponse.
