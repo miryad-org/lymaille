@@ -170,6 +170,8 @@ pub struct SessionState {
     tokens: TokenCounters,
     labels: Labels,
     signals: BTreeMap<TurnId, RunSignals>,
+    #[serde(skip_serializing_if = "is_false")]
+    external: bool,
 }
 
 /// Wire form read by [`SessionState::from_json`], after the format version has been checked. Optional fields take their
@@ -215,6 +217,8 @@ struct StateRecord {
     labels: Labels,
     #[serde(default)]
     signals: BTreeMap<TurnId, RunSignals>,
+    #[serde(default)]
+    external: bool,
 }
 
 /// Format header read first by [`SessionState::from_json`]: the format version alone, every other field ignored.
@@ -248,6 +252,7 @@ impl StateRecord {
             tokens: self.tokens,
             labels: self.labels,
             signals: self.signals,
+            external: self.external,
         }
     }
 }
@@ -255,6 +260,16 @@ impl StateRecord {
 /// Creation date given to a state whose document does not carry one: the Unix epoch.
 const fn default_created_at() -> Timestamp {
     Timestamp::from_millis(0)
+}
+
+/// Tells whether the flag is `false`, for serde's `skip_serializing_if`: the external mark is omitted from the JSON when
+/// it is not set, so a state written before the field existed keeps the same text.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde's skip_serializing_if hands the field over by reference, and cannot take it by value"
+)]
+const fn is_false(flag: &bool) -> bool {
+    !*flag
 }
 
 /// Converts a JSON reading error into a serialization error. Only the position is kept, never the offending text, so that
@@ -300,6 +315,7 @@ impl SessionState {
             tokens: TokenCounters::default(),
             labels: Labels::new(),
             signals: BTreeMap::new(),
+            external: false,
         }
     }
 
@@ -577,6 +593,20 @@ impl SessionState {
     /// registry: it sets the handles before a save and reads them back after a restore.
     pub fn set_run_handles(&mut self, run_handles: Vec<serde_json::Value>) {
         self.run_handles = run_handles;
+    }
+
+    /// Marks the state as an external session: the host drives the conversation itself and records the transcript into
+    /// the state (`vanyline` `app/acp#FR-8`). The mark is written with the state and read back; nothing else sets or
+    /// removes it.
+    pub const fn mark_external(&mut self) {
+        self.external = true;
+    }
+
+    /// Tells whether the session is external: marked by [`SessionState::mark_external`]. False by default, and false when
+    /// the state is read from a document written before the mark existed.
+    #[must_use]
+    pub const fn is_external(&self) -> bool {
+        self.external
     }
 
     /// Appends a message to the history, stamped with the `at` instant of its addition
@@ -1873,6 +1903,39 @@ mod tests {
         assert!(
             outcome.is_none(),
             "a successful record must not carry an outcome, got {outcome:?}"
+        );
+    }
+
+    // Scenario: la marque externe survit à la relecture
+    #[test]
+    fn external_mark_survives_reading() {
+        let mut marked = minimal();
+        marked.mark_external();
+        let text = marked.to_json().expect("the marked state must serialize");
+        let restored = SessionState::from_json(&text).expect("the text written by to_json must load");
+        assert!(
+            restored.is_external(),
+            "a state marked by mark_external must read back as external"
+        );
+        assert!(
+            marked.is_external(),
+            "marking must keep the mark on the marked state"
+        );
+
+        let unmarked_text = minimal().to_json().expect("the unmarked state must serialize");
+        assert!(
+            !unmarked_text.contains("external"),
+            "a state written without the mark must be serialized without it, got {unmarked_text}"
+        );
+        let restored_unmarked =
+            SessionState::from_json(&unmarked_text).expect("the text written by to_json must load");
+        assert!(
+            !restored_unmarked.is_external(),
+            "a state serialized without the mark must read back as not external"
+        );
+        assert!(
+            !minimal().is_external(),
+            "a fresh state must not carry the external mark by default"
         );
     }
 

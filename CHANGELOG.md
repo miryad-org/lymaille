@@ -36,6 +36,10 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
   n'est sans résultat ; chaque entrée porte l'instant de son enregistrement et survit à la sauvegarde. La librairie
   ne masque rien : l'hôte fournit un texte déjà masqué ; un résultat en erreur porte son texte d'échec dans son
   `outcome` (`src/session/state.sdd`).
+- Marque externe : `SessionState::mark_external` et `SessionState::is_external` (`src/session/state.sdd`). La marque
+  dit que l'hôte conduit lui-même la conversation et enregistre la transcription dans l'état. C'est un champ propre,
+  sérialisé avec l'état, faux par défaut et absent d'un état antérieur (toujours relu) ; rien d'autre ne la pose ni ne
+  la retire.
 
 ### Modifié
 
