@@ -1999,9 +1999,7 @@ dependencies = [
 
 [[package]]
 name = "miryad-connectors"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "935d47a23e79adb6e059cbe19fe1fa3fdc4a9c327da61b115fd86b3df91873f6"
+version = "0.1.1"
 dependencies = [
  "chrono",
  "feed-rs",
