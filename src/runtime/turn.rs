@@ -42,7 +42,7 @@ const ESTIMATE_MARGIN_PERCENT: u64 = 10;
 const SENT_IMAGE_CHARS: u64 = 4_000;
 
 /// Response of a turn that reached its maximum number of model iterations.
-const MAX_STEPS_MESSAGE: &str = "The turn was stopped: the maximum number of model calls was reached.";
+pub const MAX_STEPS_MESSAGE: &str = "The turn was stopped: the maximum number of model calls was reached.";
 
 /// Final message of a turn whose response the output limit cut before any text or tool call.
 const CUT_MESSAGE: &str = "the response was cut by the output limit before any text or tool call";
@@ -1912,8 +1912,8 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         if let Some(hook) = &self.before_save {
             hook(&mut self.state);
         }
-        if let Err(error) = self.store.save(&self.state).await {
-            tracing::warn!("a step save of the turn failed: {error}");
+        if self.store.save(&self.state).await.is_err() {
+            tracing::warn!("a step save of the turn failed");
         }
     }
 

@@ -18,6 +18,7 @@ use super::sources::EventHub;
 use crate::agents::InferenceProvider;
 use crate::clock::Clock;
 use crate::context::CompactionStrategy;
+use crate::runtime::MAX_STEPS_MESSAGE;
 use crate::runtime::TurnRunner;
 use crate::session::{CancelHandle, Event, EventKind, EventSink, Outcome, RunId, SessionId, SessionStore};
 
@@ -47,11 +48,6 @@ const TURN_FAILED_REASON: &str = "a turn of the sub-agent failed";
 
 /// Reason of a batch run whose turn ran out of its limit of model calls.
 const MODEL_CALL_LIMIT_REASON: &str = "the sub-agent reached its limit of model calls";
-
-/// Fixed response of a turn that reached its limit of model calls, as the turn loop of `crate::runtime` writes it
-/// (`src/runtime/turn.sdd`, « nombre maximal d'itérations »). It carries no session data, so it is never masked, and it
-/// is compared as it is written here: the test `the_model_call_limit_is_named` fails if the two texts drift apart.
-const MAX_STEPS_MESSAGE: &str = "The turn was stopped: the maximum number of model calls was reached.";
 
 /// Reason of a batch run that reached its turn limit without an accepted result.
 const NO_RESULT_IN_TURNS_REASON: &str = "no result was accepted within the turn limit";

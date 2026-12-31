@@ -5,6 +5,7 @@
 mod definition;
 mod restore;
 mod turn;
+pub use turn::MAX_STEPS_MESSAGE;
 
 pub use definition::rhai_pad_definition;
 pub use restore::{RestoredSession, restore_session};
