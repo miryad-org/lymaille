@@ -23,6 +23,12 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 - `TurnOutput::reached_model_call_limit` : vrai si et seulement si l'issue est `Failed` et que la réponse est le
   message fixe de la limite d'appels au modèle ; un hôte qui délègue distingue ainsi un sous-agent qui boucle d'un
   autre échec sans relire le texte de la réponse.
+- `TurnRunner::run_pad` et `TurnRunner::pad_definition` : le scratchpad s'exécute hors tour, pour un agent externe
+  (vanyline `app/acp#FR-6`). `run_pad(script, cancel)` exécute un script comme un appel `rhai_pad` du modèle
+  (même présentation, mêmes bornes, même masquage, mêmes événements de script, pad conservé), sous la porte de
+  tour, sans aucun appel au modèle ni message ajouté à l'historique, puis sauvegarde l'état (crochet
+  `with_before_save` compris) ; il rend le texte que le modèle aurait reçu et dit si le script a échoué.
+  `pad_definition()` rend le nom, la description et le schéma de l'outil tels que le modèle les reçoit.
 
 ### Modifié
 

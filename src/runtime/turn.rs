@@ -12,6 +12,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 
+use super::rhai_pad_definition;
 use crate::agents::{
     ErrorClass, FinishReason, InferenceError, InferenceFragment, InferenceProvider, InferenceRequest,
     InferenceResponse, ReasoningEventsConfig, ReportedUsage, ResolvedProfile,
@@ -1248,6 +1249,59 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     /// carries the bytes of an image. Nothing is stored, no event is emitted, and the session is left untouched.
     pub fn check_images(&self, images: &[ImageData]) -> SessionResult<()> {
         ImageData::check_submission(self.profile.vision(), self.config.image_store.is_some(), images)
+    }
+
+    /// Runs a script outside of a turn, exactly like a `rhai_pad` call of the model: the same presentation, the same
+    /// bounds, the same masking and the same `Script` event, and the pad is kept. It runs under the turn gate, without
+    /// any call to the model and without adding any message to the history, then it saves the state (the hook of
+    /// [`Self::with_before_save`] included). It gives back the text the model would have received and tells whether the
+    /// script failed (`src/runtime/turn.sdd`, 0.11.0, an external agent like the ACP of vanyline).
+    ///
+    /// The script sees the cancellation handle `cancel` merged with the root handle of the configuration and with the
+    /// lease-loss signal of the permit, as the scripts of a turn see theirs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SessionError::TurnActive`] when a turn is already active for the session, and
+    /// [`crate::SessionError::TurnLock`] when the turn gate of the host fails for a reason of its own: nothing is
+    /// modified in both cases. [`crate::SessionError::Store`] when the save after the script fails.
+    pub async fn run_pad(&mut self, script: &str, cancel: &CancelHandle) -> SessionResult<(String, bool)> {
+        let permit = self.config.turn_lock.try_begin(self.state.id().clone()).await?;
+        let lost = permit.lost();
+        // A run without a turn: the script path only needs the merged cancellation and the counter of Rhai errors,
+        // which tells whether the script failed.
+        let mut run = TurnRun {
+            turn: TurnId::new(1),
+            cancel: TurnCancel::new(cancel, &self.config.cancel, &lost),
+            started: self.config.clock.now(),
+            overrun_sent: false,
+            steps: 0,
+            calls: 0,
+            rhai_errors: 0,
+            empty_retry: false,
+            reasoning_emitted: 0,
+            stats: Stats::default(),
+            backoff: Backoff::new(),
+            submitted_images: Vec::new(),
+            tool_images_pending: Vec::new(),
+            tool_images_ignored: 0,
+        };
+        let output = self.run_script(&mut run, script).await;
+        let failed = run.rhai_errors > 0;
+        drop(run);
+        if let Some(hook) = &self.before_save {
+            hook(&mut self.state);
+        }
+        self.store.save(&self.state).await?;
+        drop(permit);
+        Ok((output.text, failed))
+    }
+
+    /// The definition of the `rhai_pad` tool, as the model receives it: name, description and schema
+    /// (`src/runtime/turn.sdd`, 0.11.0). The value is constant: two calls give the same value.
+    #[must_use]
+    pub fn pad_definition() -> Value {
+        rhai_pad_definition()
     }
 
     /// The `TurnStats` event of the turn, measured from its start to now (`agent-sessions/session#FR-22`).
@@ -8934,5 +8988,121 @@ mod tests {
             "the error path does not read the lease signal"
         );
         assert!(runner.state().signals().is_empty(), "no signal is recorded");
+    }
+
+    // Scenario: le pad s'exécute sans modèle
+    #[tokio::test]
+    async fn the_pad_runs_without_the_model() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("s3cr3t-value")
+            .expect("a secret can be declared");
+        // The provider counts its requests: its script is empty, so any call would be a permanent error and would
+        // show up in `requests`.
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut runner, parts) = assemble(
+            Arc::clone(&provider),
+            Options {
+                redactor,
+                ..Options::named("t-pad-outside")
+            },
+        );
+        let before = roles(&runner);
+        let (first, first_failed) = runner
+            .run_pad("let x = 2; x + 1", &CancelHandle::new())
+            .await
+            .expect("the pad runs");
+        assert!(!first_failed, "the script did not fail: {first}");
+        assert!(
+            first.contains('3'),
+            "the text carries the value the model would receive: {first}"
+        );
+        let (second, second_failed) = runner
+            .run_pad("x", &CancelHandle::new())
+            .await
+            .expect("the pad runs");
+        assert!(!second_failed, "the second script did not fail: {second}");
+        assert!(
+            second.contains('2'),
+            "the pad keeps the variable between the two calls: {second}"
+        );
+        assert!(
+            provider.requests().is_empty(),
+            "no request was made to the provider"
+        );
+        assert_eq!(roles(&runner), before, "the history is unchanged");
+        let (secret, secret_failed) = runner
+            .run_pad(r#"print("s3cr3t-value"); 1"#, &CancelHandle::new())
+            .await
+            .expect("the pad runs");
+        assert!(!secret_failed, "the script did not fail: {secret}");
+        assert!(
+            !secret.contains("s3cr3t-value"),
+            "the secret never reaches the text: {secret}"
+        );
+        assert!(
+            secret.contains("*redacted secret*"),
+            "the text is masked as the model would receive it: {secret}"
+        );
+        assert_eq!(
+            script_records(&parts).len(),
+            3,
+            "one Script event per run outside a turn"
+        );
+        let saved = saved_state(&parts, "t-pad-outside").await;
+        assert_eq!(
+            saved.variables().get("x"),
+            Some(&TaggedValue::Int(2)),
+            "the saved state carries the variable"
+        );
+    }
+
+    // Scenario: le pad hors tour respecte la porte de tour
+    #[tokio::test]
+    async fn the_pad_outside_a_turn_respects_the_turn_gate() {
+        let called = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let gated = Gated {
+            called: Arc::clone(&called),
+            release: Arc::clone(&release),
+        };
+        let (mut first, _first_parts) = assemble(gated, Options::named("t-pad-gate"));
+        let task = tokio::spawn(async move {
+            let output = first.run_turn("first", &CancelHandle::new()).await;
+            (first, output)
+        });
+        called.notified().await;
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut second, second_parts) = assemble(Arc::clone(&provider), Options::named("t-pad-gate"));
+        let refused = second.run_pad("1", &CancelHandle::new()).await;
+        assert!(
+            matches!(refused, Err(SessionError::TurnActive(_))),
+            "the pad is refused while a turn is active, got {refused:?}"
+        );
+        assert!(
+            second.state().history().messages().is_empty(),
+            "the refused pad changed the history"
+        );
+        assert!(
+            second.state().variables().is_empty(),
+            "the refused pad ran no script"
+        );
+        assert!(
+            kinds(&second_parts).is_empty(),
+            "the refused pad emitted no event"
+        );
+        assert!(provider.requests().is_empty(), "the refused pad made no request");
+        release.notify_one();
+        let (_finished, output) = task.await.expect("the first turn task");
+        assert_eq!(
+            output.expect("the first turn").outcome(),
+            Outcome::Valid,
+            "the first turn completes"
+        );
+        let after = second.run_pad("1", &CancelHandle::new()).await;
+        assert!(
+            after.is_ok(),
+            "the pad runs once the turn released the gate, got {after:?}"
+        );
     }
 }
