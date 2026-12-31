@@ -57,6 +57,10 @@ Must:
     @SessionState::set_timers (`miryad-org/lymaille#31`). L'hôte y écrit les valeurs rendues par `@TimerSource::timers` (../delegation/sources.sdd) avant la
     sauvegarde et les relit après la restauration pour les rendre à `@TimerSource::restore` : c'est le maillon de persistance de `agent-sessions/delegation#FR-12`.
     Absente à la lecture, la liste se relit vide sans changer la version de format (`agent-sessions/session#FR-10`, précédent des trois autres listes). Le Debug manuel porte le nombre de minuteurs.
+  0.11.0, transcription externe (vanyline `app/acp#FR-8`) : un hôte qui ne fait pas conduire la conversation par la librairie ajoute
+    des entrées à un état : `record_user(content, at)`, `record_assistant(content, at)` et
+    `record_tool_call(call_id, name, arguments, result, is_error, at)` (l'appel et son résultat ajoutés ensemble : l'historique
+    garde l'invariant qu'aucun appel n'est sans résultat). La librairie ne masque rien ici : l'hôte fournit un texte déjà masqué.
 
 Must not:
   Écrire ou lire quoi que ce soit : le texte est rendu ou reçu, le stockage est l'affaire de @SessionStore.
@@ -82,7 +86,14 @@ Scenario: cible d'inspection d'un serveur MCP
   When on lui pose `InspectionTargetRef::McpServer { server: "grafana" }` puis qu'on l'écrit et le relit en JSON
   Then la cible est rendue à l'identique, sous la clé `mcpserver`
 
+Scenario: enregistrer une transcription externe
+  Given un état neuf
+  When `record_user`, `record_tool_call` puis `record_assistant`
+  Then l'historique porte dans l'ordre le message utilisateur, l'appel et son résultat, la réponse, chacun daté ; l'état
+    sérialisé puis relu est identique
+
 Tasks:
+  [ ] 0.11.0 entrées de transcription externe ; tests d'abord.
   [x] 0.9.0 variante `InspectionTargetRef::McpServer { server: String }` ; test d'abord.
   [x] #1 Tests puis implémentation.
   [x] #4 Décidé : aucun mutateur public sur @SessionState. La boucle de tour aura des mutateurs `pub(crate)` ; un hôte construit un état par @SessionState::new puis le confie à la librairie.

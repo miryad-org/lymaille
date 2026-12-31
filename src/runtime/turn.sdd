@@ -89,6 +89,11 @@ Must:
     retenues (../session/image.sdd : un tour qui ne finit pas `Valid`, ou qui ne sauvegarde pas sa fin, ne les renvoie jamais ;
     la sauvegarde de fin de tour décide de la marque définitive), pour que l'hôte puisse lire la session pendant le tour. L'échec d'une telle sauvegarde
     est tracé à message fixe (`tracing::warn!`) et n'arrête pas le tour ; la sauvegarde de fin de tour garde ses règles.
+  0.11.0, `rhai_pad` hors tour (agent externe, vanyline `app/acp#FR-6`) : `TurnRunner::run_pad(script, cancel)` exécute un script
+    comme un appel `rhai_pad` du modèle (même présentation, mêmes bornes, même masquage, mêmes événements de script, pad conservé),
+    sous la porte de tour, **sans aucun appel au modèle** ni message ajouté à l'historique, puis sauvegarde l'état (crochet
+    `with_before_save` compris). Il rend le texte que le modèle aurait reçu et dit si le script a échoué.
+    `TurnRunner::pad_definition()` rend le nom, la description et le schéma de l'outil tels que le modèle les reçoit.
 
 Must not:
   Lire l'horloge système ou dormir en dehors de @Clock et de @CancelHandle::sleep ; ouvrir un fichier ou un processus.
@@ -473,8 +478,19 @@ Scenario: une sauvegarde d'étape qui échoue ne fait pas échouer le tour
   When le tour s'exécute
   Then le tour est `Valid` et la sauvegarde de fin de tour a lieu
 
+Scenario: le pad s'exécute sans modèle
+  Given un runner dont le fournisseur compte ses requêtes
+  When `run_pad("let x = 2; x + 1")` puis `run_pad("x")`
+  Then les textes portent `3` puis `2`, aucune requête n'est faite au fournisseur, l'historique est inchangé, l'état sauvegardé
+    porte la variable, et un script qui nomme un secret connu rend un texte masqué
+
+Scenario: le pad hors tour respecte la porte de tour
+  Given un tour actif
+  When `run_pad` est appelé sur la même session
+  Then il rend `SessionError::TurnActive` et rien ne change
 
 Tasks:
+  [ ] 0.11.0 `run_pad` et `pad_definition` ; tests d'abord.
   [x] 0.11.0 `TurnConfig::with_step_save` (voir et suivre la sous-conversation pendant qu'elle tourne) ; tests d'abord.
     Validé 2026-12-31 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.8.0 images : voir ../session/image.sdd #2.
