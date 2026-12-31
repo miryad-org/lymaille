@@ -18,7 +18,6 @@ use super::sources::EventHub;
 use crate::agents::InferenceProvider;
 use crate::clock::Clock;
 use crate::context::CompactionStrategy;
-use crate::runtime::MAX_STEPS_MESSAGE;
 use crate::runtime::TurnRunner;
 use crate::session::{CancelHandle, Event, EventKind, EventSink, Outcome, RunId, SessionId, SessionStore};
 
@@ -1031,8 +1030,7 @@ where
             Ok(output) => {
                 // A turn that ran out of its limit of model calls says so in its fixed response; any other failure of
                 // the turn keeps the plain reason.
-                let reason = if output.outcome() == Outcome::Failed && output.response() == MAX_STEPS_MESSAGE
-                {
+                let reason = if output.reached_model_call_limit() {
                     MODEL_CALL_LIMIT_REASON
                 } else {
                     TURN_FAILED_REASON

@@ -42,7 +42,7 @@ const ESTIMATE_MARGIN_PERCENT: u64 = 10;
 const SENT_IMAGE_CHARS: u64 = 4_000;
 
 /// Response of a turn that reached its maximum number of model iterations.
-pub const MAX_STEPS_MESSAGE: &str = "The turn was stopped: the maximum number of model calls was reached.";
+const MAX_STEPS_MESSAGE: &str = "The turn was stopped: the maximum number of model calls was reached.";
 
 /// Final message of a turn whose response the output limit cut before any text or tool call.
 const CUT_MESSAGE: &str = "the response was cut by the output limit before any text or tool call";
@@ -299,6 +299,12 @@ impl TurnOutput {
     #[must_use]
     pub fn response(&self) -> &str {
         &self.response
+    }
+
+    /// Tells whether the turn failed because it reached its maximum number of model calls.
+    #[must_use]
+    pub fn reached_model_call_limit(&self) -> bool {
+        self.outcome == Outcome::Failed && self.response == MAX_STEPS_MESSAGE
     }
 
     /// Returns the number of model calls made during the turn.
