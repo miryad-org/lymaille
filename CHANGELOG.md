@@ -20,6 +20,9 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
   `feeds`, `prometheus`, `loki` et `query_client` de `vynil-core` ne sont plus activées. Un hôte qui appelle
   `vynil_core::set_client_name` avant toute requête réelle passe par le ré-export
   `miryad_connectors::set_client_name` (la même fonction, toujours requise).
+- Un run batch dont un tour s'arrête parce que sa limite d'appels au modèle est atteinte se conclut `Failed` avec la
+  raison « the sub-agent reached its limit of model calls » ; un autre échec de tour garde « a turn of the sub-agent
+  failed ».
 
 ## [0.10.0]
 
