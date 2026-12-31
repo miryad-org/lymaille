@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{
     FormatVersion, History, ImageRef, Labels, Message, Redactor, RunSignals, Segment, SessionError,
-    SessionId, SessionResult, TaggedValue, TurnId, title,
+    SessionId, SessionResult, TaggedValue, ToolCall, ToolOutcome, TurnId, title,
 };
 use crate::clock::{Clock, Timestamp};
 
@@ -585,6 +585,60 @@ impl SessionState {
         self.history.push(message, at);
     }
 
+    /// Records a user message of an external transcription (`vanyline` `app/acp#FR-8`): a host that does not drive the
+    /// conversation through the library adds entries to the state itself. The content is kept as given; the library
+    /// masks nothing here, the host supplies an already-masked text.
+    pub fn record_user<C: Into<String>>(&mut self, content: C, at: Timestamp) {
+        self.history.push(Message::user(content), at);
+    }
+
+    /// Records an assistant message of an external transcription, without reasoning and without tool calls. The
+    /// content is kept as given; the library masks nothing here, the host supplies an already-masked text.
+    pub fn record_assistant<C: Into<String>>(&mut self, content: C, at: Timestamp) {
+        self.history
+            .push(Message::assistant(content, None, Vec::new()), at);
+    }
+
+    /// Records a tool call of an external transcription together with its result: the call is appended as an assistant
+    /// message carrying the single call, then the result, both stamped with the `at` instant of the record. The history
+    /// keeps the invariant that no call is left without its result.
+    ///
+    /// The content is kept as given; the library masks nothing here, the host supplies an already-masked text. When
+    /// `is_error` holds, the result carries the failure text in its outcome, the only carrier of a failure in the
+    /// history; the wall duration is unknown for a transcription and recorded as `0`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "six arguments, the signature of src/session/state.sdd (Must of the 0.11.0 external transcription): the call identifier, the tool name, the arguments, the result, the error flag and the instant; a struct would add a public type the spec does not name"
+    )]
+    pub fn record_tool_call<I: Into<String>, N: Into<String>, R: Into<String>>(
+        &mut self,
+        call_id: I,
+        name: N,
+        arguments: serde_json::Value,
+        result: R,
+        is_error: bool,
+        at: Timestamp,
+    ) {
+        let call_id: String = call_id.into();
+        let name: String = name.into();
+        let result: String = result.into();
+        self.history.push(
+            Message::assistant(
+                "",
+                None,
+                vec![ToolCall::new(call_id.clone(), name.clone(), arguments)],
+            ),
+            at,
+        );
+        let message = Message::tool_result(call_id, name, result.clone(), None);
+        let message = if is_error {
+            message.with_outcome(ToolOutcome::new(0, Some(result)))
+        } else {
+            message
+        };
+        self.history.push(message, at);
+    }
+
     /// Appends a user message received during a turn, stamped with the `at` instant of its addition, refused while a
     /// tool call waits for its result.
     ///
@@ -674,7 +728,8 @@ mod tests {
     use crate::clock::{ManualClock, Timestamp};
     use crate::session::{
         BoundaryKind, FormatVersion, LabelAuthor, LabelTarget, Message, ModelSnapshot, Outcome, ReplayMode,
-        RunSignals, Segment, SegmentContext, SessionError, SessionId, TaggedValue, ToolCall, TurnId,
+        RunSignals, Segment, SegmentContext, SessionError, SessionId, TaggedValue, ToolCall, ToolOutcome,
+        TurnId,
     };
 
     fn session_id(text: &str) -> SessionId {
@@ -1684,6 +1739,140 @@ mod tests {
             document.get("format"),
             Some(&expected),
             "the written format version must be the current one"
+        );
+    }
+
+    // Scenario: enregistrer une transcription externe (state.sdd, 0.11.0, vanyline `app/acp#FR-8`)
+    #[test]
+    fn external_transcription_records_are_kept_in_order() {
+        let mut state = minimal();
+        state.record_user("what is in the notes?", Timestamp::from_millis(10));
+        state.record_tool_call(
+            "call-1",
+            "read_file",
+            json!({"path": "notes.md"}),
+            "# Notes\nbuy milk",
+            false,
+            Timestamp::from_millis(20),
+        );
+        state.record_assistant("the notes say: buy milk", Timestamp::from_millis(30));
+
+        let messages = state.history().messages();
+        let [user, call, result, answer] = messages else {
+            panic!(
+                "the history must hold the user message, the call with its result, and the answer, in order"
+            );
+        };
+        assert!(
+            matches!(user, Message::User { content, at, .. }
+                if content == "what is in the notes?" && *at == Some(Timestamp::from_millis(10))),
+            "the user message must come first, dated with the instant it was recorded at"
+        );
+        let Message::Assistant { tool_calls, at, .. } = call else {
+            panic!("the tool call must be carried by an assistant message");
+        };
+        assert_eq!(
+            tool_calls
+                .iter()
+                .map(|entry| (entry.id(), entry.name()))
+                .collect::<Vec<_>>(),
+            vec![("call-1", "read_file")],
+            "the call must be recorded with its identifier and its tool name"
+        );
+        assert_eq!(
+            *at,
+            Some(Timestamp::from_millis(20)),
+            "the call must be dated with the instant it was recorded at"
+        );
+        let Message::ToolResult {
+            call_id,
+            content,
+            at: result_at,
+            ..
+        } = result
+        else {
+            panic!("the result of the call must follow the call");
+        };
+        assert_eq!(
+            (call_id.as_str(), content.as_str()),
+            ("call-1", "# Notes\nbuy milk"),
+            "the result must answer the call with the text the host recorded"
+        );
+        assert_eq!(
+            *result_at,
+            Some(Timestamp::from_millis(20)),
+            "the result must be dated with the instant it was recorded at"
+        );
+        assert!(
+            matches!(answer, Message::Assistant { content: answer_content, at: answer_at, .. }
+                if answer_content == "the notes say: buy milk" && *answer_at == Some(Timestamp::from_millis(30))),
+            "the answer must come last, dated with the instant it was recorded at"
+        );
+        assert!(
+            state.history().pending_tool_calls().is_empty(),
+            "the call and its result are added together: no call may be left pending"
+        );
+
+        let restored = round_trip(&state);
+        assert_eq!(
+            restored, state,
+            "the state recorded through an external transcription must be identical after a round trip"
+        );
+    }
+
+    // record_tool_call avec `is_error` : le résultat porte le texte d'échec dans son issue, seul porteur de l'historique.
+    #[test]
+    fn an_error_record_of_an_external_call_carries_its_failure_text() {
+        let mut state = minimal();
+        state.record_tool_call(
+            "call-1",
+            "read_file",
+            json!({"path": "notes.md"}),
+            "the file is missing",
+            true,
+            Timestamp::from_millis(5),
+        );
+        let messages = state.history().messages();
+        let [call, result] = messages else {
+            panic!("the history must hold the call and its result");
+        };
+        assert!(
+            matches!(call, Message::Assistant { tool_calls, .. }
+                if tool_calls.iter().map(ToolCall::id).eq(["call-1"])),
+            "the call must be recorded before its result"
+        );
+        let Message::ToolResult { outcome, .. } = result else {
+            panic!("the second message must be the tool result");
+        };
+        assert_eq!(
+            outcome.as_ref().and_then(ToolOutcome::error),
+            Some("the file is missing"),
+            "an errored record must carry the failure text in the outcome of the result"
+        );
+        assert!(
+            state.history().pending_tool_calls().is_empty(),
+            "the call and its result are added together: no call may be left pending"
+        );
+    }
+
+    // record_tool_call sans erreur : aucune issue n'est écrite.
+    #[test]
+    fn a_successful_record_of_an_external_call_carries_no_outcome() {
+        let mut state = minimal();
+        state.record_tool_call(
+            "call-1",
+            "read_file",
+            json!({}),
+            "5",
+            false,
+            Timestamp::from_millis(5),
+        );
+        let Some(Message::ToolResult { outcome, .. }) = state.history().messages().last() else {
+            panic!("the last message must be the tool result");
+        };
+        assert!(
+            outcome.is_none(),
+            "a successful record must not carry an outcome, got {outcome:?}"
         );
     }
 

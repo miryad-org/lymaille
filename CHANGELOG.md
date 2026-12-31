@@ -29,6 +29,13 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
   tour, sans aucun appel au modèle ni message ajouté à l'historique, puis sauvegarde l'état (crochet
   `with_before_save` compris) ; il rend le texte que le modèle aurait reçu et dit si le script a échoué.
   `pad_definition()` rend le nom, la description et le schéma de l'outil tels que le modèle les reçoit.
+- Transcription externe : `SessionState::record_user`, `SessionState::record_assistant` et
+  `SessionState::record_tool_call` (vanyline `app/acp#FR-8`). Un hôte qui ne fait pas conduire la conversation par
+  la librairie ajoute lui-même les entrées à un état : l'appel et son résultat sont ajoutés ensemble par
+  `record_tool_call(call_id, name, arguments, result, is_error, at)`, l'historique garde l'invariant qu'aucun appel
+  n'est sans résultat ; chaque entrée porte l'instant de son enregistrement et survit à la sauvegarde. La librairie
+  ne masque rien : l'hôte fournit un texte déjà masqué ; un résultat en erreur porte son texte d'échec dans son
+  `outcome` (`src/session/state.sdd`).
 
 ### Modifié
 
