@@ -58,8 +58,8 @@ Must:
     Les noms de features de `lymaille` et les noms des modules dans le registre ne changent pas ; le type `QueryClient` reçu par
     l'hôte change de crate (rupture, d'où la version mineure).
 
-  Relayer chaque feature de `vynil-core` que le moteur offre aux toolsets (`fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`,
-    `feeds`, `prometheus`, `loki` et `diag`) par une feature de même nom, toutes hors de `default` (`agent-sessions#NFR-6`) : `default` ne change pas
+  Relayer chaque feature de `vynil-core` que le moteur offre aux toolsets (`fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`
+    et `diag`) par une feature de même nom, toutes hors de `default` (`agent-sessions#NFR-6`) : `default` ne change pas
     (`mcp-http`, `rig`), et sans aucune de ces features le graphe de dépendances n'ajoute rien de `vynil-core` (`cargo tree -e normal` ne liste
     ni `kube`, ni `object_store`, ni `oci-client`, ni `openssl`, ni `feed-rs`). `k8s` et `s3` ne sont pas relayées (#21, #30) : le module
     `k8s` de `vynil-core` ne prend que des providers globaux au processus (le conflit `serde-saphyr` contre `smallvec` mesuré en #21 se

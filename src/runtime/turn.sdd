@@ -40,7 +40,7 @@ Accepts:
   @UserInbox::send: un texte ; ne bloque pas.
 
 Returns:
-  @TurnRunner::run_turn: un @TurnOutput : l'issue (@Outcome `Valid`, `Failed` ou `Cancelled`), la réponse finale masquée (vide si annulé ou échec) et le nombre d'appels au modèle.
+  @TurnRunner::run_turn: un @TurnOutput : l'issue (@Outcome `Valid`, `Failed` ou `Cancelled`), la réponse finale masquée (vide si annulé ou échec) et le nombre d'appels au modèle. @TurnOutput::reached_model_call_limit (0.11.0) est vrai si et seulement si l'issue est `Failed` et la réponse est le message fixe de la limite d'appels.
   @TurnRunner::run_turn_until: le même @TurnOutput ; un tour arrêté par la condition est `Valid`, sa réponse est le contenu masqué du dernier message d'assistant (vide le plus souvent).
   @TurnRunner::state: l'@SessionState courant (historique, segments, variables et fonctions du pad, compteurs de tokens, signaux du tour).
 
@@ -84,8 +84,10 @@ Must:
   Statistiques (`agent-sessions/session#FR-22`, `miryad-org/lymaille#49`) : après `TurnStarted`, @TurnRunner mesure `elapsed_ms` depuis le début du tour, `inference_ms` comme la somme des durées de toutes les tentatives d'inférence du runner principal, réessais compris mais résumeur de compaction exclu, et `tools_ms` comme la somme des durées murales des appels d'outils exécutés par le runner (scripts, tools natifs et MCP imbriqués), sans compter deux fois les durées imbriquées. `TurnStats` est émis une fois immédiatement avant `TurnEnded`, y compris pour `Failed` et `Cancelled`. `ttft_ms` contient une entrée par tentative, mesurée entre le début de l'appel et le premier fragment `Text`, avec `None` si aucun fragment texte n'a été reçu ; les autres champs et formules sont ceux de ../session/event.sdd. Aucun appel serveur supplémentaire n'est fait ; les durées et cumuls utilisent des calculs saturants. Si `drive` rend un `SessionError` après `TurnStarted`, @TurnRunner émet aussi `TurnStats` puis `TurnEnded` avec l'issue `Failed` et une réponse vide, sans enregistrer de signaux ni sauvegarder, puis rend l'erreur ; si le bail est perdu en même temps, cette finalisation `Failed` prime et aucun `TurnLeaseLost` n'est émis (décisions du développeur principal des 2026-12-21).
   Jauge de contexte (`agent-sessions/context-window#FR-12`, `miryad-org/lymaille#49`) : après chaque réponse d'inférence réussie, @TurnRunner émet `ContextUsage` avec `used` égal à @UsageTracker::session_tokens, `max` égal à @ResolvedProfile::context_size et `estimated` égal à @UsageTracker::estimated. Après une compaction réussie, il émet `ContextCompacted { before, after }` avec les tailles avant/après en tokens ; une compaction échouée n'émet pas cet événement.
   0.11.0, `TurnConfig::with_step_save` (chaîné, absent par défaut : rien ne change) : après chaque itération qui a ajouté les
-    résultats de ses appels d'outils, et si le bail n'est pas perdu, le runner appelle le crochet de `with_before_save` puis
-    `SessionStore::save` sur son état, pour que l'hôte puisse lire la session pendant le tour. L'échec d'une telle sauvegarde
+    résultats de ses appels d'outils, et si le tour n'est ni annulé ni privé de son bail, le runner appelle le crochet de
+    `with_before_save` puis `SessionStore::save` sur une copie de son état où les images du tour en cours sont marquées
+    retenues (../session/image.sdd : un tour qui ne finit pas `Valid`, ou qui ne sauvegarde pas sa fin, ne les renvoie jamais ;
+    la sauvegarde de fin de tour décide de la marque définitive), pour que l'hôte puisse lire la session pendant le tour. L'échec d'une telle sauvegarde
     est tracé à message fixe (`tracing::warn!`) et n'arrête pas le tour ; la sauvegarde de fin de tour garde ses règles.
 
 Must not:
@@ -454,6 +456,17 @@ Scenario: la sauvegarde à chaque étape est offerte à l'hôte
   When le tour s'exécute
   Then le stockage reçoit trois sauvegardes : après chacune des deux étapes d'outils, puis en fin de tour ; chacune porte les
     appels d'outils avec leurs résultats ; sans `with_step_save`, une seule
+
+Scenario: une sauvegarde d'étape ne laisse pas repartir les images d'un tour sans réponse
+  Given un runner à `with_step_save`, un tour avec une image soumise dont le fournisseur appelle `rhai_pad` puis échoue, et le
+    stockage relu après la sauvegarde d'étape
+  When l'état de la sauvegarde d'étape est restauré
+  Then l'image y est marquée retenue ; et après un tour `Valid`, la sauvegarde de fin de tour ne la marque pas
+
+Scenario: pas de sauvegarde d'étape sur un tour annulé ou privé de son bail
+  Given un runner à `with_step_save` dont le tour est annulé, ou dont le bail est perdu, pendant un appel d'outil
+  When le tour se termine
+  Then aucune sauvegarde d'étape n'a lieu après le signal
 
 Scenario: une sauvegarde d'étape qui échoue ne fait pas échouer le tour
   Given le même runner et un stockage qui refuse la première sauvegarde seulement

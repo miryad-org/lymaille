@@ -43,7 +43,7 @@ Returns:
 
 Must:
   Les modules bruts ne sont jamais ajoutés à une @Presentation ni au moteur de session : ils ne servent qu'à la construction des modules de toolset (../toolsets/assemble.sdd) et au pad d'inspection (./inspect.sdd).
-  Un module présent dans le registre est celui de `vynil-core` ou de `miryad-connectors` tel quel, sans surcharge ni ajout de fonction de `lymaille` : la documentation et les signatures du module sont celles de la feature `metadata` de `vynil-core`.
+  Un module présent dans le registre est celui de `vynil-core` ou de `miryad-connectors` tel quel, sans surcharge ni ajout de fonction de `lymaille` : la documentation et les signatures du module sont celles de la feature `metadata` de la crate qui le fournit.
   Une feature non compilée est absente : `get("k8s")` rend rien sans la feature `k8s`, et aucun appel de `with_prometheus` n'existe sans la feature `prometheus`.
   `Capabilities` ne porte aucun secret : le `QueryClient` est construit et configuré par l'hôte (URL, tenant, jeton) ; ni sa configuration ni son `Debug` ne sortent de la crate, et le `Debug` du registre ne montre que les noms. Il en va de même du `DiagClient` : le jeton reste dans le client de l'hôte.
   Le registre est `Clone`, `Debug` (noms seulement) et `Send + Sync`, `#[non_exhaustive]`, construit par constructeur.
