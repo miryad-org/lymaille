@@ -1898,8 +1898,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         // right after the results (`src/runtime/turn.sdd`, `src/session/image.sdd` task 0.10.0).
         self.store_tool_images(run).await?;
         // The save offered to the host after each iteration that ran its tool calls (`src/runtime/turn.sdd`,
-        // 0.11.0): the hook of `with_before_save` first, then the store, so that the host can read the session
-        // during the turn. A failed save does not stop the turn; it is logged with a fixed message.
+        // 0.11.0): the hook of `with_before_save` first, then the store, on a copy of the state where the images of
+        // the turn are withheld, so that the host can read the session during the turn. A failed save does not stop
+        // the turn; it is logged with a fixed message.
         self.save_step(run).await;
         if stop() {
             return Ok(Some(Finish::valid(masked_content)));
@@ -1908,9 +1909,13 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     }
 
     /// Saves the state after an iteration that ran its tool calls, when the configuration offers the step save
-    /// (`src/runtime/turn.sdd`, 0.11.0). The hook of `with_before_save` runs first, as at the end of the turn; a
-    /// cancelled turn skips the save, like every save of the turn. A failure of the store is logged with a fixed
-    /// message and never stops the turn.
+    /// (`src/runtime/turn.sdd`, 0.11.0). The hook of `with_before_save` runs first, as at the end of the turn, on the
+    /// state the runner keeps. The store receives a copy where the images of the running turn are marked withheld: a
+    /// host that restores it can read the session but must not restart from an image the turn may never send again,
+    /// the save of the turn deciding the definitive mark (`src/session/image.sdd`). A cancelled turn takes no step
+    /// save — an iteration in flight leaves no complete state to offer — while the save at the end of the turn keeps
+    /// its own rules and saves a cancelled turn too. A failure of the store is logged with a fixed message and never
+    /// stops the turn.
     async fn save_step(&mut self, run: &TurnRun) {
         if !self.config.step_save || run.cancel.is_cancelled() {
             return;
@@ -1918,7 +1923,16 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         if let Some(hook) = &self.before_save {
             hook(&mut self.state);
         }
-        if self.store.save(&self.state).await.is_err() {
+        // A turn that submitted no image needs no copy: there is nothing to mark, and the state is the one the
+        // runner keeps.
+        let saved = if run.submitted_images.is_empty() {
+            self.store.save(&self.state).await
+        } else {
+            let mut snapshot = self.state.clone();
+            snapshot.mark_images_withheld(&run.submitted_images);
+            self.store.save(&snapshot).await
+        };
+        if saved.is_err() {
             tracing::warn!("a step save of the turn failed");
         }
     }
@@ -2224,11 +2238,11 @@ mod tests {
     };
     use crate::scratchpad::{Presentation, Scratchpad, ScratchpadEngine, ScratchpadLimits};
     use crate::session::{
-        AgentRef, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History,
-        InMemoryStore, LabelAuthor, Message, ModelSnapshot, NativeTool, Outcome, Reasoning, RecordingSink,
-        Redactor, ReviewState, ScriptRecord, Segment, SegmentContext, SessionEdits, SessionError, SessionId,
-        SessionResult, SessionState, SessionStore, TaggedValue, ToolCall, ToolOutcome, TurnId, TurnLock,
-        TurnPermit, review_state,
+        AgentRef, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History, ImageData,
+        ImageMediaType, ImageRef, ImageStore, InMemoryStore, LabelAuthor, Message, ModelSnapshot, NativeTool,
+        Outcome, Reasoning, RecordingSink, Redactor, ReviewState, ScriptRecord, Segment, SegmentContext,
+        SessionEdits, SessionError, SessionId, SessionResult, SessionState, SessionStore, TaggedValue,
+        ToolCall, ToolOutcome, TurnId, TurnLock, TurnPermit, review_state,
     };
 
     // --- doubles -------------------------------------------------------------------------------------------------
@@ -2702,9 +2716,6 @@ mod tests {
         budget: Budget,
         overrun: Option<Duration>,
         max_steps: Option<u32>,
-        /// Whether the turn configuration carries `with_step_save`: the runner then saves its state after every
-        /// iteration that ran its tool calls (`turn.sdd`, 0.11.0).
-        step_save: bool,
         engine: Arc<ScratchpadEngine>,
         clock: Arc<ManualClock>,
         state: Option<SessionState>,
@@ -2733,7 +2744,6 @@ mod tests {
                 budget: Budget::new(100_000, 100, 1000, 1000),
                 overrun: None,
                 max_steps: None,
-                step_save: false,
                 engine: engine_with(|_engine| {}),
                 clock: Arc::new(ManualClock::new(Timestamp::from_millis(0))),
                 state: None,
@@ -2817,9 +2827,6 @@ mod tests {
         }
         if let Some(max_steps) = options.max_steps {
             config = config.with_max_steps(max_steps);
-        }
-        if options.step_save {
-            config = config.with_step_save();
         }
         if let Some(turn_lock) = options.turn_lock {
             config = config.with_turn_lock(turn_lock);
@@ -4346,6 +4353,291 @@ mod tests {
                 "the hook ran for every save, step saves included: {text}"
             );
         }
+    }
+
+    /// An image store of the tests: it keeps the bytes under the identifier it gives and reads them back.
+    #[derive(Default)]
+    struct TestImageStore {
+        puts: AtomicUsize,
+        by_id: Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+
+    impl ImageStore for TestImageStore {
+        fn put(
+            &self,
+            _session: &SessionId,
+            image: &ImageData,
+        ) -> impl Future<Output = SessionResult<ImageRef>> + Send {
+            let id = format!("img-{}", self.puts.fetch_add(1, Ordering::SeqCst));
+            let size = u64::try_from(image.bytes().len()).expect("a test size fits in 64 bits");
+            let bytes = image.bytes().to_vec();
+            let _replaced = self
+                .by_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.clone(), bytes);
+            std::future::ready(Ok(ImageRef::new(id, image.media_type(), size)))
+        }
+
+        fn get(
+            &self,
+            _session: &SessionId,
+            image: &ImageRef,
+        ) -> impl Future<Output = SessionResult<Vec<u8>>> + Send {
+            let held = self
+                .by_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(image.id())
+                .cloned();
+            std::future::ready(held.map_or_else(
+                || {
+                    Err(SessionError::Store(
+                        "the test image store does not hold this image".to_owned(),
+                    ))
+                },
+                Ok,
+            ))
+        }
+    }
+
+    /// The bytes of a small PNG: its signature followed by a payload.
+    fn png_image() -> ImageData {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(b"a capture");
+        ImageData::new(ImageMediaType::Png, bytes)
+    }
+
+    /// The withheld marks of the image references of the history of a state, in order
+    /// (`src/session/image.sdd`): the step-save Scenarios read them back from what the storage received.
+    fn withheld_marks(state: &SessionState) -> Vec<bool> {
+        state
+            .history()
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { images, .. } => Some(images),
+                Message::System { .. }
+                | Message::Assistant { .. }
+                | Message::ToolResult { .. }
+                | Message::Boundary { .. }
+                | Message::Discarded { .. } => None,
+            })
+            .flat_map(|images| images.iter())
+            .map(ImageRef::withheld)
+            .collect()
+    }
+
+    /// A runner of a session that sees images and saves its state after every iteration that ran its tool calls, over
+    /// the store that records every save that went through.
+    fn step_save_runner(
+        session: &'static str,
+        provider: Arc<ScriptedProvider>,
+        store: Arc<RecordingStore>,
+        images: Arc<TestImageStore>,
+    ) -> TurnRunner<Arc<ScriptedProvider>, NeverCompacts, Arc<RecordingStore>> {
+        let profile = ModelProfile::new("p".to_owned(), "prov".to_owned(), "m".to_owned())
+            .with_context_size(100_000)
+            .with_vision(true)
+            .resolve(None)
+            .expect("the profile resolves");
+        let config = TurnConfig::new(
+            Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+            Redactor::new(),
+            Arc::new(RecordingSink::new()),
+            CancelHandle::new(),
+            Budget::new(100_000, 100, 1000, 1000),
+        )
+        .with_step_save()
+        .with_image_store(images);
+        TurnRunner::new(
+            provider,
+            NeverCompacts,
+            profile,
+            segment_context(),
+            Scratchpad::new(engine_with(|_engine| {})),
+            store,
+            new_state(session),
+            config,
+        )
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : une sauvegarde d'étape ne laisse pas repartir les images d'un tour sans réponse
+    #[tokio::test]
+    async fn a_step_save_hands_the_host_images_withheld() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("s1", "1"),
+            fail(ErrorClass::Permanent, "the model refuses"),
+        ]));
+        let store = Arc::new(RecordingStore::new());
+        let mut runner = step_save_runner(
+            "t-step-images-failed",
+            provider,
+            Arc::clone(&store),
+            Arc::new(TestImageStore::default()),
+        );
+        let output = runner
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &CancelHandle::new())
+            .await
+            .expect("a turn that submits a valid image runs");
+        assert_eq!(
+            output.outcome(),
+            Outcome::Failed,
+            "the turn has no answer: the model failed after its tool call"
+        );
+        let texts = store.texts();
+        assert_eq!(texts.len(), 2, "the step save, then the save of the turn");
+        for text in &texts {
+            let saved: SessionState = SessionState::from_json(text).expect("every save is readable");
+            assert_eq!(
+                withheld_marks(&saved),
+                [true],
+                "a step save never lets a host restart a turn without an answer from its images: {text}"
+            );
+        }
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : une sauvegarde d'étape ne laisse pas repartir les images d'un tour sans réponse
+    // (un tour `Valid` : la sauvegarde de fin de tour décide de la marque définitive)
+    #[tokio::test]
+    async fn the_save_of_the_turn_undoes_nothing_for_a_valid_turn() {
+        let provider = Arc::new(ScriptedProvider::new(vec![run_script("s1", "1"), say("done")]));
+        let store = Arc::new(RecordingStore::new());
+        let mut runner = step_save_runner(
+            "t-step-images-valid",
+            provider,
+            Arc::clone(&store),
+            Arc::new(TestImageStore::default()),
+        );
+        let output = runner
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &CancelHandle::new())
+            .await
+            .expect("a turn that submits a valid image runs");
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn answers");
+        let texts = store.texts();
+        assert_eq!(texts.len(), 2, "the step save, then the save of the turn");
+        let step: SessionState = SessionState::from_json(texts.first().expect("the step save"))
+            .expect("the step save is readable");
+        assert_eq!(
+            withheld_marks(&step),
+            [true],
+            "the step save hands the host images it must not restart from"
+        );
+        let last: SessionState =
+            SessionState::from_json(texts.last().expect("the last save is the save of the turn"))
+                .expect("the last save is readable");
+        assert_eq!(
+            withheld_marks(&last),
+            [false],
+            "a turn that ends `Valid` sends its images again: the save of the turn decides the mark"
+        );
+        assert_eq!(
+            withheld_marks(runner.state()),
+            [false],
+            "the step save marked a copy, never the state the runner keeps"
+        );
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : pas de sauvegarde d'étape sur un tour annulé ou privé de son bail (annulation)
+    #[tokio::test]
+    async fn a_cancelled_turn_takes_no_step_save() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Ok(InferenceResponse::new(
+                Message::assistant(
+                    "",
+                    None,
+                    vec![
+                        ToolCall::new("c1", RHAI_PAD_TOOL, json!({"script": "loop { }"})),
+                        ToolCall::new("c2", RHAI_PAD_TOOL, json!({"script": "1"})),
+                    ],
+                ),
+                None,
+            )),
+            say("never"),
+        ]));
+        let store = Arc::new(RecordingStore::new());
+        let mut runner = step_save_runner(
+            "t-step-cancelled",
+            provider,
+            Arc::clone(&store),
+            Arc::new(TestImageStore::default()),
+        );
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        let (output, ()) = tokio::join!(runner.run_turn("go", &cancel), async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            trigger.cancel();
+        });
+        assert_eq!(
+            output
+                .expect("a cancellation is not an error of the function")
+                .outcome(),
+            Outcome::Cancelled,
+            "the cancelled turn ends as a cancellation"
+        );
+        let texts = store.texts();
+        assert_eq!(
+            texts.len(),
+            1,
+            "no step save after the signal: only the save of the turn, which keeps its own rules"
+        );
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : pas de sauvegarde d'étape sur un tour annulé ou privé de son bail (bail perdu)
+    #[tokio::test]
+    async fn a_lease_lost_turn_takes_no_step_save() {
+        let gate = Arc::new(TestGate::new(shared_state()));
+        let signal = gate.signal();
+        let lock: Arc<dyn TurnLock> = gate;
+        let provider = Arc::new(ScriptedProvider::new(vec![Ok(InferenceResponse::new(
+            Message::assistant(
+                "",
+                None,
+                vec![
+                    ToolCall::new("c1", RHAI_PAD_TOOL, json!({"script": "lose(); loop { }"})),
+                    ToolCall::new("c2", RHAI_PAD_TOOL, json!({"script": "1"})),
+                ],
+            ),
+            None,
+        ))]));
+        let losing = signal;
+        let store = Arc::new(RecordingStore::new());
+        let mut runner = TurnRunner::new(
+            Arc::clone(&provider),
+            NeverCompacts,
+            ModelProfile::new("p".to_owned(), "prov".to_owned(), "m".to_owned())
+                .with_context_size(100_000)
+                .resolve(None)
+                .expect("the profile resolves"),
+            segment_context(),
+            Scratchpad::new(engine_with(move |engine| {
+                let _lose = engine.register_fn("lose", move || losing.cancel());
+            })),
+            Arc::clone(&store),
+            new_state("t-step-lease-lost"),
+            TurnConfig::new(
+                Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+                Redactor::new(),
+                Arc::new(RecordingSink::new()),
+                CancelHandle::new(),
+                Budget::new(100_000, 100, 1000, 1000),
+            )
+            .with_step_save()
+            .with_turn_lock(lock),
+        );
+        let output = runner
+            .run_turn("go", &CancelHandle::new())
+            .await
+            .expect("a lease loss is not an error of the function");
+        assert_eq!(
+            output.outcome(),
+            Outcome::Cancelled,
+            "the lost lease cancels the turn"
+        );
+        assert!(
+            store.texts().is_empty(),
+            "a turn that loses its lease saves nothing, a step save included"
+        );
     }
 
     /// The identifier of every tool result of a state, in order.

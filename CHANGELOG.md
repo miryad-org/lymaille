@@ -13,10 +13,15 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 ### Ajouté
 
 - `TurnConfig::with_step_save` : après chaque itération qui a ajouté les résultats de ses appels d'outils, et tant
-  que le bail n'est pas perdu, le runner appelle le crochet de `TurnRunner::with_before_save` puis sauvegarde son
-  état, pour que l'hôte puisse lire la session pendant le tour. Une sauvegarde d'étape qui échoue est tracée à
+  que le bail n'est pas perdu, le runner appelle le crochet de `TurnRunner::with_before_save` puis sauvegarde une
+  copie de son état où les images du tour en cours sont marquées retenues, pour que l'hôte puisse lire la session
+  pendant le tour. L'état gardé par le runner n'est pas marqué : la sauvegarde de fin de tour décide de la marque
+  définitive (`src/session/image.sdd`). Une sauvegarde d'étape qui échoue est tracée à
   message fixe et ne fait pas échouer le tour ; sans `with_step_save`, rien ne change : l'état n'est sauvegardé
   qu'en fin de tour.
+- `TurnOutput::reached_model_call_limit` : vrai si et seulement si l'issue est `Failed` et que la réponse est le
+  message fixe de la limite d'appels au modèle ; un hôte qui délègue distingue ainsi un sous-agent qui boucle d'un
+  autre échec sans relire le texte de la réponse.
 
 ### Modifié
 
