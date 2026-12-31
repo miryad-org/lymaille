@@ -335,6 +335,66 @@ mod tests {
         )
     }
 
+    /// The `render()` function of a module: it deposits an image in the collector the way the synchronous bridge of
+    /// the modules does, and gives back the value the script renders.
+    fn deposit_capture(rendering: &TurnImageCollector) -> &'static str {
+        rendering.push(png_image());
+        "capture saved"
+    }
+
+    /// Assembles a runner whose engine holds the `render()` function of a module that renders images: a profile that
+    /// sees, an image port, and the collector the function deposits into. The test keeps the sink shared with the
+    /// runner (`src/runtime/turn.sdd`, scenario « une image rendue hors tour n'atteint pas le tour suivant »).
+    fn assemble_module_renderer<P: InferenceProvider>(
+        session: &'static str,
+        image_store: Arc<RecordingImageStore>,
+        collector: Arc<TurnImageCollector>,
+        provider: P,
+    ) -> Assembled<P> {
+        let rendering = Arc::clone(&collector);
+        let engine = ScratchpadEngine::builder(ScratchpadLimits::new(), Presentation::new())
+            .with_registration(move |engine| {
+                let _render = engine.register_fn("render", move || deposit_capture(&rendering));
+                Ok(())
+            })
+            .build()
+            .expect("the engine must build");
+        let sink = Arc::new(RecordingSink::new());
+        let profile = ModelProfile::new("profile-a".to_owned(), "prov".to_owned(), "model".to_owned())
+            .with_context_size(100_000)
+            .with_vision(true)
+            .resolve(None)
+            .expect("the profile resolves");
+        let context = SegmentContext::new(
+            "system prompt",
+            Vec::new(),
+            ModelSnapshot::new("model", ReplayMode::None),
+        );
+        let plain: Arc<RecordingSink> = Arc::clone(&sink);
+        let events: Arc<dyn EventSink> = plain;
+        let config = TurnConfig::new(
+            Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+            Redactor::new(),
+            events,
+            CancelHandle::new(),
+            Budget::new(100_000, 100, 1_000, 1_000),
+        )
+        .with_image_store(image_store)
+        .with_image_collector(collector);
+        let strategy = DefaultStrategy::new(UnusedSummarizer, ReplayMode::None);
+        let runner = TurnRunner::new(
+            provider,
+            strategy,
+            profile,
+            context,
+            Scratchpad::new(Arc::new(engine)),
+            InMemoryStore::new(),
+            test_state(session),
+            config,
+        );
+        (runner, sink)
+    }
+
     /// Assembles a runner that takes over `state` — a session resumed under another profile — with a profile that
     /// declares `vision`, and an image port when one is given. The runner writes to the sink it is given.
     fn assemble_on<P: InferenceProvider>(
@@ -2229,6 +2289,73 @@ mod tests {
         assert!(
             references[0].withheld(),
             "a turn submitted with images marks the references its tools rendered withheld too"
+        );
+    }
+
+    // Scenario (src/runtime/turn.sdd): une image rendue hors tour n'atteint pas le tour suivant — les images qu'un
+    // module a rendues pendant `run_pad` sont jetées avant le retour et le texte rendu le dit ; le tour ordinaire qui
+    // vient ensuite ne reçoit ni les octets ni une référence.
+    #[tokio::test]
+    async fn an_image_rendered_outside_a_turn_never_reaches_the_next_turn() {
+        let images = Arc::new(RecordingImageStore::default());
+        let collector = Arc::new(TurnImageCollector::new());
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            Ok(InferenceResponse::new(
+                Message::assistant(
+                    "",
+                    None,
+                    vec![ToolCall::new("c1", RHAI_PAD_TOOL, json!({"script": "1"}))],
+                ),
+                None,
+            )),
+            Ok(text_reply("bonjour")),
+        ]));
+        let (mut runner, _sink) = assemble_module_renderer(
+            "s-pad-image",
+            Arc::clone(&images),
+            Arc::clone(&collector),
+            Arc::clone(&provider),
+        );
+        let cancel = CancelHandle::new();
+
+        // Le run hors tour jette l'image avant le retour et son texte le dit.
+        let (text, failed) = runner.run_pad("render()", &cancel).await.expect("the pad runs");
+        assert!(!failed, "the script did not fail: {text}");
+        assert!(
+            text.ends_with("[images ignor\u{e9}es hors tour : 1]"),
+            "the pad text says the image was ignored outside a turn: {text}"
+        );
+        assert!(
+            collector.images().is_empty(),
+            "the collector is thrown away before the return"
+        );
+
+        // Le tour ordinaire qui appelle un outil ne reçoit rien de ces images : ni octets dans une requête, ni
+        // référence dans l'historique, ni rangée par le port.
+        let output = runner.run_turn("go", &cancel).await.expect("the turn runs");
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert_eq!(
+            images.put_count(),
+            0,
+            "the port never stored an image: a leaked image would have been stored"
+        );
+        for request in provider.requests() {
+            assert!(
+                request.images().iter().all(Vec::is_empty),
+                "no request carries the bytes of the image"
+            );
+        }
+        assert!(
+            runner
+                .state()
+                .history()
+                .messages()
+                .iter()
+                .all(|message| !matches!(
+                    message,
+                    Message::User { images: references, .. } if !references.is_empty()
+                )),
+            "the history holds no image reference"
         );
     }
 }

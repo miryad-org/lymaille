@@ -28,6 +28,11 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
   (même présentation, mêmes bornes, même masquage, mêmes événements de script, pad conservé), sous la porte de
   tour, sans aucun appel au modèle ni message ajouté à l'historique, puis sauvegarde l'état (crochet
   `with_before_save` compris) ; il rend le texte que le modèle aurait reçu et dit si le script a échoué.
+  La fin suit les règles d'un tour : un bail perdu pendant le script émet `TurnLeaseLost`, ne sauvegarde rien et
+  rend `SessionError::TurnLock("turn lease lost")` ; sinon les éditions de session demandées par le script (titre,
+  demandes de relecture) sont appliquées, masquées, bornées et signalées avant la sauvegarde ; un script annulé ou
+  en échec sauvegarde l'état. Les images qu'un module a rendues pendant le run sont jetées avant le retour (aucun
+  tour suivant ne les reçoit) et le texte rendu se termine par `[images ignorées hors tour : N]` quand N > 0.
   `pad_definition()` rend le nom, la description et le schéma de l'outil tels que le modèle les reçoit.
 - Transcription externe : `SessionState::record_user`, `SessionState::record_assistant` et
   `SessionState::record_tool_call` (vanyline `app/acp#FR-8`). Un hôte qui ne fait pas conduire la conversation par

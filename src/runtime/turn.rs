@@ -4,6 +4,7 @@
 //! (`agent-sessions/session#FR-4` to `FR-7`, `AC-3`, `AC-9`). See `src/runtime/turn.sdd`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -1260,18 +1261,36 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     /// The script sees the cancellation handle `cancel` merged with the root handle of the configuration and with the
     /// lease-loss signal of the permit, as the scripts of a turn see theirs.
     ///
+    /// The end follows the rules of a turn: a lease lost during the script emits `TurnLeaseLost`, saves nothing and
+    /// gives back [`crate::SessionError::TurnLock`] with the fixed reason `turn lease lost`; otherwise the session
+    /// edits the script asked for apply, masked and bounded, before the save. A cancelled or failed script saves the
+    /// state too.
+    ///
+    /// The images a module rendered during the run are thrown away before the return — no following turn receives
+    /// them — and the text given back ends with `[images ignorées hors tour : N]` when the run rendered `N` of them.
+    ///
     /// # Errors
     ///
     /// Returns [`crate::SessionError::TurnActive`] when a turn is already active for the session, and
     /// [`crate::SessionError::TurnLock`] when the turn gate of the host fails for a reason of its own: nothing is
-    /// modified in both cases. [`crate::SessionError::Store`] when the save after the script fails.
+    /// modified in both cases. [`crate::SessionError::TurnLock`] with the fixed reason `turn lease lost` when the
+    /// lease of the run was lost during the script: the event `TurnLeaseLost` is emitted and the state is not saved.
+    /// [`crate::SessionError::Store`] when the save after the script fails.
     pub async fn run_pad(&mut self, script: &str, cancel: &CancelHandle) -> SessionResult<(String, bool)> {
         let permit = self.config.turn_lock.try_begin(self.state.id().clone()).await?;
         let lost = permit.lost();
+        // The identifier the session would give its next turn, as a turn names itself: the lease-loss event of the
+        // run carries it (`src/runtime/turn.sdd`, 0.11.0).
+        let turn = self
+            .state
+            .signals()
+            .keys()
+            .next_back()
+            .map_or(TurnId::new(1), |last| last.next());
         // A run without a turn: the script path only needs the merged cancellation and the counter of Rhai errors,
         // which tells whether the script failed.
         let mut run = TurnRun {
-            turn: TurnId::new(1),
+            turn,
             cancel: TurnCancel::new(cancel, &self.config.cancel, &lost),
             started: self.config.clock.now(),
             overrun_sent: false,
@@ -1286,9 +1305,27 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             tool_images_pending: Vec::new(),
             tool_images_ignored: 0,
         };
-        let output = self.run_script(&mut run, script).await;
+        let mut output = self.run_script(&mut run, script).await;
         let failed = run.rhai_errors > 0;
         drop(run);
+        // Images rendered outside a turn never reach the next turn: the collector is thrown away before the return,
+        // and the text given back ends with the note that says how many images were ignored
+        // (`src/runtime/turn.sdd`, 0.11.0).
+        if let Some(collector) = &self.config.image_collector {
+            let ignored = collector.take().len();
+            if ignored > 0 {
+                output.text.push('\n');
+                let _written = write!(output.text, "[images ignor\u{e9}es hors tour : {ignored}]");
+            }
+        }
+        // The lease-loss rule of a turn applies here: the state is not saved, the loss is told by the event, and the
+        // call renders the fixed error (`src/runtime/turn.sdd`, 0.11.0).
+        if lost.is_cancelled() {
+            self.emitter.emit(EventKind::TurnLeaseLost { turn });
+            return Err(SessionError::TurnLock("turn lease lost".to_owned()));
+        }
+        // The edits the script asked for apply before the save, as after each tool call of a turn.
+        self.apply_session_edits();
         if let Some(hook) = &self.before_save {
             hook(&mut self.state);
         }
@@ -2279,6 +2316,7 @@ mod tests {
 
     use super::{
         EMPTY_MESSAGE, EMPTY_REMINDER, Masker, RHAI_PAD_TOOL, TurnConfig, TurnOutput, TurnRunner, UserInbox,
+        rhai_pad_definition,
     };
     use super::{message_chars, messages_chars, without_instant};
     use crate::agents::{
@@ -9103,6 +9141,122 @@ mod tests {
         assert!(
             after.is_ok(),
             "the pad runs once the turn released the gate, got {after:?}"
+        );
+    }
+
+    // Scenario: run_pad sans bail ne sauvegarde rien
+    #[tokio::test]
+    async fn a_run_pad_that_loses_its_lease_saves_nothing() {
+        let gate = Arc::new(TestGate::new(shared_state()));
+        let signal = gate.signal();
+        let lock: Arc<dyn TurnLock> = gate;
+        let losing = signal;
+        let options = Options {
+            engine: engine_with(move |engine| {
+                let _lose = engine.register_fn("lose", move || losing.cancel());
+            }),
+            turn_lock: Some(lock),
+            ..Options::named("t-pad-lease")
+        };
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options);
+        let error = runner
+            .run_pad("lose(); 1", &CancelHandle::new())
+            .await
+            .expect_err("the lost lease is an error of the call");
+        assert!(
+            matches!(&error, SessionError::TurnLock(reason) if reason == "turn lease lost"),
+            "the call renders the fixed lease-loss error: {error:?}"
+        );
+        assert_eq!(
+            kinds(&parts)
+                .iter()
+                .filter(|kind| matches!(kind, EventKind::TurnLeaseLost { .. }))
+                .count(),
+            1,
+            "TurnLeaseLost is emitted once"
+        );
+        assert!(
+            parts
+                .store
+                .load(runner.state().id())
+                .await
+                .expect("the store loads")
+                .is_none(),
+            "the storage received no save for this run"
+        );
+    }
+
+    // Scenario: les éditions de session d'un run_pad sont appliquées
+    #[tokio::test]
+    async fn the_session_edits_of_a_run_pad_are_applied() {
+        let edits = Arc::new(SessionEdits::new());
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options_with_edits("t-pad-edits", &edits));
+        let _wired = runner.with_session_edits(Arc::clone(&edits));
+        let (text, failed) = runner
+            .run_pad(
+                r#"ask_title("  Migration\nloki "); ask_flag("wrong answer"); 1"#,
+                &CancelHandle::new(),
+            )
+            .await
+            .expect("the pad runs");
+        assert!(!failed, "the script did not fail: {text}");
+        assert!(edits.take().is_empty(), "the cell was emptied by the run");
+        assert_eq!(
+            title_events(&parts),
+            vec!["Migration loki".to_owned()],
+            "one TitleChanged event carries the normalized title"
+        );
+        assert_eq!(
+            review_events(&parts),
+            vec!["wrong answer".to_owned()],
+            "one ReviewRequested event carries the reason as stored"
+        );
+        let saved = saved_state(&parts, "t-pad-edits").await;
+        assert_eq!(
+            saved.title(),
+            Some("Migration loki"),
+            "the saved state holds the title"
+        );
+        assert!(
+            saved
+                .labels()
+                .iter()
+                .any(|label| label.text() == "review-requested: wrong answer"),
+            "the saved state holds the review request"
+        );
+    }
+
+    // Scenario: la définition du pad est celle du modèle
+    #[tokio::test]
+    async fn the_pad_definition_is_the_one_the_model_receives() {
+        let provider = Arc::new(ScriptedProvider::new(vec![say("done")]));
+        let options = Options {
+            context: SegmentContext::new(
+                "system prompt",
+                vec![rhai_pad_definition()],
+                ModelSnapshot::new("model", ReplayMode::None),
+            ),
+            ..Options::named("t-pad-definition")
+        };
+        let (mut runner, _parts) = assemble(Arc::clone(&provider), options);
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let request = provider
+            .requests()
+            .into_iter()
+            .next()
+            .expect("the turn made one request");
+        let sent = request
+            .tools()
+            .iter()
+            .find(|tool| tool["name"] == RHAI_PAD_TOOL)
+            .expect("the request carries the definition of rhai_pad");
+        assert_eq!(
+            sent,
+            &TurnRunner::<ScriptedProvider, Strategy, Arc<InMemoryStore>>::pad_definition(),
+            "the pad definition is the one the model receives"
         );
     }
 }
