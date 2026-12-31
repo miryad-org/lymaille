@@ -61,6 +61,9 @@ Must:
     des entrées à un état : `record_user(content, at)`, `record_assistant(content, at)` et
     `record_tool_call(call_id, name, arguments, result, is_error, at)` (l'appel et son résultat ajoutés ensemble : l'historique
     garde l'invariant qu'aucun appel n'est sans résultat). La librairie ne masque rien ici : l'hôte fournit un texte déjà masqué.
+  0.11.0, marque « externe » : `SessionState::mark_external()` marque l'état et `is_external() -> bool` le relit. La marque est un
+    champ propre, sérialisé avec l'état, faux par défaut et absent d'un état antérieur (toujours relu) ; rien d'autre ne la pose
+    ni ne la retire (ni étiquette, ni outil, ni modèle).
 
 Must not:
   Écrire ou lire quoi que ce soit : le texte est rendu ou reçu, le stockage est l'affaire de @SessionStore.
@@ -92,7 +95,13 @@ Scenario: enregistrer une transcription externe
   Then l'historique porte dans l'ordre le message utilisateur, l'appel et son résultat, la réponse, chacun daté ; l'état
     sérialisé puis relu est identique
 
+Scenario: la marque externe survit à la relecture
+  Given un état neuf et un état sérialisé sans la marque
+  When le premier est marqué par `mark_external`, sérialisé puis relu, et le second relu
+  Then `is_external` rend vrai pour le premier et faux pour le second
+
 Tasks:
+  [ ] 0.11.0 marque externe : `mark_external` et `is_external` ; tests d'abord.
   [ ] 0.11.0 entrées de transcription externe ; tests d'abord.
   [x] 0.9.0 variante `InspectionTargetRef::McpServer { server: String }` ; test d'abord.
   [x] #1 Tests puis implémentation.
