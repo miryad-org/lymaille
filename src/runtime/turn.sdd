@@ -94,6 +94,12 @@ Must:
     sous la porte de tour, **sans aucun appel au modèle** ni message ajouté à l'historique, puis sauvegarde l'état (crochet
     `with_before_save` compris). Il rend le texte que le modèle aurait reçu et dit si le script a échoué.
     `TurnRunner::pad_definition()` rend le nom, la description et le schéma de l'outil tels que le modèle les reçoit.
+  0.11.0, fin d'un `run_pad` (mêmes règles qu'un tour) : bail perdu pendant le script, `TurnLeaseLost` est émis, l'état n'est pas
+    sauvegardé et l'appel rend `SessionError::TurnLock("turn lease lost")`. Sinon les éditions de session demandées par le script
+    (titre, demandes de relecture) sont appliquées, masquées, bornées et signalées avant la sauvegarde. Un script annulé ou en
+    échec sauvegarde l'état.
+  0.11.0, images hors tour : les images qu'un module a rendues pendant `run_pad` sont jetées avant le retour (aucun tour suivant
+    ne les reçoit) et le texte rendu se termine par `[images ignorées hors tour : N]` quand N > 0.
 
 Must not:
   Lire l'horloge système ou dormir en dehors de @Clock et de @CancelHandle::sleep ; ouvrir un fichier ou un processus.
@@ -489,7 +495,28 @@ Scenario: le pad hors tour respecte la porte de tour
   When `run_pad` est appelé sur la même session
   Then il rend `SessionError::TurnActive` et rien ne change
 
+Scenario: run_pad sans bail ne sauvegarde rien
+  Given un `run_pad` dont le bail est perdu pendant un script qui se termine
+  When l'appel rend
+  Then il rend `SessionError::TurnLock`, `TurnLeaseLost` est émis et le magasin n'a reçu aucune sauvegarde
+
+Scenario: les éditions de session d'un run_pad sont appliquées
+  Given un runner avec le module de session
+  When `run_pad` pose un titre et demande une relecture
+  Then `TitleChanged` et `ReviewRequested` sont émis et l'état sauvegardé porte les deux
+
+Scenario: une image rendue hors tour n'atteint pas le tour suivant
+  Given un module dont une fonction rend une image
+  When `run_pad` l'appelle, puis un tour ordinaire appelle un outil
+  Then le texte du pad dit qu'une image est ignorée, et ni la requête du tour ni l'historique n'en portent
+
+Scenario: la définition du pad est celle du modèle
+  Given un runner
+  When `pad_definition` est lue
+  Then elle est égale à la définition de `rhai_pad` envoyée au fournisseur par un tour
+
 Tasks:
+  [ ] 0.11.0 corrections de `run_pad` (bail perdu, éditions de session, images) et test de `pad_definition` ; tests d'abord.
   [ ] 0.11.0 `run_pad` et `pad_definition` ; tests d'abord.
   [x] 0.11.0 `TurnConfig::with_step_save` (voir et suivre la sous-conversation pendant qu'elle tourne) ; tests d'abord.
     Validé 2026-12-31 (validator Sonnet PASS, `scripts/check` complet).

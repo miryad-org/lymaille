@@ -61,6 +61,9 @@ Must:
     des entrées à un état : `record_user(content, at)`, `record_assistant(content, at)` et
     `record_tool_call(call_id, name, arguments, result, is_error, at)` (l'appel et son résultat ajoutés ensemble : l'historique
     garde l'invariant qu'aucun appel n'est sans résultat). La librairie ne masque rien ici : l'hôte fournit un texte déjà masqué.
+    Avec `is_error`, l'appel porte un `outcome` dont `error` est le texte du résultat et la durée 0 ; sinon aucun `outcome`.
+    L'unicité de `call_id` est à la charge de l'hôte. Ces méthodes et la marque externe sont des mutateurs publics, en plus de
+    `set_inspection_target`.
   0.11.0, marque « externe » : `SessionState::mark_external()` marque l'état et `is_external() -> bool` le relit. La marque est un
     champ propre, sérialisé avec l'état, faux par défaut et absent d'un état antérieur (toujours relu) ; rien d'autre ne la pose
     ni ne la retire (ni étiquette, ni outil, ni modèle).
