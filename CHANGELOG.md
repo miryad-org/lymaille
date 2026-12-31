@@ -10,6 +10,14 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 
 ## [0.11.0]
 
+### Ajouté
+
+- `TurnConfig::with_step_save` : après chaque itération qui a ajouté les résultats de ses appels d'outils, et tant
+  que le bail n'est pas perdu, le runner appelle le crochet de `TurnRunner::with_before_save` puis sauvegarde son
+  état, pour que l'hôte puisse lire la session pendant le tour. Une sauvegarde d'étape qui échoue est tracée à
+  message fixe et ne fait pas échouer le tour ; sans `with_step_save`, rien ne change : l'état n'est sauvegardé
+  qu'en fin de tour.
+
 ### Modifié
 
 - Rupture : les connecteurs `feeds`, `prometheus` et `loki` viennent de `miryad-connectors` 0.1 et non plus de
