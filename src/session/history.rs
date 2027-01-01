@@ -14,6 +14,10 @@ use crate::clock::Timestamp;
 pub struct Reasoning {
     emitter: String,
     text: String,
+    /// The duration of the reasoning in milliseconds, when the turn loop measured it
+    /// (`src/runtime/turn.sdd`, 0.12.0). Absent from the states persisted before this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
 }
 
 impl Reasoning {
@@ -23,7 +27,15 @@ impl Reasoning {
         Self {
             emitter: emitter.into(),
             text: text.into(),
+            duration_ms: None,
         }
+    }
+
+    /// Sets the duration of the reasoning in milliseconds, as the turn loop measured it.
+    #[must_use]
+    pub const fn with_duration_ms(mut self, duration_ms: u64) -> Self {
+        self.duration_ms = Some(duration_ms);
+        self
     }
 
     /// Returns the identifier of the provider or model that emitted the reasoning.
@@ -36,6 +48,12 @@ impl Reasoning {
     #[must_use]
     pub fn text(&self) -> &str {
         &self.text
+    }
+
+    /// Returns the duration of the reasoning in milliseconds, when it was measured.
+    #[must_use]
+    pub const fn duration_ms(&self) -> Option<u64> {
+        self.duration_ms
     }
 }
 
@@ -892,6 +910,80 @@ mod tests {
         assert!(
             images.is_empty(),
             "a message built without images must carry none by default"
+        );
+    }
+
+    // Scenario: la durée survit à la sauvegarde
+    #[test]
+    fn the_reasoning_duration_survives_the_save() {
+        let mut history = History::new();
+        history.push(
+            Message::assistant(
+                "answer",
+                Some(Reasoning::new("m1", "penser longtemps").with_duration_ms(1200)),
+                Vec::new(),
+            ),
+            Timestamp::from_millis(1),
+        );
+        history.push(
+            Message::assistant("answer", Some(Reasoning::new("m1", "penser")), Vec::new()),
+            Timestamp::from_millis(2),
+        );
+
+        let json = serde_json::to_string(&history).expect("a history serializes");
+        let back: History = serde_json::from_str(&json).expect("a serialized history deserializes");
+        assert_eq!(back, history, "the history must be identical after a round trip");
+
+        let durations: Vec<Option<u64>> = back
+            .messages()
+            .iter()
+            .map(|message| match message {
+                Message::Assistant { reasoning, .. } => reasoning.as_ref().and_then(Reasoning::duration_ms),
+                Message::System { .. }
+                | Message::User { .. }
+                | Message::ToolResult { .. }
+                | Message::Boundary { .. }
+                | Message::Discarded { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            durations,
+            vec![Some(1200), None],
+            "the first reasoning must keep its 1200 ms and the second must stay without duration"
+        );
+        assert!(
+            json.contains("\"duration_ms\":1200"),
+            "a measured duration must be written when it is present, got {json}"
+        );
+    }
+
+    // Scenario: la durée survit à la sauvegarde — un état écrit avant ce champ se relit sans durée
+    #[test]
+    fn a_state_written_before_the_reasoning_duration_reads_back_without_one() {
+        let saved = r#"[{"role":"assistant","content":"answer","reasoning":{"emitter":"m1","text":"penser"},"tool_calls":[]}]"#;
+        let history: History = serde_json::from_str(saved)
+            .expect("a history written before the duration must read under the current version");
+
+        let [only] = history.messages() else {
+            panic!("the history must hold the single assistant message");
+        };
+        let Message::Assistant {
+            reasoning: Some(reasoning),
+            ..
+        } = only
+        else {
+            panic!("the assistant message must keep its reasoning");
+        };
+        assert_eq!(
+            reasoning.duration_ms(),
+            None,
+            "a reasoning written before the duration must read without one"
+        );
+
+        let json = serde_json::to_string(&history).expect("the reread history serializes");
+        assert!(
+            !json.contains("duration_ms"),
+            "no duration may be written where none was read, got {json}"
         );
     }
 }

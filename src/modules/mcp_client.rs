@@ -287,14 +287,15 @@ impl<A: McpAuth> RmcpConnector<A> {
         Ok(peer)
     }
 
-    /// Bounds a request by the request time limit.
+    /// Bounds a request by the request time limit. The request had left: an elapsed limit is [`McpError::TimedOut`],
+    /// not an unreachable server.
     async fn bounded<T>(
         &self,
         request: impl Future<Output = Result<T, ServiceError>>,
     ) -> Result<T, McpError> {
         timeout(self.config.request_timeout, request)
             .await
-            .map_err(|_elapsed| McpError::Unreachable("the request timed out".to_owned()))?
+            .map_err(|_elapsed| McpError::TimedOut)?
             .map_err(|error| service_error(&error))
     }
 
@@ -445,7 +446,8 @@ fn service_error(error: &ServiceError) -> McpError {
     match error {
         ServiceError::McpError(data) => McpError::Failed(data.message.to_string()),
         ServiceError::TransportSend(transport) => classify(transport),
-        ServiceError::TransportClosed | ServiceError::Cancelled { .. } | ServiceError::Timeout { .. } => {
+        ServiceError::Timeout { .. } => McpError::TimedOut,
+        ServiceError::TransportClosed | ServiceError::Cancelled { .. } => {
             McpError::Unreachable("the request did not complete".to_owned())
         }
         _ => McpError::Failed("the server answered the request with an unusable result".to_owned()),
@@ -479,15 +481,39 @@ fn tool_texts(result: &CallToolResult) -> String {
         .collect()
 }
 
-/// Converts the result of a tool: the error text, else the structured content, else the concatenated texts.
+/// Tells whether a result renders image blocks: the conversion of task 0.12.0 does not apply to them
+/// (`./mcp_client.sdd`, « sans image »).
+fn renders_images(result: &CallToolResult) -> bool {
+    result.content.iter().any(|block| block.as_image().is_some())
+}
+
+/// The conversion of task 0.12.0 (breaking, `./mcp_client.sdd`): a text that reads entirely as a JSON
+/// object or array becomes that value — the leading and trailing blanks are omitted for the reading —;
+/// any other text stays unchanged, blanks included.
+fn json_text_or_value(text: String) -> Value {
+    let trimmed = text.trim();
+    if trimmed.starts_with(['{', '['])
+        && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+    {
+        return value;
+    }
+    Value::String(text)
+}
+
+/// Converts the result of a tool: the error text, else the structured content, else the concatenated
+/// texts, converted when they read entirely as a JSON object or array and the result renders no image
+/// (task 0.12.0 of `./mcp_client.sdd`).
 fn tool_value(result: &CallToolResult) -> Result<Value, McpError> {
     if let Some(error) = tool_error(result) {
         return Err(error);
     }
-    Ok(result
-        .structured_content
-        .clone()
-        .unwrap_or_else(|| Value::String(tool_texts(result))))
+    if let Some(structured) = &result.structured_content {
+        return Ok(structured.clone());
+    }
+    if renders_images(result) {
+        return Ok(Value::String(tool_texts(result)));
+    }
+    Ok(json_text_or_value(tool_texts(result)))
 }
 
 /// The media type of `src/session/image.sdd` that the MIME name of an image block names, if any.
@@ -548,7 +574,8 @@ fn image_line(image: &ImageContent, kept: &mut Vec<ImageData>, lines: &mut Vec<S
 
 /// Converts a tool result that may carry image blocks (task 0.10.0 of ./`mcp_client.sdd`): the value follows the
 /// rules of [`tool_value`] — the error text, else the structured content, else the texts followed by one line
-/// per image block — and the kept images come back apart from the value.
+/// per image block — and the kept images come back apart from the value. The texts convert when they read
+/// entirely as a JSON object or array and the result renders no image (task 0.12.0).
 fn tool_result_with_images(result: &CallToolResult) -> Result<(Value, Vec<ImageData>), McpError> {
     if let Some(error) = tool_error(result) {
         return Err(error);
@@ -563,7 +590,7 @@ fn tool_result_with_images(result: &CallToolResult) -> Result<(Value, Vec<ImageD
     let texts = tool_texts(result);
     let value = match &result.structured_content {
         Some(structured) => structured.clone(),
-        None if lines.is_empty() => Value::String(texts),
+        None if lines.is_empty() => json_text_or_value(texts),
         None => Value::String(format!("{texts}\n{}", lines.join("\n"))),
     };
     Ok((value, images))
@@ -673,6 +700,9 @@ mod tests {
         Status(u16, Option<&'static str>),
         /// Never answers the JSON-RPC method of this name.
         Hang(&'static str),
+        /// Answers the JSON-RPC method of this name only after a delay longer than the request time limit of the
+        /// connector: the answer arrives after the connector has given up.
+        Late(&'static str),
         /// Closes the connection without answering.
         Drop,
         /// Answers `initialize` with a result that is not an initialize result.
@@ -889,6 +919,8 @@ mod tests {
                 return;
             }
             Mode::Hang(hung) if hung == method => std::future::pending::<()>().await,
+            // The answer of `Late` comes after the request time limit of the connector: it gives up first.
+            Mode::Late(hung) if hung == method => tokio::time::sleep(Duration::from_secs(2)).await,
             Mode::EmptyAnswer => {
                 respond(&mut stream, 200, &[], "").await;
                 return;
@@ -905,6 +937,7 @@ mod tests {
             }
             Mode::Normal
             | Mode::Hang(_)
+            | Mode::Late(_)
             | Mode::BadInitialize
             | Mode::Notify
             | Mode::Flood
@@ -986,6 +1019,7 @@ mod tests {
                 Mode::Normal
                 | Mode::Status(..)
                 | Mode::Hang(_)
+                | Mode::Late(_)
                 | Mode::Drop
                 | Mode::BadInitialize
                 | Mode::EmptyAnswer
@@ -1055,6 +1089,18 @@ mod tests {
                 image_block(&png_bytes(), "image/png"),
                 image_block(&png_bytes(), "image/png"),
             ]})),
+            // The 0.12.0 conversion of ./mcp_client.sdd: texts that read as JSON values, the cases that
+            // stay strings, and the two cases the conversion must not touch (image, error).
+            "jsonobj" => Ok(json!({"content": [text("{\"login\":\"ana\"}")]})),
+            "jsonarr" => Ok(json!({"content": [text("[1,2]")]})),
+            "jsonbad" => Ok(json!({"content": [text("{pas du json")]})),
+            "jsonnum" => Ok(json!({"content": [text("12")]})),
+            "jsonpad" => Ok(json!({"content": [text("  {\"a\":1}  ")]})),
+            "jsonimg" => Ok(json!({"content": [
+                text("{\"login\":\"ana\"}"),
+                image_block(&png_bytes(), "image/png"),
+            ]})),
+            "jsonerr" => Ok(json!({"content": [text("{\"error\":\"x\"}")], "isError": true})),
             _ => Err(json!({"code": -32602, "message": "unknown tool"})),
         }
     }
@@ -1283,6 +1329,99 @@ mod tests {
         );
     }
 
+    // Scenario: un serveur qui rend son JSON en texte (tâche 0.12.0 de ./mcp_client.sdd)
+    #[tokio::test]
+    async fn a_result_rendered_as_json_text_becomes_the_value() {
+        let server = FakeServer::start(Mode::Normal).await;
+        let connector = connector_for(&server);
+        let object = connector
+            .call_tool("jsonobj", &json!({}))
+            .await
+            .expect("the call succeeds");
+        assert_eq!(
+            object,
+            json!({"login": "ana"}),
+            "the text reads entirely as JSON: the result is the object"
+        );
+        let array = connector
+            .call_tool("jsonarr", &json!({}))
+            .await
+            .expect("the call succeeds");
+        assert_eq!(
+            array,
+            json!([1, 2]),
+            "the text reads entirely as JSON: the result is the array"
+        );
+        let broken = connector
+            .call_tool("jsonbad", &json!({}))
+            .await
+            .expect("the call succeeds");
+        assert_eq!(
+            broken,
+            json!("{pas du json"),
+            "a text that starts with `{{` but does not read stays the string"
+        );
+        let number = connector
+            .call_tool("jsonnum", &json!({}))
+            .await
+            .expect("the call succeeds");
+        assert_eq!(
+            number,
+            json!("12"),
+            "a text that is a number alone stays the string: only `{{` and `[` convert"
+        );
+    }
+
+    // Tâche 0.12.0 de ./mcp_client.sdd : les blancs de tête et de fin sont ôtés pour la lecture.
+    #[tokio::test]
+    async fn padded_blanks_around_json_are_omitted_for_the_reading() {
+        let server = FakeServer::start(Mode::Normal).await;
+        let value = connector_for(&server)
+            .call_tool("jsonpad", &json!({}))
+            .await
+            .expect("the call succeeds");
+        assert_eq!(
+            value,
+            json!({"a": 1}),
+            "the blanks around the text are omitted for the reading"
+        );
+    }
+
+    // Tâche 0.12.0 de ./mcp_client.sdd, garde-fou (vert d'emblée) : sans image le texte se convertit,
+    // avec un bloc image la valeur reste la chaîne, avec sa ligne d'image.
+    #[tokio::test]
+    async fn a_result_with_an_image_keeps_its_text_unchanged() {
+        let server = FakeServer::start(Mode::Normal).await;
+        let (value, images) = connector_for(&server)
+            .call_tool_with_images("jsonimg", &json!({}))
+            .await
+            .expect("the call succeeds");
+        assert_eq!(images.len(), 1, "the valid PNG is kept");
+        assert_eq!(
+            value,
+            Value::String(format!(
+                "{{\"login\":\"ana\"}}\n[image image/png, {} octets]",
+                png_bytes().len()
+            )),
+            "with an image the value stays the text followed by the image lines"
+        );
+    }
+
+    // Tâche 0.12.0 de ./mcp_client.sdd, garde-fou (vert d'emblée) : une erreur d'outil reste une erreur
+    // texte, même quand son texte se lirait comme du JSON.
+    #[tokio::test]
+    async fn a_tool_error_stays_a_text_error_when_its_text_reads_as_json() {
+        let server = FakeServer::start(Mode::Normal).await;
+        let error = connector_for(&server)
+            .call_tool("jsonerr", &json!({}))
+            .await
+            .expect_err("a tool marked as an error fails");
+        assert!(
+            matches!(&error, McpError::Failed(text) if text == "{\"error\":\"x\"}"),
+            "the error stays the server text, got {error:?}"
+        );
+    }
+
     // Scenario: erreur du tool
     #[tokio::test]
     async fn tool_error_is_failed_with_the_server_text() {
@@ -1333,9 +1472,10 @@ mod tests {
         );
     }
 
-    // Scenario: délai de requête dépassé
+    // Scenario: délai de requête dépassé (rendu en TimedOut, non en Unreachable : la tâche « Délai de requête
+    // rendu en @McpError::TimedOut » adapte ce test au Must de la spec)
     #[tokio::test]
-    async fn request_timeout_is_unreachable() {
+    async fn request_timeout_is_timed_out() {
         let server = FakeServer::start(Mode::Hang("tools/call")).await;
         let config = McpClientConfig::new(&server.url()).with_request_timeout(Duration::from_millis(300));
         let connector = RmcpConnector::new(config, anonymous());
@@ -1346,8 +1486,26 @@ mod tests {
         .await
         .expect("the connector must give up before the test deadline");
         assert!(
-            matches!(outcome, Err(McpError::Unreachable(_))),
-            "a request without answer must be Unreachable, got {outcome:?}"
+            matches!(outcome, Err(McpError::TimedOut)),
+            "a request without answer must be TimedOut, got {outcome:?}"
+        );
+    }
+
+    // Scenario: un délai de requête dépassé n'est pas un serveur injoignable
+    #[tokio::test]
+    async fn a_server_that_answers_after_the_request_timeout_is_timed_out() {
+        let server = FakeServer::start(Mode::Late("tools/call")).await;
+        let config = McpClientConfig::new(&server.url()).with_request_timeout(Duration::from_millis(300));
+        let connector = RmcpConnector::new(config, anonymous());
+        let outcome = timeout(
+            Duration::from_secs(10),
+            connector.call_tool("echo", &json!({"msg": "x"})),
+        )
+        .await
+        .expect("the connector must give up before the test deadline");
+        assert!(
+            matches!(outcome, Err(McpError::TimedOut)),
+            "an answer that comes after the limit must be TimedOut, not Unreachable, got {outcome:?}"
         );
     }
 

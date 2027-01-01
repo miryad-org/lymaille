@@ -140,6 +140,10 @@ impl EngineBuilder {
             Origin::Core(CORE_GROUP.to_owned()),
             |engine| {
                 vynil_core::engine::core_rhai_register(engine);
+                // `json_decode` overloads for values already read (0.12.0): a map or an array passes through
+                // unchanged, so scripts written before the MCP results conversion keep working.
+                let _map = engine.register_fn("json_decode", |value: rhai::Map| value);
+                let _array = engine.register_fn("json_decode", |value: rhai::Array| value);
                 Ok(())
             },
         )?];
@@ -1005,6 +1009,27 @@ mod tests {
         let typo = failure(&engine, "trackr::start()");
         let message = suggest_for(typo, &candidates_of(&engine)).to_string();
         assert!(!message.contains("tracker"), "no suggestion names it: {message}");
+    }
+
+    // Scenario: json_decode d'une map (`json_decode` sur une valeur déjà lue rend la valeur telle quelle)
+    #[test]
+    fn json_decode_of_a_map_passes_the_value_through() {
+        let engine = built(Presentation::new());
+        assert_eq!(
+            value(&engine, "json_decode(#{a: 1}).a").as_int().ok(),
+            Some(1),
+            "a map passes through"
+        );
+        assert_eq!(
+            value(&engine, "json_decode([2])[0]").as_int().ok(),
+            Some(2),
+            "an array passes through"
+        );
+        assert_eq!(
+            value(&engine, "json_decode(\"{\\\"a\\\":3}\").a").as_int().ok(),
+            Some(3),
+            "a string still decodes"
+        );
     }
 
     #[test]

@@ -26,12 +26,13 @@ Accepts:
 
 Returns:
   @RmcpConnector implémente @McpConnector (donc @McpLister) :
-  `list_tools` rend tous les tools (pagination suivie) convertis en @McpTool ; `call_tool` rend le contenu structuré du résultat s'il existe, sinon la concaténation des contenus textuels en une chaîne JSON ; `reconnect` jette la session courante, rappelle @McpAuth::headers et prépare une nouvelle session (la connexion effective reste paresseuse).
+  `list_tools` rend tous les tools (pagination suivie) convertis en @McpTool ; `call_tool` rend le contenu structuré du résultat s'il existe, sinon la concaténation des contenus textuels, lue comme une valeur quand elle est entièrement un objet ou un tableau JSON, sinon en chaîne ; `reconnect` jette la session courante, rappelle @McpAuth::headers et prépare une nouvelle session (la connexion effective reste paresseuse).
 
 Raises:
-  @McpError::Unreachable: échec de connexion ou de transport (résolution, TLS, délai de connexion ou de requête dépassé, flux coupé, HTTP 5xx, session expirée non récupérable).
+  @McpError::Unreachable: échec de connexion ou de transport (résolution, TLS, délai de connexion dépassé, flux coupé, HTTP 5xx, session expirée non récupérable).
   @McpError::LimitExceeded (`miryad-org/lymaille#41`) : une réponse dépasse `max_response_bytes` (le transport `rmcp` refuse alors la réponse : `max_json_response_size` et `max_sse_event_size` reçoivent ce plafond), le listage dépasse `max_tools` outils ou `max_pages` pages ; jamais de troncature silencieuse. Le texte nomme le plafond franchi (nom et valeur), ni l'URL ni le contenu.
   Limite connue de `rmcp` (décision du développeur principal du 2026-12-15, vérifiée sur 3.11.0 et 3.14.0) : seul le corps JSON trop gros (`ResponseBodyTooLarge`) donne `LimitExceeded`. Un événement SSE (`text/event-stream`) plus gros que le plafond est bien refusé par le transport (la mémoire est bornée : `max_sse_event_size` reçoit `max_response_bytes`), mais `rmcp` avale l'erreur dans une tâche interne et ne rend à l'appelant qu'un `TransportClosed` muet : le résultat est @McpError::Unreachable (« the request did not complete »), indiscernable d'une coupure de flux. Typer ce cas en `LimitExceeded` classerait à tort toute coupure ; il est laissé tel quel jusqu'à ce que `rmcp` expose l'erreur.
+  @McpError::TimedOut : la requête est partie et aucune réponse n'est venue dans le délai de requête.
   @McpError::Failed: le serveur répond mais refuse ou échoue (`isError` du résultat, tool inconnu, HTTP 401 ou 403, réponse illisible) ; le texte est celui du serveur sans en-tête ni jeton.
   Un échec de @McpAuth::headers (./mcp_auth.sdd) est rendu tel quel (@McpError::Failed ou Unreachable selon l'hôte).
 
@@ -41,12 +42,13 @@ Must:
   Aucun fichier, aucun processus, aucun transport stdio : seules les features `client`, `transport-streamable-http-client-reqwest` et `reqwest-tls-no-provider` de `rmcp` sont activées, avec `default-features = false` (la feature `reqwest` de `rmcp` tire `aws-lc` et est proscrite). Le fournisseur TLS de rustls n'est pas choisi par la librairie : l'hôte installe le sien (`reqwest-tls-no-provider`, décision du 2026-10-30), ce qui est documenté.
   Aucune erreur, aucun événement ni aucun journal ne porte un jeton ou une valeur d'en-tête (`agent-sessions#CON-3`) ; les @McpHeaders ne se montrent jamais (./mcp_auth.sdd). Les erreurs de transport rendues ne citent pas les en-têtes.
   La connexion est paresseuse et partagée entre les appels concurrents du même connecteur (une seule session à la fois) ; `reconnect` ne se connecte pas lui-même.
-  Chaque requête est bornée par le délai de requête, la connexion par le délai de connexion (`tokio::time::timeout`) ; un dépassement est @McpError::Unreachable.
+  Chaque requête est bornée par le délai de requête, la connexion par le délai de connexion (`tokio::time::timeout`) ; un dépassement du délai de connexion est @McpError::Unreachable ; un dépassement du délai de requête, requête partie, est @McpError::TimedOut (comme le `Timeout` de `rmcp`).
   Sans fournisseur TLS installé, `rmcp` panique à la construction de son client HTTP, et le connecteur ne peut pas l'éviter : la rustdoc de @RmcpConnector::new dit que l'hôte DOIT avoir installé un fournisseur rustls avant (les tests installent `ring`).
   Classification des erreurs de `rmcp` : par type quand il est nommable (`HttpStatusError`, `AuthRequiredError`, `InsufficientScopeError`), en repli par le texte `Display` (les types transportant `reqwest::Error` ne sont pas nommables sans dépendre de `reqwest`) ; un test par cas (401, 403, 5xx, coupure du flux, délai) alerte si `rmcp` change ses messages.
   L'URL du serveur peut porter un secret (jeton en query) : elle n'apparaît dans aucune erreur rendue ni dans aucun `Debug` (@McpClientConfig compris) ; le corps d'une réponse HTTP n'est jamais repris dans une erreur.
   Les futurs sont `Send` ; le connecteur est `Send + Sync` et se partage derrière un `Arc`.
   La version de `rmcp` est épinglée exactement dans `/Cargo.toml` (l'API change à chaque majeure) ; le connecteur reste le seul point d'adaptation.
+  **JSON rendu en texte (0.12.0, rupture)** : sans `structuredContent` et sans image, quand le texte concaténé, blancs de tête et de fin ôtés, commence par `{` ou `[` et se lit entièrement comme du JSON, le résultat est la valeur JSON ; sinon la chaîne, inchangée. Une erreur d'outil reste une erreur texte.
 
 Depends on:
   ./mcp.sdd
@@ -86,7 +88,7 @@ Scenario: serveur injoignable
 Scenario: délai de requête dépassé
   Given un faux serveur qui ne répond jamais à tools/call et un délai de requête court
   When call_tool est appelé
-  Then l'erreur est Unreachable avant la fin d'un délai raisonnable
+  Then l'erreur est TimedOut avant la fin d'un délai raisonnable
 
 Scenario: authentification refusée
   Given un faux serveur qui répond 401
@@ -138,7 +140,19 @@ Scenario: un événement SSE plus gros que le plafond d'octets n'est pas lu
   When list_tools est appelé
   Then l'erreur est Unreachable (limite connue de `rmcp`, voir Raises), ne contient ni l'URL ni le contenu de l'événement ; avec le plafond par défaut le même serveur est lu normalement
 
+Scenario: un serveur qui rend son JSON en texte
+  Given un résultat sans contenu structuré de texte `{"login":"ana"}`, puis `[1,2]`, puis `{pas du json`, puis `12`
+  When il est converti
+  Then un objet, un tableau, la chaîne, la chaîne
+
+Scenario: un délai de requête dépassé n'est pas un serveur injoignable
+  Given un serveur qui répond après le délai de requête configuré
+  When l'outil est appelé
+  Then l'erreur est TimedOut
+
 Tasks:
+  [x] Délai de requête rendu en @McpError::TimedOut (2027-01-01) ; le test existant du délai est à adapter.
+  [x] 0.12.0 convertir le JSON rendu en texte ; test d'abord.
   [x] #1 Instruire et épingler `rmcp` (cargo add, version exacte à jour, vérification `cargo tree -e features -p rmcp` : ni `schemars`, ni `server`, ni processus ; `cargo tree -d` ; `cargo deny check` avec `ISC`), puis tests et implémentation. Le faux serveur des tests est un serveur HTTP minimal écrit sur `tokio::net::TcpListener` (JSON-RPC `initialize`, `notifications/initialized`, `tools/list`, `tools/call` ; réponses `application/json`), car aucune dépendance de serveur HTTP n'est admise.
       Validé le 2026-10-30 (validator, mutations manuelles ; durcissement après relevés : URL et corps jamais rendus, textes d'erreur de `rmcp` remplacés par des textes fixes, branches mortes supprimées) sous `scripts/check` complet.
   [x] #2 Décidé le 2026-10-30 par le développeur principal : `rmcp` derrière la feature `mcp-http` activée par défaut ; l'hôte choisit le fournisseur TLS ; `ISC` et `CDLA-Permissive-2.0` autorisées ; `windows-sys` déclaré en doublon ; `http` ajoutée ; `rustls` (`ring`) en dev-dependency ; classification d'erreurs par type puis par texte. Reste à confirmer : la valeur par défaut des délais (30 s de requête, 10 s de connexion).

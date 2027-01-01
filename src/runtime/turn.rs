@@ -544,6 +544,10 @@ struct TurnRun {
     /// Characters of reasoning fragments emitted as `ReasoningDelta` during the turn, against the ceiling of the
     /// profile (`agent-sessions/session#FR-21`).
     reasoning_emitted: u64,
+    /// Duration in milliseconds of the reasoning of the last streamed response: from its first reasoning fragment to
+    /// the first text fragment, or to the end of the call when no text came (`src/runtime/turn.sdd`, 0.12.0). The
+    /// loop attaches it to the reasoning it persists; `None` when no reasoning fragment was streamed.
+    reasoning_duration_ms: Option<u64>,
     /// Statistics of the turn, emitted as one `TurnStats` event before `TurnEnded`
     /// (`agent-sessions/session#FR-22`). Distinct from `steps`, which limits the iterations of the loop.
     stats: Stats,
@@ -1079,6 +1083,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             rhai_errors: 0,
             empty_retry: false,
             reasoning_emitted: 0,
+            reasoning_duration_ms: None,
             stats: Stats::default(),
             backoff: Backoff::new(),
             submitted_images: Vec::new(),
@@ -1182,6 +1187,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             rhai_errors: 0,
             empty_retry: false,
             reasoning_emitted: 0,
+            reasoning_duration_ms: None,
             stats: Stats::default(),
             backoff: Backoff::new(),
             submitted_images: Vec::new(),
@@ -1299,6 +1305,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             rhai_errors: 0,
             empty_retry: false,
             reasoning_emitted: 0,
+            reasoning_duration_ms: None,
             stats: Stats::default(),
             backoff: Backoff::new(),
             submitted_images: Vec::new(),
@@ -1772,6 +1779,9 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         // it back or the profile disables the reasoning events: the decode rate counts from there
         // (`src/session/event.sdd`).
         let mut first_fragment: Option<u64> = None;
+        // Time of the first streamed reasoning fragment of the attempt, relative to the call: the measured duration
+        // of the reasoning starts there (`src/runtime/turn.sdd`, 0.12.0).
+        let mut reasoning_started: Option<u64> = None;
         let call = self
             .provider
             .stream_events(request, |fragment: InferenceFragment| match fragment {
@@ -1788,9 +1798,12 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                     }
                 }
                 InferenceFragment::Reasoning(text) => {
+                    let now = clock.now().as_millis().saturating_sub(call_started.as_millis());
                     if first_fragment.is_none() {
-                        first_fragment =
-                            Some(clock.now().as_millis().saturating_sub(call_started.as_millis()));
+                        first_fragment = Some(now);
+                    }
+                    if reasoning_started.is_none() {
+                        reasoning_started = Some(now);
                     }
                     if let Some(masked) = reasoning_masker.as_mut().and_then(|held| held.push(&text)) {
                         emit_reasoning(emitter, turn, cap, sent, &masked);
@@ -1802,15 +1815,10 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             run.stats.note_decode(None);
             return Attempt::Cancelled;
         };
-        // Decode window of the attempt: from its first generated fragment to the end of the call
-        // (`src/session/event.sdd`).
-        let decode_ms = first_fragment.map(|at| {
-            clock
-                .now()
-                .as_millis()
-                .saturating_sub(call_started.as_millis())
-                .saturating_sub(at)
-        });
+        // End of the call relative to its start, and decode window of the attempt: from its first generated
+        // fragment to that end (`src/session/event.sdd`).
+        let call_end = clock.now().as_millis().saturating_sub(call_started.as_millis());
+        let decode_ms = first_fragment.map(|at| call_end.saturating_sub(at));
         match result {
             Ok(response) => {
                 if let Some(text) = masker.finish() {
@@ -1821,6 +1829,12 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                 }
                 run.stats.note_ttft(ttft);
                 run.stats.note_decode(decode_ms);
+                // Duration of the reasoning of this response: from its first streamed fragment to the first text
+                // fragment, or to the end of the call when no text came. A tool call never arrives as a fragment,
+                // so the end of the call covers it (`src/runtime/turn.sdd`, 0.12.0). No reasoning fragment, no
+                // duration: the field stays `None`.
+                run.reasoning_duration_ms =
+                    reasoning_started.map(|start| ttft.unwrap_or(call_end).saturating_sub(start));
                 Attempt::Response(response)
             }
             Err(error) => {
@@ -1896,14 +1910,33 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         });
     }
 
-    /// Masks a response of the model before it enters the history.
-    fn mask_message(&self, content: &str, reasoning: Option<&Reasoning>, calls: &[ToolCall]) -> Message {
+    /// Masks a response of the model before it enters the history. `duration_ms` is the duration the loop measured
+    /// for the streamed reasoning of the response, when it measured one
+    /// (`src/runtime/turn.sdd`, 0.12.0).
+    fn mask_message(
+        &self,
+        content: &str,
+        reasoning: Option<&Reasoning>,
+        calls: &[ToolCall],
+        duration_ms: Option<u64>,
+    ) -> Message {
         let redactor = &self.config.redactor;
         Message::assistant(
             redactor.redact(content),
-            reasoning.map(|thought| Reasoning::new(thought.emitter(), redactor.redact(thought.text()))),
+            reasoning.map(|thought| self.mask_reasoning(thought, duration_ms)),
             calls.iter().map(|call| self.mask_call(call)).collect(),
         )
+    }
+
+    /// Masks a reasoning, keeping its emitter, and carries the duration the loop measured for it, or the one the
+    /// provider gave it when the loop measured none (`src/runtime/turn.sdd`, 0.12.0).
+    fn mask_reasoning(&self, thought: &Reasoning, measured_ms: Option<u64>) -> Reasoning {
+        let duration = thought.duration_ms().or(measured_ms);
+        let masked = Reasoning::new(thought.emitter(), self.config.redactor.redact(thought.text()));
+        match duration {
+            Some(ms) => masked.with_duration_ms(ms),
+            None => masked,
+        }
     }
 
     /// Masks the identifier, the name and the arguments of a tool call.
@@ -1917,10 +1950,16 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
     }
 
     /// Appends a discarded message carrying the masked reasoning, with its emitter, of a response the loop set aside
-    /// (`agent-sessions/session#FR-16`). It stays out of the requests to the model.
-    fn push_discarded(&mut self, cause: DiscardCause, reasoning: Option<&Reasoning>) {
-        let masked = reasoning
-            .map(|thought| Reasoning::new(thought.emitter(), self.config.redactor.redact(thought.text())));
+    /// (`agent-sessions/session#FR-16`). It stays out of the requests to the model. `duration_ms` is the duration the
+    /// loop measured for the streamed reasoning of the discarded response, when it measured one
+    /// (`src/runtime/turn.sdd`, 0.12.0).
+    fn push_discarded(
+        &mut self,
+        cause: DiscardCause,
+        reasoning: Option<&Reasoning>,
+        duration_ms: Option<u64>,
+    ) {
+        let masked = reasoning.map(|thought| self.mask_reasoning(thought, duration_ms));
         self.state
             .push_message(Message::discarded(cause, masked), self.config.clock.now());
     }
@@ -1949,14 +1988,18 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
                 has_tool_calls,
             });
             if !has_text && !has_tool_calls {
-                self.push_discarded(DiscardCause::Truncated, reasoning.as_ref());
+                self.push_discarded(
+                    DiscardCause::Truncated,
+                    reasoning.as_ref(),
+                    run.reasoning_duration_ms,
+                );
                 return Ok(Some(Finish {
                     outcome: Outcome::Failed,
                     response: CUT_MESSAGE.to_owned(),
                 }));
             }
         } else if content.trim().is_empty() && tool_calls.is_empty() {
-            self.push_discarded(DiscardCause::Empty, reasoning.as_ref());
+            self.push_discarded(DiscardCause::Empty, reasoning.as_ref(), run.reasoning_duration_ms);
             let will_retry = !run.empty_retry;
             self.emitter.emit(EventKind::EmptyResponse { will_retry });
             if will_retry {
@@ -1973,7 +2016,7 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
             }));
         }
         run.empty_retry = false;
-        let message = self.mask_message(content, reasoning.as_ref(), tool_calls);
+        let message = self.mask_message(content, reasoning.as_ref(), tool_calls, run.reasoning_duration_ms);
         self.tokens.added(self.tokens.estimate(message_chars(&message)));
         let masked_content = self.config.redactor.redact(content);
         self.state.push_message(message, self.config.clock.now());
@@ -8937,6 +8980,117 @@ mod tests {
             stats_at,
             Some(turn_ended_at(&parts).saturating_sub(1)),
             "TurnStats is immediately before TurnEnded"
+        );
+    }
+
+    // --- durée du raisonnement ------------------------------------------------------------------------------------
+
+    /// The reasoning of the first assistant message of the history, when the history holds one.
+    fn first_reasoning(
+        runner: &TurnRunner<impl InferenceProvider, Strategy, Arc<InMemoryStore>>,
+    ) -> Reasoning {
+        runner
+            .state()
+            .history()
+            .messages()
+            .iter()
+            .find_map(|message| match message {
+                Message::Assistant { reasoning, .. } => reasoning.clone(),
+                Message::System { .. }
+                | Message::User { .. }
+                | Message::ToolResult { .. }
+                | Message::Boundary { .. }
+                | Message::Discarded { .. } => None,
+            })
+            .expect("the history must hold the reasoning of the answer")
+    }
+
+    // Scenario: le temps de réflexion est mesuré
+    #[tokio::test]
+    async fn the_reflection_time_is_measured() {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let options = Options {
+            clock: Arc::clone(&clock),
+            ..Options::named("t-reasoning-duration")
+        };
+        let provider = Timed::new(
+            Arc::clone(&clock),
+            vec![TimedStep {
+                fragments: vec![
+                    (0, InferenceFragment::Reasoning("penser".to_owned())),
+                    (2000, InferenceFragment::Reasoning("longtemps".to_owned())),
+                    (0, InferenceFragment::Text("Bonjour".to_owned())),
+                ],
+                tail_ms: 0,
+                reply: Ok(InferenceResponse::new(
+                    Message::assistant(
+                        "Bonjour",
+                        Some(Reasoning::new("m1", "penser longtemps")),
+                        Vec::new(),
+                    ),
+                    None,
+                )),
+            }],
+        );
+        let (mut runner, _parts) = assemble(provider, options);
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert_eq!(
+            first_reasoning(&runner).duration_ms(),
+            Some(2000),
+            "the persisted reasoning must last the 2000 ms between its first fragment and the first text"
+        );
+    }
+
+    // Must (src/runtime/turn.sdd, 0.12.0) : chaque réponse dont un raisonnement a été reçu en flux le porte,
+    // une réponse écartée comprise
+    #[tokio::test]
+    async fn the_reasoning_duration_of_a_discarded_response_is_kept() {
+        let clock = Arc::new(ManualClock::new(Timestamp::from_millis(0)));
+        let options = Options {
+            clock: Arc::clone(&clock),
+            ..Options::named("t-reasoning-duration-discarded")
+        };
+        let provider = Timed::new(
+            Arc::clone(&clock),
+            vec![
+                TimedStep {
+                    fragments: vec![(0, InferenceFragment::Reasoning("penser".to_owned()))],
+                    tail_ms: 500,
+                    reply: Ok(InferenceResponse::new(
+                        Message::assistant("", Some(Reasoning::new("m1", "penser")), Vec::new()),
+                        None,
+                    )),
+                },
+                TimedStep {
+                    fragments: Vec::new(),
+                    tail_ms: 0,
+                    reply: Ok(InferenceResponse::new(
+                        Message::assistant("fait", None, Vec::new()),
+                        None,
+                    )),
+                },
+            ],
+        );
+        let (mut runner, _parts) = assemble(provider, options);
+        let output = run(&mut runner, "salut").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the retried turn is valid");
+        let Some(Message::Discarded {
+            reasoning: Some(thought),
+            ..
+        }) = runner
+            .state()
+            .history()
+            .messages()
+            .iter()
+            .find(|message| matches!(message, Message::Discarded { .. }))
+        else {
+            panic!("the history must hold the discarded response");
+        };
+        assert_eq!(
+            thought.duration_ms(),
+            Some(500),
+            "the discarded reasoning must carry the time from its first fragment to the end of the response"
         );
     }
 

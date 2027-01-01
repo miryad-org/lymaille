@@ -44,6 +44,7 @@ Must:
   Les fonctions sont synchrones et appellent le connecteur par `vynil_core::rt::block_on` ; sur un runtime `current_thread`, elles rendent l'erreur explicite de `vynil-core`.
   Le mode coquille ne reçoit qu'un @McpLister : aucun appel au serveur n'est possible. Un serveur injoignable au listage fait échouer l'ouverture de la cible avec une erreur qui nomme le rôle.
   Aucun secret : les références d'authentification sont résolues par l'hôte avant d'arriver au connecteur ; ni événement, ni erreur, ni documentation n'en portent. Le texte d'erreur d'un tool passe par le @Redactor.
+  Un appel en @McpError::TimedOut n'est JAMAIS retenté (l'outil n'est pas forcément sans effet) : aucun @EventKind::McpReconnect, l'erreur est rendue au script avec le rôle, le statut de l'enregistrement est `error`, et l'appel suivant commence par `reconnect()`.
 
 Depends on:
   ./mcp.sdd
@@ -165,7 +166,13 @@ Scenario: runtime current_thread
   When une fonction est appelée
   Then l'erreur explicite de `vynil-core` est rendue et le connecteur n'a reçu aucun appel
 
+Scenario: un appel trop long n'est pas relancé
+  Given un connecteur dont l'appel rend TimedOut et une politique à 3 tentatives
+  When le script appelle l'outil
+  Then le connecteur a reçu exactement un appel, aucun McpReconnect n'est émis et l'erreur dit que l'appel peut encore être en cours
+
 Tasks:
+  [x] Aucune relance d'un appel dont le délai est dépassé (2027-01-01 : quatre builds concurrents sur une sandbox).
   [x] #8 Ligne d'usage et ligne des champs facultatifs dans la documentation de chaque fonction, modes réel et coquille (lot 0.2-B1, `agent-sessions/modules#FR-12`, `AC-8`, `miryad-org/lymaille#3`) : les six Scenarios ci-dessus, tests puis implémentation. Écrit pour la lecture de ../scratchpad/introspect.sdd #12.
       Validé le 2026-11-04 (validator, après un FAIL d'abord : bornes 400 caractères et douze champs puis douze noms facultatifs clouées par cinq tests de frontière, tous les mutants de contrat du diff tués). Équivalents dégénérés actés par l'orchestrateur, non testés : les deux mutants de la garde `shown > 0` (ligne de la boucle de coupe), distinguables seulement par un en-tête ou un champ unique de plus de ~360 caractères, hors du contrat. Le `Returns` porte la consignation des deux lectures validées : signal `, …` uniforme pour tout omis, ordre alphabétique de la ligne facultative.
   [x] #1 Tests puis implémentation (`McpReconnect` est livré, ../session/event.sdd #8). Code et tests livrés, validés le 2026-10-30 (validator, mutations manuelles, trois écarts de tests corrigés) sous `SKIP=deny scripts/check`, puis `scripts/check` complet après l'autorisation de `MIT-0` (voir #6).
