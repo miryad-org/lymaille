@@ -522,7 +522,7 @@ Scenario: le temps de réflexion est mesuré
   Then le raisonnement persisté dure 2000 ms
 
 Tasks:
-  [ ] 0.12.0 mesurer la durée du raisonnement ; après history ; test d'abord.
+  [x] 0.12.0 mesurer la durée du raisonnement ; après history ; test d'abord.
   [x] 0.11.0 corrections de `run_pad` (bail perdu, éditions de session, images) et test de `pad_definition` ; tests d'abord.
       Validé 2027-01-01 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.11.0 `run_pad` et `pad_definition` ; tests d'abord.

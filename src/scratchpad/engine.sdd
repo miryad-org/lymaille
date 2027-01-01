@@ -159,7 +159,7 @@ Scenario: json_decode d'une map
   Then 1 et 2, et `json_decode("{\"a\":3}").a` rend toujours 3
 
 Tasks:
-  [ ] 0.12.0 `json_decode` accepte une valeur déjà lue ; test d'abord.
+  [x] 0.12.0 `json_decode` accepte une valeur déjà lue ; test d'abord.
   [x] #21 Revue 0.4.0, point A : @Catalog lit les modules statiques du moteur au moment du catalogue (présentés et enregistrés par une étape), origine `Module` ; les deux Scenarios ci-dessus, tests d'abord (le second est un garde-fou vert d'emblée : un module non listé reste hors catalogue). Décision actée par le développeur principal. Implémentation : ./introspect.sdd #14.
       Validé le 2026-11-22 (validator : PASS ; trois retouches du développeur principal : libellés LLM « module », commentaires Scenario en français, visibilité crate documentée dans ./modules.sdd).
   [x] #18 Lot 0.4.0-B : le moteur de session ne lit plus de groupe : supprimer `register_group`, `group_name` et la boucle sur `grants.groups()` de `EngineBuilder::build`, ainsi que `Origin::Core("host")` ; ajuster ../scratchpad/introspect.rs (attribution d'origine), les tests `granted_host_group_*` (remplacés par les deux Scenarios ci-dessus, avec et sans les features `fs`/`shell`). Réponse à `agent-sessions/scratchpad#FR-11` et `AC-10`. Dépend de ./presentation.sdd #8 et de ./capabilities.sdd #1 (le module `host` y est construit).

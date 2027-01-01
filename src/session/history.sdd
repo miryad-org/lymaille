@@ -124,7 +124,7 @@ Scenario: la durée survit à la sauvegarde
   Then 1200 puis aucune, et l'ancien état se relit sans durée
 
 Tasks:
-  [ ] 0.12.0 durée du raisonnement ; test d'abord.
+  [x] 0.12.0 durée du raisonnement ; test d'abord.
   [x] 0.8.0 images : voir ./image.sdd #1.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #152-miryad-core : `ToolResult` porte un champ facultatif `outcome { duration_ms, error }` (absent des états déjà persistés, qui restent lisibles : `serde(default)` et non sérialisé quand absent ; `Message::tool_result` inchangé, un bâtisseur `with_outcome` l'ajoute). `error` est le texte d'échec masqué, absent quand l'appel a réussi. Tests d'abord : aller-retour avec et sans, lecture d'un état ancien.

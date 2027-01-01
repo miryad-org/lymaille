@@ -96,7 +96,7 @@ Scenario: le dépassement de délai a son propre texte
   Then le texte dit que le délai est dépassé et que l'appel peut encore être en cours sur le serveur
 
 Tasks:
-  [ ] Variante @McpError::TimedOut (2027-01-01).
+  [x] Variante @McpError::TimedOut (2027-01-01).
   [x] #1 Tests puis implémentation.
       Posé à l'implémentation : les constructeurs de @ScriptedConnector consomment `self` ; un tool est connu s'il figure dans `new` ; `fail_unreachable(n)` fixe le compteur ; chaque appel (tool inconnu compris) consomme d'abord le compteur et est compté par `calls()` ; `received()` ne contient que les appels arrivés au serveur ; `reconnect` ne consomme rien ; @McpError est propre au module (distinct de @ModulesError) ; @McpTool se sérialise avec les champs `name`, `description`, `input_schema`. Le Scenario « listage seul n'appelle pas » est vérifié par la signature (un test de compilation n'est pas requis : le validateur le constate à la lecture).
   [x] #5 Notifications du serveur (Décision du 2026-10-31 (accord du développeur principal), lot Q4, `agent-sessions/modules#FR-7`) : @McpNotification (nom du serveur, méthode, paramètres JSON masquables) et une méthode `next_notification()` de @McpConnector, asynchrone (`impl Future<Output = Option<McpNotification>> + Send`), de corps par défaut `None` (aucune notification : un connecteur existant compile inchangé) ; @ScriptedConnector gagne un moyen de scripter des notifications. L'hôte boucle sur `next_notification()` et appelle `EventHub::notify` de `delegation` avec la source `mcp` : `modules` ne dépend pas de `delegation`.

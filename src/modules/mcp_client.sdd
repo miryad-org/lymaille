@@ -151,8 +151,8 @@ Scenario: un délai de requête dépassé n'est pas un serveur injoignable
   Then l'erreur est TimedOut
 
 Tasks:
-  [ ] Délai de requête rendu en @McpError::TimedOut (2027-01-01) ; le test existant du délai est à adapter.
-  [ ] 0.12.0 convertir le JSON rendu en texte ; test d'abord.
+  [x] Délai de requête rendu en @McpError::TimedOut (2027-01-01) ; le test existant du délai est à adapter.
+  [x] 0.12.0 convertir le JSON rendu en texte ; test d'abord.
   [x] #1 Instruire et épingler `rmcp` (cargo add, version exacte à jour, vérification `cargo tree -e features -p rmcp` : ni `schemars`, ni `server`, ni processus ; `cargo tree -d` ; `cargo deny check` avec `ISC`), puis tests et implémentation. Le faux serveur des tests est un serveur HTTP minimal écrit sur `tokio::net::TcpListener` (JSON-RPC `initialize`, `notifications/initialized`, `tools/list`, `tools/call` ; réponses `application/json`), car aucune dépendance de serveur HTTP n'est admise.
       Validé le 2026-10-30 (validator, mutations manuelles ; durcissement après relevés : URL et corps jamais rendus, textes d'erreur de `rmcp` remplacés par des textes fixes, branches mortes supprimées) sous `scripts/check` complet.
   [x] #2 Décidé le 2026-10-30 par le développeur principal : `rmcp` derrière la feature `mcp-http` activée par défaut ; l'hôte choisit le fournisseur TLS ; `ISC` et `CDLA-Permissive-2.0` autorisées ; `windows-sys` déclaré en doublon ; `http` ajoutée ; `rustls` (`ring`) en dev-dependency ; classification d'erreurs par type puis par texte. Reste à confirmer : la valeur par défaut des délais (30 s de requête, 10 s de connexion).
