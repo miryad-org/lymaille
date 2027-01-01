@@ -12,6 +12,8 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 
 ### Ajouté
 
+- `json_decode` accepte une map ou un tableau déjà lu : la valeur est rendue telle quelle, pour que les scripts
+  écrits avant la conversion des résultats MCP continuent de marcher (`src/scratchpad/engine.sdd`).
 - Durée du raisonnement : `Reasoning` porte `duration_ms` (facultatif, persisté), mesurée du premier fragment de
   raisonnement au premier texte ou appel d'outil ; les états enregistrés sans elle se relisent.
 - Variante `McpError::TimedOut` : la requête MCP est partie et n'a pas reçu de réponse dans le délai ; le serveur a
