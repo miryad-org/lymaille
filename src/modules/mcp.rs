@@ -26,6 +26,11 @@ pub enum McpError {
     /// would answer the same (`miryad-org/lymaille#41`).
     #[error("the MCP server answered beyond a limit: {0}")]
     LimitExceeded(String),
+    /// The request left and no answer came within the time limit. The server may have run the tool, or may still be
+    /// running it: this is not [`McpError::Unreachable`]. The caller does not retry: the tool is not necessarily
+    /// without effect.
+    #[error("the request timed out: the call may still be running on the server")]
+    TimedOut,
 }
 
 /// A tool as an MCP server describes it: its name, its description and its input schema.
@@ -116,7 +121,8 @@ pub trait McpLister: Send + Sync {
     /// # Errors
     ///
     /// Returns [`McpError::Unreachable`] when the server does not answer, [`McpError::Failed`] when its answer is
-    /// unreadable, and [`McpError::LimitExceeded`] when its answer goes beyond one of the limits of the connector.
+    /// unreadable, [`McpError::LimitExceeded`] when its answer goes beyond one of the limits of the connector, and
+    /// [`McpError::TimedOut`] when the request left and no answer came within the time limit.
     fn list_tools(&self) -> impl Future<Output = Result<Vec<McpTool>, McpError>> + Send;
 }
 
@@ -127,8 +133,9 @@ pub trait McpConnector: McpLister {
     /// # Errors
     ///
     /// Returns [`McpError::Unreachable`] when the server does not answer, [`McpError::Failed`] when the server answers
-    /// with an error (unknown tool, error of the tool, unreadable answer), and [`McpError::LimitExceeded`] when its
-    /// answer goes beyond one of the limits of the connector.
+    /// with an error (unknown tool, error of the tool, unreadable answer), [`McpError::LimitExceeded`] when its
+    /// answer goes beyond one of the limits of the connector, and [`McpError::TimedOut`] when the request left and
+    /// no answer came within the time limit.
     fn call_tool(
         &self,
         name: &str,
@@ -143,8 +150,9 @@ pub trait McpConnector: McpLister {
     /// # Errors
     ///
     /// The same errors as [`Self::call_tool`]: [`McpError::Unreachable`] when the server does not answer,
-    /// [`McpError::Failed`] when the server answers with an error, and [`McpError::LimitExceeded`] when its
-    /// answer goes beyond one of the limits of the connector.
+    /// [`McpError::Failed`] when the server answers with an error, [`McpError::LimitExceeded`] when its
+    /// answer goes beyond one of the limits of the connector, and [`McpError::TimedOut`] when the request left
+    /// and no answer came within the time limit.
     fn call_tool_with_images(
         &self,
         name: &str,
@@ -585,6 +593,11 @@ mod tests {
         assert_eq!(
             McpError::LimitExceeded("the 1 MiB answer limit".to_owned()).to_string(),
             "the MCP server answered beyond a limit: the 1 MiB answer limit"
+        );
+        // Scenario: le dépassement de délai a son propre texte
+        assert_eq!(
+            McpError::TimedOut.to_string(),
+            "the request timed out: the call may still be running on the server"
         );
     }
 

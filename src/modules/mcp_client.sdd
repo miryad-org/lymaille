@@ -87,7 +87,7 @@ Scenario: serveur injoignable
 Scenario: délai de requête dépassé
   Given un faux serveur qui ne répond jamais à tools/call et un délai de requête court
   When call_tool est appelé
-  Then l'erreur est Unreachable avant la fin d'un délai raisonnable
+  Then l'erreur est TimedOut avant la fin d'un délai raisonnable
 
 Scenario: authentification refusée
   Given un faux serveur qui répond 401

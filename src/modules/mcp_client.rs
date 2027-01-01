@@ -287,14 +287,15 @@ impl<A: McpAuth> RmcpConnector<A> {
         Ok(peer)
     }
 
-    /// Bounds a request by the request time limit.
+    /// Bounds a request by the request time limit. The request had left: an elapsed limit is [`McpError::TimedOut`],
+    /// not an unreachable server.
     async fn bounded<T>(
         &self,
         request: impl Future<Output = Result<T, ServiceError>>,
     ) -> Result<T, McpError> {
         timeout(self.config.request_timeout, request)
             .await
-            .map_err(|_elapsed| McpError::Unreachable("the request timed out".to_owned()))?
+            .map_err(|_elapsed| McpError::TimedOut)?
             .map_err(|error| service_error(&error))
     }
 
@@ -445,7 +446,8 @@ fn service_error(error: &ServiceError) -> McpError {
     match error {
         ServiceError::McpError(data) => McpError::Failed(data.message.to_string()),
         ServiceError::TransportSend(transport) => classify(transport),
-        ServiceError::TransportClosed | ServiceError::Cancelled { .. } | ServiceError::Timeout { .. } => {
+        ServiceError::Timeout { .. } => McpError::TimedOut,
+        ServiceError::TransportClosed | ServiceError::Cancelled { .. } => {
             McpError::Unreachable("the request did not complete".to_owned())
         }
         _ => McpError::Failed("the server answered the request with an unusable result".to_owned()),
@@ -500,7 +502,7 @@ fn json_text_or_value(text: String) -> Value {
 
 /// Converts the result of a tool: the error text, else the structured content, else the concatenated
 /// texts, converted when they read entirely as a JSON object or array and the result renders no image
-/// (task 0.12.0 of ./mcp_client.sdd).
+/// (task 0.12.0 of `./mcp_client.sdd`).
 fn tool_value(result: &CallToolResult) -> Result<Value, McpError> {
     if let Some(error) = tool_error(result) {
         return Err(error);
@@ -698,6 +700,9 @@ mod tests {
         Status(u16, Option<&'static str>),
         /// Never answers the JSON-RPC method of this name.
         Hang(&'static str),
+        /// Answers the JSON-RPC method of this name only after a delay longer than the request time limit of the
+        /// connector: the answer arrives after the connector has given up.
+        Late(&'static str),
         /// Closes the connection without answering.
         Drop,
         /// Answers `initialize` with a result that is not an initialize result.
@@ -914,6 +919,8 @@ mod tests {
                 return;
             }
             Mode::Hang(hung) if hung == method => std::future::pending::<()>().await,
+            // The answer of `Late` comes after the request time limit of the connector: it gives up first.
+            Mode::Late(hung) if hung == method => tokio::time::sleep(Duration::from_secs(2)).await,
             Mode::EmptyAnswer => {
                 respond(&mut stream, 200, &[], "").await;
                 return;
@@ -930,6 +937,7 @@ mod tests {
             }
             Mode::Normal
             | Mode::Hang(_)
+            | Mode::Late(_)
             | Mode::BadInitialize
             | Mode::Notify
             | Mode::Flood
@@ -1011,6 +1019,7 @@ mod tests {
                 Mode::Normal
                 | Mode::Status(..)
                 | Mode::Hang(_)
+                | Mode::Late(_)
                 | Mode::Drop
                 | Mode::BadInitialize
                 | Mode::EmptyAnswer
@@ -1463,9 +1472,10 @@ mod tests {
         );
     }
 
-    // Scenario: délai de requête dépassé
+    // Scenario: délai de requête dépassé (rendu en TimedOut, non en Unreachable : la tâche « Délai de requête
+    // rendu en @McpError::TimedOut » adapte ce test au Must de la spec)
     #[tokio::test]
-    async fn request_timeout_is_unreachable() {
+    async fn request_timeout_is_timed_out() {
         let server = FakeServer::start(Mode::Hang("tools/call")).await;
         let config = McpClientConfig::new(&server.url()).with_request_timeout(Duration::from_millis(300));
         let connector = RmcpConnector::new(config, anonymous());
@@ -1476,8 +1486,26 @@ mod tests {
         .await
         .expect("the connector must give up before the test deadline");
         assert!(
-            matches!(outcome, Err(McpError::Unreachable(_))),
-            "a request without answer must be Unreachable, got {outcome:?}"
+            matches!(outcome, Err(McpError::TimedOut)),
+            "a request without answer must be TimedOut, got {outcome:?}"
+        );
+    }
+
+    // Scenario: un délai de requête dépassé n'est pas un serveur injoignable
+    #[tokio::test]
+    async fn a_server_that_answers_after_the_request_timeout_is_timed_out() {
+        let server = FakeServer::start(Mode::Late("tools/call")).await;
+        let config = McpClientConfig::new(&server.url()).with_request_timeout(Duration::from_millis(300));
+        let connector = RmcpConnector::new(config, anonymous());
+        let outcome = timeout(
+            Duration::from_secs(10),
+            connector.call_tool("echo", &json!({"msg": "x"})),
+        )
+        .await
+        .expect("the connector must give up before the test deadline");
+        assert!(
+            matches!(outcome, Err(McpError::TimedOut)),
+            "an answer that comes after the limit must be TimedOut, not Unreachable, got {outcome:?}"
         );
     }
 

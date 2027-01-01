@@ -10,6 +10,13 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 
 ## [0.12.0]
 
+### Ajouté
+
+- Variante `McpError::TimedOut` : la requête MCP est partie et n'a pas reçu de réponse dans le délai ; le serveur a
+  pu exécuter l'outil, ou l'exécuter encore. Son texte dit que le délai est dépassé et que l'appel peut encore être
+  en cours sur le serveur. `McpError` est `#[non_exhaustive]` : l'ajout n'est pas une rupture
+  (`src/modules/mcp.sdd`).
+
 ### Modifié
 
 - Rupture : le connecteur MCP réel convertit le JSON rendu en texte en valeur JSON. Quand un résultat de tool
@@ -19,6 +26,13 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
   erreur d'outil reste une erreur texte, même quand son texte se lirait comme du JSON. Un hôte ou un script
   qui lisait le résultat d'un tool MCP comme la chaîne JSON qu'il contient doit relire la valeur rendue :
   elle est désormais l'objet ou le tableau lui-même (`src/modules/mcp_client.sdd`).
+- Rupture : le dépassement du délai de requête d'un appel MCP n'est plus rendu en `McpError::Unreachable` : le
+  connecteur réel le rend en `McpError::TimedOut`, comme le `Timeout` de `rmcp` ; un délai de connexion dépassé
+  reste `Unreachable`. Un hôte qui classait `Unreachable` pour décider d'une reconnexion ne reconnecte plus sur
+  un délai de requête. Le module Rhai d'un rôle MCP ne relance jamais un appel dont le délai est dépassé (l'outil
+  n'est pas forcément sans effet) : aucun événement `McpReconnect`, l'enregistrement d'appel porte le statut
+  `error`, l'erreur rendue au script dit que l'appel peut encore être en cours sur le serveur, et l'appel suivant
+  commence par une reconnexion (`src/modules/mcp_client.sdd`, `src/modules/mcp_module.sdd`).
 
 ## [0.11.0]
 

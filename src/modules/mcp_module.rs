@@ -367,6 +367,9 @@ enum CallFailure {
     Unreachable(u32),
     /// The server answered with an error; the text is the server's own, not yet masked.
     Failed(String),
+    /// The request left and no answer came within the time limit; the tool may still be running on the server, so
+    /// the call is never retried.
+    TimedOut,
 }
 
 impl<C: McpConnector> ToolCall<C> {
@@ -408,6 +411,15 @@ impl<C: McpConnector> ToolCall<C> {
                     "the MCP server `{}` is unreachable after {attempts} attempts",
                     shared.role
                 ))))
+            }
+            Err(CallFailure::TimedOut) => {
+                // The call left and may still be running on the server: the session is re-established before the
+                // next call (`src/modules/mcp_module.sdd`).
+                shared.needs_reconnect.store(true, Ordering::Release);
+                self.record(&json, "error", started);
+                Err(Box::new(self.runtime_error(
+                    "the call timed out: it may still be running on the server and is not retried",
+                )))
             }
         }
     }
@@ -525,13 +537,15 @@ impl<C: McpConnector> ToolCall<C> {
     }
 }
 
-/// The failure of a call that is not an unreachable server. A crossed limit is a tool failure with the text of the
-/// connector, never retried (`miryad-org/lymaille#41`).
+/// The failure of a call that is not an unreachable server: a tool error, a crossed limit with the text of the
+/// connector (`miryad-org/lymaille#41`), or a call whose time limit passed. A timed-out call is never retried
+/// (`src/modules/mcp_module.sdd`).
 fn failure_of(error: McpError) -> CallFailure {
     match error {
         McpError::Failed(text) | McpError::Unreachable(text) | McpError::LimitExceeded(text) => {
             CallFailure::Failed(text)
         }
+        McpError::TimedOut => CallFailure::TimedOut,
     }
 }
 
@@ -1437,6 +1451,40 @@ mod tests {
             "a single call reaches the connector"
         );
         assert_eq!(calls_of(&sink)[0].status, "error");
+    }
+
+    // Scenario: un appel trop long n'est pas relancé (et le Must : l'appel suivant commence par reconnect())
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_timed_out_call_is_never_retried() {
+        let connector = Arc::new(OrderedConnector::new(vec![Err(McpError::TimedOut)]));
+        let sink = Arc::new(RecordingSink::new());
+        let engine = engine_with(&connector, env(&sink, quick())).await;
+        let text = error_text(engine.eval::<Dynamic>("grafana::get_pods(#{})"));
+        assert!(
+            text.contains("may still be running"),
+            "the error says the call may still be running on the server: {text}"
+        );
+        assert!(
+            text.contains("grafana") && text.contains("get_pods"),
+            "the error names the role: {text}"
+        );
+        assert_eq!(
+            reconnects_of(&sink),
+            no_reconnects(),
+            "no retry event for a call that timed out"
+        );
+        assert_eq!(
+            connector.order(),
+            vec!["call_tool"],
+            "exactly one call reaches the connector"
+        );
+        assert_eq!(calls_of(&sink)[0].status, "error");
+        succeeds(&engine, "grafana::get_pods(#{})", "the call is made again");
+        assert_eq!(
+            connector.order(),
+            vec!["call_tool", "reconnect", "call_tool"],
+            "the next call reconnects before its first call"
+        );
     }
 
     // Scenario: un échec transitoire est rattrapé
