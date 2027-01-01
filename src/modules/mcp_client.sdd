@@ -47,6 +47,7 @@ Must:
   L'URL du serveur peut porter un secret (jeton en query) : elle n'apparaît dans aucune erreur rendue ni dans aucun `Debug` (@McpClientConfig compris) ; le corps d'une réponse HTTP n'est jamais repris dans une erreur.
   Les futurs sont `Send` ; le connecteur est `Send + Sync` et se partage derrière un `Arc`.
   La version de `rmcp` est épinglée exactement dans `/Cargo.toml` (l'API change à chaque majeure) ; le connecteur reste le seul point d'adaptation.
+  **JSON rendu en texte (0.12.0, rupture)** : sans `structuredContent` et sans image, quand le texte concaténé, blancs de tête et de fin ôtés, commence par `{` ou `[` et se lit entièrement comme du JSON, le résultat est la valeur JSON ; sinon la chaîne, inchangée. Une erreur d'outil reste une erreur texte.
 
 Depends on:
   ./mcp.sdd
@@ -138,7 +139,13 @@ Scenario: un événement SSE plus gros que le plafond d'octets n'est pas lu
   When list_tools est appelé
   Then l'erreur est Unreachable (limite connue de `rmcp`, voir Raises), ne contient ni l'URL ni le contenu de l'événement ; avec le plafond par défaut le même serveur est lu normalement
 
+Scenario: un serveur qui rend son JSON en texte
+  Given un résultat sans contenu structuré de texte `{"login":"ana"}`, puis `[1,2]`, puis `{pas du json`, puis `12`
+  When il est converti
+  Then un objet, un tableau, la chaîne, la chaîne
+
 Tasks:
+  [ ] 0.12.0 convertir le JSON rendu en texte ; test d'abord.
   [x] #1 Instruire et épingler `rmcp` (cargo add, version exacte à jour, vérification `cargo tree -e features -p rmcp` : ni `schemars`, ni `server`, ni processus ; `cargo tree -d` ; `cargo deny check` avec `ISC`), puis tests et implémentation. Le faux serveur des tests est un serveur HTTP minimal écrit sur `tokio::net::TcpListener` (JSON-RPC `initialize`, `notifications/initialized`, `tools/list`, `tools/call` ; réponses `application/json`), car aucune dépendance de serveur HTTP n'est admise.
       Validé le 2026-10-30 (validator, mutations manuelles ; durcissement après relevés : URL et corps jamais rendus, textes d'erreur de `rmcp` remplacés par des textes fixes, branches mortes supprimées) sous `scripts/check` complet.
   [x] #2 Décidé le 2026-10-30 par le développeur principal : `rmcp` derrière la feature `mcp-http` activée par défaut ; l'hôte choisit le fournisseur TLS ; `ISC` et `CDLA-Permissive-2.0` autorisées ; `windows-sys` déclaré en doublon ; `http` ajoutée ; `rustls` (`ring`) en dev-dependency ; classification d'erreurs par type puis par texte. Reste à confirmer : la valeur par défaut des délais (30 s de requête, 10 s de connexion).

@@ -59,6 +59,7 @@ Must:
   @RunScope est une garde `pub(crate)` qu'ouvre ./run.sdd autour d'une évaluation : elle installe sur le fil courant le @CancelHandle du run et le tampon de sortie, et les rétablit à sa destruction, y compris sur panique. Deux évaluations concurrentes sur deux fils ne se voient pas (l'état est par fil, jamais global au processus).
   Le @ScratchpadEngine est `Send + Sync` (Rhai est compilé avec `sync`, `agent-sessions/scratchpad#DEC-2`) : un seul moteur sert tous les runs d'une session, il se partage derrière un `Arc`.
   L'API publique n'accepte que des types de la crate et les types de Rhai déjà exposés par les specs de ./presentation.sdd ; la fermeture d'enregistrement est la seule porte vers le moteur brut.
+  **`json_parse` d'une valeur déjà lue (0.12.0)** : `json_parse` appelé avec une map ou un tableau rend la valeur telle quelle, pour que les scripts écrits avant la conversion des résultats MCP continuent de marcher.
 
 Must not:
   Appeler `Script::new_bare` ni aucun enregistreur de `vynil-core` hors du groupe `core`.
@@ -152,7 +153,13 @@ Scenario: un module enregistré après le catalogue est appelable mais jamais li
   When `tracker::start()` est évalué, puis `modules()`, `find("tracker")`, `functions("tracker")` et la suggestion de `trackr::start()`
   Then l'appel rend `started`, et aucun de ces résultats ne nomme `tracker` (`functions("tracker")` échoue par origine inconnue)
 
+Scenario: json_parse d'une map
+  Given le moteur monté
+  When `json_parse(#{a: 1}).a` et `json_parse([2])[0]` sont évalués
+  Then 1 et 2, et `json_parse("{\"a\":3}").a` rend toujours 3
+
 Tasks:
+  [ ] 0.12.0 `json_parse` accepte une valeur déjà lue ; test d'abord.
   [x] #21 Revue 0.4.0, point A : @Catalog lit les modules statiques du moteur au moment du catalogue (présentés et enregistrés par une étape), origine `Module` ; les deux Scenarios ci-dessus, tests d'abord (le second est un garde-fou vert d'emblée : un module non listé reste hors catalogue). Décision actée par le développeur principal. Implémentation : ./introspect.sdd #14.
       Validé le 2026-11-22 (validator : PASS ; trois retouches du développeur principal : libellés LLM « module », commentaires Scenario en français, visibilité crate documentée dans ./modules.sdd).
   [x] #18 Lot 0.4.0-B : le moteur de session ne lit plus de groupe : supprimer `register_group`, `group_name` et la boucle sur `grants.groups()` de `EngineBuilder::build`, ainsi que `Origin::Core("host")` ; ajuster ../scratchpad/introspect.rs (attribution d'origine), les tests `granted_host_group_*` (remplacés par les deux Scenarios ci-dessus, avec et sans les features `fs`/`shell`). Réponse à `agent-sessions/scratchpad#FR-11` et `AC-10`. Dépend de ./presentation.sdd #8 et de ./capabilities.sdd #1 (le module `host` y est construit).
