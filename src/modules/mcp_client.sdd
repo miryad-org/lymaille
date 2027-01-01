@@ -26,12 +26,13 @@ Accepts:
 
 Returns:
   @RmcpConnector implémente @McpConnector (donc @McpLister) :
-  `list_tools` rend tous les tools (pagination suivie) convertis en @McpTool ; `call_tool` rend le contenu structuré du résultat s'il existe, sinon la concaténation des contenus textuels en une chaîne JSON ; `reconnect` jette la session courante, rappelle @McpAuth::headers et prépare une nouvelle session (la connexion effective reste paresseuse).
+  `list_tools` rend tous les tools (pagination suivie) convertis en @McpTool ; `call_tool` rend le contenu structuré du résultat s'il existe, sinon la concaténation des contenus textuels, lue comme une valeur quand elle est entièrement un objet ou un tableau JSON, sinon en chaîne ; `reconnect` jette la session courante, rappelle @McpAuth::headers et prépare une nouvelle session (la connexion effective reste paresseuse).
 
 Raises:
   @McpError::Unreachable: échec de connexion ou de transport (résolution, TLS, délai de connexion dépassé, flux coupé, HTTP 5xx, session expirée non récupérable).
   @McpError::LimitExceeded (`miryad-org/lymaille#41`) : une réponse dépasse `max_response_bytes` (le transport `rmcp` refuse alors la réponse : `max_json_response_size` et `max_sse_event_size` reçoivent ce plafond), le listage dépasse `max_tools` outils ou `max_pages` pages ; jamais de troncature silencieuse. Le texte nomme le plafond franchi (nom et valeur), ni l'URL ni le contenu.
   Limite connue de `rmcp` (décision du développeur principal du 2026-12-15, vérifiée sur 3.11.0 et 3.14.0) : seul le corps JSON trop gros (`ResponseBodyTooLarge`) donne `LimitExceeded`. Un événement SSE (`text/event-stream`) plus gros que le plafond est bien refusé par le transport (la mémoire est bornée : `max_sse_event_size` reçoit `max_response_bytes`), mais `rmcp` avale l'erreur dans une tâche interne et ne rend à l'appelant qu'un `TransportClosed` muet : le résultat est @McpError::Unreachable (« the request did not complete »), indiscernable d'une coupure de flux. Typer ce cas en `LimitExceeded` classerait à tort toute coupure ; il est laissé tel quel jusqu'à ce que `rmcp` expose l'erreur.
+  @McpError::TimedOut : la requête est partie et aucune réponse n'est venue dans le délai de requête.
   @McpError::Failed: le serveur répond mais refuse ou échoue (`isError` du résultat, tool inconnu, HTTP 401 ou 403, réponse illisible) ; le texte est celui du serveur sans en-tête ni jeton.
   Un échec de @McpAuth::headers (./mcp_auth.sdd) est rendu tel quel (@McpError::Failed ou Unreachable selon l'hôte).
 

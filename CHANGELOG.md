@@ -12,6 +12,8 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 
 ### Ajouté
 
+- Durée du raisonnement : `Reasoning` porte `duration_ms` (facultatif, persisté), mesurée du premier fragment de
+  raisonnement au premier texte ou appel d'outil ; les états enregistrés sans elle se relisent.
 - Variante `McpError::TimedOut` : la requête MCP est partie et n'a pas reçu de réponse dans le délai ; le serveur a
   pu exécuter l'outil, ou l'exécuter encore. Son texte dit que le délai est dépassé et que l'appel peut encore être
   en cours sur le serveur. `McpError` est `#[non_exhaustive]` : l'ajout n'est pas une rupture

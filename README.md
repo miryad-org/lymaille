@@ -25,6 +25,12 @@ context's list.
 - `feeds`, `prometheus`, `loki` (all off by default): relays of the features of the same name of `miryad-connectors`
   (since 0.11.0), compiled into `Capabilities`.
 
+## Breaking changes in 0.12.0
+
+- A tool result of an MCP server that reads entirely as a JSON object or array is returned as that value, not as
+  text. `json_decode` accepts such a value and returns it unchanged.
+- A request that exceeds its delay is `McpError::TimedOut` and is never retried.
+
 ## Breaking changes in 0.11.0
 
 - The `feeds`, `prometheus` and `loki` connectors come from `miryad-connectors` 0.1 instead of `vynil-core`: the feature
