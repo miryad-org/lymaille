@@ -1,6 +1,6 @@
-//! Registry of raw capabilities: the Rhai modules of `vynil-core` that the Cargo features of this crate
-//! compile, plus the ones the host adds (its own modules, MCP modules, the Prometheus, Loki and
-//! vynil diagnostic clients).
+//! Registry of raw capabilities: the Rhai modules of `vynil-core` and `miryad-connectors` that the Cargo
+//! features of this crate compile, plus the ones the host adds (its own modules, MCP modules, the
+//! Prometheus, Loki and vynil diagnostic clients).
 //! Raw capabilities are dependencies of toolsets only: they are never presented to the productive LLM.
 
 use std::collections::BTreeMap;
@@ -40,7 +40,7 @@ impl Capabilities {
         #[cfg(feature = "oci")]
         registry.insert("oci", vynil_core::oci::oci_module());
         #[cfg(feature = "feeds")]
-        registry.insert("feeds", vynil_core::feeds::feeds_module());
+        registry.insert("feeds", miryad_connectors::feeds::feeds_module());
         registry
     }
 
@@ -56,28 +56,28 @@ impl Capabilities {
         Some(self)
     }
 
-    /// Registers the `prometheus` module over `client`, a [`vynil_core::query_client::QueryClient`] the
+    /// Registers the `prometheus` module over `client`, a [`miryad_connectors::query_client::QueryClient`] the
     /// host has built and configured. One instance per type: a second call replaces the first, without error.
     /// It also replaces a module named `prometheus` that [`Capabilities::with_module`] added before this call,
     /// without error. The order of the calls matters: a `with_module("prometheus", ..)` made after this call is
     /// refused, since the name is then taken.
     #[cfg(feature = "prometheus")]
     #[must_use]
-    pub fn with_prometheus(mut self, client: vynil_core::query_client::QueryClient) -> Self {
-        let module = vynil_core::prometheus::prometheus_module(client);
+    pub fn with_prometheus(mut self, client: miryad_connectors::query_client::QueryClient) -> Self {
+        let module = miryad_connectors::prometheus::prometheus_module(client);
         self.insert("prometheus", module);
         self
     }
 
-    /// Registers the `loki` module over `client`, a [`vynil_core::query_client::QueryClient`] the host
+    /// Registers the `loki` module over `client`, a [`miryad_connectors::query_client::QueryClient`] the host
     /// has built and configured. One instance per type: a second call replaces the first, without error.
     /// It also replaces a module named `loki` that [`Capabilities::with_module`] added before this call,
     /// without error. The order of the calls matters: a `with_module("loki", ..)` made after this call is
     /// refused, since the name is then taken.
     #[cfg(feature = "loki")]
     #[must_use]
-    pub fn with_loki(mut self, client: vynil_core::query_client::QueryClient) -> Self {
-        let module = vynil_core::loki::loki_module(client);
+    pub fn with_loki(mut self, client: miryad_connectors::query_client::QueryClient) -> Self {
+        let module = miryad_connectors::loki::loki_module(client);
         self.insert("loki", module);
         self
     }
@@ -152,11 +152,11 @@ mod tests {
             .any(|signature| signature.starts_with(&prefix))
     }
 
-    /// A host-style [`vynil_core::query_client::QueryClient`]: URL and bearer token, nothing read from
+    /// A host-style [`miryad_connectors::query_client::QueryClient`]: URL and bearer token, nothing read from
     /// the process, no connection (the client only parses its configuration).
     #[cfg(any(feature = "prometheus", feature = "loki"))]
-    fn query_client(base_url: &str, token: &str) -> vynil_core::query_client::QueryClient {
-        use vynil_core::query_client::{QueryAuth, QueryClient, QueryClientConfig};
+    fn query_client(base_url: &str, token: &str) -> miryad_connectors::query_client::QueryClient {
+        use miryad_connectors::query_client::{QueryAuth, QueryClient, QueryClientConfig};
         let config = QueryClientConfig {
             base_url: base_url.to_owned(),
             auth: QueryAuth::Bearer(token.to_owned()),

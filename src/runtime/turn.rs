@@ -4,6 +4,7 @@
 //! (`agent-sessions/session#FR-4` to `FR-7`, `AC-3`, `AC-9`). See `src/runtime/turn.sdd`.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
@@ -12,6 +13,7 @@ use std::time::Duration;
 use serde_json::Value;
 use tokio::task::JoinHandle;
 
+use super::rhai_pad_definition;
 use crate::agents::{
     ErrorClass, FinishReason, InferenceError, InferenceFragment, InferenceProvider, InferenceRequest,
     InferenceResponse, ReasoningEventsConfig, ReportedUsage, ResolvedProfile,
@@ -169,6 +171,9 @@ pub struct TurnConfig {
     agent: Option<String>,
     turn_lock: Arc<dyn TurnLock>,
     image_store: Option<Arc<dyn ImagePort>>,
+    /// Whether the runner saves its state after every iteration that ran its tool calls, so that the host can read
+    /// the session during the turn (`src/runtime/turn.sdd`, 0.11.0). Absent by default: nothing changes.
+    step_save: bool,
     /// The collector the tools render their images into: the MCP bridge of the modules deposits them there as the
     /// calls complete, and the turn drains it after the results (`src/session/image.sdd`, task 0.10.0).
     image_collector: Option<Arc<TurnImageCollector>>,
@@ -206,6 +211,7 @@ impl TurnConfig {
             agent: None,
             turn_lock: Arc::clone(&GATE),
             image_store: None,
+            step_save: false,
             image_collector: None,
         }
     }
@@ -262,6 +268,17 @@ impl TurnConfig {
         self.image_collector = Some(image_collector);
         self
     }
+
+    /// Offers the save of each step to the host (`src/runtime/turn.sdd`, 0.11.0): after every iteration that added
+    /// the results of its tool calls, and while the lease is not lost, the runner calls the hook of
+    /// [`TurnRunner::with_before_save`] and then saves its state, so that the host can read the session during the
+    /// turn. A save that fails is logged with a fixed message and does not stop the turn; the save at the end of the
+    /// turn keeps its rules. Without this, nothing changes: the state is saved once, at the end of the turn.
+    #[must_use]
+    pub const fn with_step_save(mut self) -> Self {
+        self.step_save = true;
+        self
+    }
 }
 
 /// What a turn returns: its outcome, its masked final response and the number of model calls.
@@ -284,6 +301,12 @@ impl TurnOutput {
     #[must_use]
     pub fn response(&self) -> &str {
         &self.response
+    }
+
+    /// Tells whether the turn failed because it reached its maximum number of model calls.
+    #[must_use]
+    pub fn reached_model_call_limit(&self) -> bool {
+        self.outcome == Outcome::Failed && self.response == MAX_STEPS_MESSAGE
     }
 
     /// Returns the number of model calls made during the turn.
@@ -1229,6 +1252,95 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         ImageData::check_submission(self.profile.vision(), self.config.image_store.is_some(), images)
     }
 
+    /// Runs a script outside of a turn, exactly like a `rhai_pad` call of the model: the same presentation, the same
+    /// bounds, the same masking and the same `Script` event, and the pad is kept. It runs under the turn gate, without
+    /// any call to the model and without adding any message to the history, then it saves the state (the hook of
+    /// [`Self::with_before_save`] included). It gives back the text the model would have received and tells whether the
+    /// script failed (`src/runtime/turn.sdd`, 0.11.0, an external agent like the ACP of vanyline).
+    ///
+    /// The script sees the cancellation handle `cancel` merged with the root handle of the configuration and with the
+    /// lease-loss signal of the permit, as the scripts of a turn see theirs.
+    ///
+    /// The end follows the rules of a turn: a lease lost during the script emits `TurnLeaseLost`, saves nothing and
+    /// gives back [`crate::SessionError::TurnLock`] with the fixed reason `turn lease lost`; otherwise the session
+    /// edits the script asked for apply, masked and bounded, before the save. A cancelled or failed script saves the
+    /// state too.
+    ///
+    /// The images a module rendered during the run are thrown away before the return — no following turn receives
+    /// them — and the text given back ends with `[images ignorées hors tour : N]` when the run rendered `N` of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::SessionError::TurnActive`] when a turn is already active for the session, and
+    /// [`crate::SessionError::TurnLock`] when the turn gate of the host fails for a reason of its own: nothing is
+    /// modified in both cases. [`crate::SessionError::TurnLock`] with the fixed reason `turn lease lost` when the
+    /// lease of the run was lost during the script: the event `TurnLeaseLost` is emitted and the state is not saved.
+    /// [`crate::SessionError::Store`] when the save after the script fails.
+    pub async fn run_pad(&mut self, script: &str, cancel: &CancelHandle) -> SessionResult<(String, bool)> {
+        let permit = self.config.turn_lock.try_begin(self.state.id().clone()).await?;
+        let lost = permit.lost();
+        // The identifier the session would give its next turn, as a turn names itself: the lease-loss event of the
+        // run carries it (`src/runtime/turn.sdd`, 0.11.0).
+        let turn = self
+            .state
+            .signals()
+            .keys()
+            .next_back()
+            .map_or(TurnId::new(1), |last| last.next());
+        // A run without a turn: the script path only needs the merged cancellation and the counter of Rhai errors,
+        // which tells whether the script failed.
+        let mut run = TurnRun {
+            turn,
+            cancel: TurnCancel::new(cancel, &self.config.cancel, &lost),
+            started: self.config.clock.now(),
+            overrun_sent: false,
+            steps: 0,
+            calls: 0,
+            rhai_errors: 0,
+            empty_retry: false,
+            reasoning_emitted: 0,
+            stats: Stats::default(),
+            backoff: Backoff::new(),
+            submitted_images: Vec::new(),
+            tool_images_pending: Vec::new(),
+            tool_images_ignored: 0,
+        };
+        let mut output = self.run_script(&mut run, script).await;
+        let failed = run.rhai_errors > 0;
+        drop(run);
+        // Images rendered outside a turn never reach the next turn: the collector is thrown away before the return,
+        // and the text given back ends with the note that says how many images were ignored
+        // (`src/runtime/turn.sdd`, 0.11.0).
+        if let Some(collector) = &self.config.image_collector {
+            let ignored = collector.take().len();
+            if ignored > 0 {
+                output.text.push('\n');
+                let _written = write!(output.text, "[images ignor\u{e9}es hors tour : {ignored}]");
+            }
+        }
+        // The lease-loss rule of a turn applies here: the state is not saved, the loss is told by the event, and the
+        // call renders the fixed error (`src/runtime/turn.sdd`, 0.11.0).
+        if lost.is_cancelled() {
+            self.emitter.emit(EventKind::TurnLeaseLost { turn });
+            return Err(SessionError::TurnLock("turn lease lost".to_owned()));
+        }
+        // The edits the script asked for apply before the save, as after each tool call of a turn.
+        self.apply_session_edits();
+        if let Some(hook) = &self.before_save {
+            hook(&mut self.state);
+        }
+        self.store.save(&self.state).await?;
+        drop(permit);
+        Ok((output.text, failed))
+    }
+
+    /// The definition of the `rhai_pad` tool, as the model receives it: name, description and schema
+    /// (`src/runtime/turn.sdd`, 0.11.0). The value is constant: two calls give the same value.
+    #[must_use]
+    pub fn pad_definition() -> Value {
+        rhai_pad_definition()
+    }
+
     /// The `TurnStats` event of the turn, measured from its start to now (`agent-sessions/session#FR-22`).
     fn turn_stats_event(&self, run: &TurnRun, turn: TurnId) -> EventKind {
         let elapsed_ms = self
@@ -1876,10 +1988,44 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         // accompanying message never enters between a call and its result, and the inbox message keeps its place
         // right after the results (`src/runtime/turn.sdd`, `src/session/image.sdd` task 0.10.0).
         self.store_tool_images(run).await?;
+        // The save offered to the host after each iteration that ran its tool calls (`src/runtime/turn.sdd`,
+        // 0.11.0): the hook of `with_before_save` first, then the store, on a copy of the state where the images of
+        // the turn are withheld, so that the host can read the session during the turn. A failed save does not stop
+        // the turn; it is logged with a fixed message.
+        self.save_step(run).await;
         if stop() {
             return Ok(Some(Finish::valid(masked_content)));
         }
         Ok(None)
+    }
+
+    /// Saves the state after an iteration that ran its tool calls, when the configuration offers the step save
+    /// (`src/runtime/turn.sdd`, 0.11.0). The hook of `with_before_save` runs first, as at the end of the turn, on the
+    /// state the runner keeps. The store receives a copy where the images of the running turn are marked withheld: a
+    /// host that restores it can read the session but must not restart from an image the turn may never send again,
+    /// the save of the turn deciding the definitive mark (`src/session/image.sdd`). A cancelled turn takes no step
+    /// save — an iteration in flight leaves no complete state to offer — while the save at the end of the turn keeps
+    /// its own rules and saves a cancelled turn too. A failure of the store is logged with a fixed message and never
+    /// stops the turn.
+    async fn save_step(&mut self, run: &TurnRun) {
+        if !self.config.step_save || run.cancel.is_cancelled() {
+            return;
+        }
+        if let Some(hook) = &self.before_save {
+            hook(&mut self.state);
+        }
+        // A turn that submitted no image needs no copy: there is nothing to mark, and the state is the one the
+        // runner keeps.
+        let saved = if run.submitted_images.is_empty() {
+            self.store.save(&self.state).await
+        } else {
+            let mut snapshot = self.state.clone();
+            snapshot.mark_images_withheld(&run.submitted_images);
+            self.store.save(&snapshot).await
+        };
+        if saved.is_err() {
+            tracing::warn!("a step save of the turn failed");
+        }
     }
 
     /// Runs the tool calls in order and appends their results. Returns whether the turn was cancelled: the calls not run
@@ -2170,6 +2316,7 @@ mod tests {
 
     use super::{
         EMPTY_MESSAGE, EMPTY_REMINDER, Masker, RHAI_PAD_TOOL, TurnConfig, TurnOutput, TurnRunner, UserInbox,
+        rhai_pad_definition,
     };
     use super::{message_chars, messages_chars, without_instant};
     use crate::agents::{
@@ -2178,15 +2325,16 @@ mod tests {
     };
     use crate::clock::{ManualClock, Timestamp};
     use crate::context::{
-        Budget, ContextError, ContextResult, DefaultStrategy, Digest, ReplayMode, Summarizer,
+        Budget, CompactionStrategy, ContextError, ContextResult, DefaultStrategy, Digest, ReplayMode,
+        Summarizer,
     };
     use crate::scratchpad::{Presentation, Scratchpad, ScratchpadEngine, ScratchpadLimits};
     use crate::session::{
-        AgentRef, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, InMemoryStore,
-        LabelAuthor, Message, ModelSnapshot, NativeTool, Outcome, Reasoning, RecordingSink, Redactor,
-        ReviewState, ScriptRecord, Segment, SegmentContext, SessionEdits, SessionError, SessionId,
-        SessionResult, SessionState, SessionStore, TaggedValue, ToolCall, ToolOutcome, TurnId, TurnLock,
-        TurnPermit, review_state,
+        AgentRef, BoundaryKind, CancelHandle, DiscardCause, Event, EventKind, EventSink, History, ImageData,
+        ImageMediaType, ImageRef, ImageStore, InMemoryStore, LabelAuthor, Message, ModelSnapshot, NativeTool,
+        Outcome, Reasoning, RecordingSink, Redactor, ReviewState, ScriptRecord, Segment, SegmentContext,
+        SessionEdits, SessionError, SessionId, SessionResult, SessionState, SessionStore, TaggedValue,
+        ToolCall, ToolOutcome, TurnId, TurnLock, TurnPermit, review_state,
     };
 
     // --- doubles -------------------------------------------------------------------------------------------------
@@ -2249,6 +2397,85 @@ mod tests {
 
         fn save(&self, _state: &SessionState) -> impl Future<Output = SessionResult<()>> + Send {
             std::future::ready(Err(SessionError::Store("disk full".to_owned())))
+        }
+    }
+
+    /// A store that keeps the JSON text of every save in order, and can refuse one of them (`turn.sdd`, 0.11.0).
+    struct RecordingStore {
+        saves: Mutex<Vec<String>>,
+        refuse_first: bool,
+        refused: AtomicBool,
+    }
+
+    impl RecordingStore {
+        fn new() -> Self {
+            Self {
+                saves: Mutex::new(Vec::new()),
+                refuse_first: false,
+                refused: AtomicBool::new(false),
+            }
+        }
+
+        /// A store that refuses its first save only.
+        fn refusing_first() -> Self {
+            Self {
+                refuse_first: true,
+                ..Self::new()
+            }
+        }
+
+        /// The text of every save that went through, in order.
+        fn texts(&self) -> Vec<String> {
+            self.saves.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+
+        fn record(&self, text: &str) -> SessionResult<()> {
+            if self.refuse_first && !self.refused.swap(true, Ordering::SeqCst) {
+                return Err(SessionError::Store("refused".to_owned()));
+            }
+            self.saves
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(text.to_owned());
+            Ok(())
+        }
+    }
+
+    impl SessionStore for RecordingStore {
+        fn load(&self, _id: &SessionId) -> impl Future<Output = SessionResult<Option<SessionState>>> + Send {
+            std::future::ready(Ok(None))
+        }
+
+        fn save(&self, state: &SessionState) -> impl Future<Output = SessionResult<()>> + Send {
+            match state.to_json() {
+                Ok(text) => std::future::ready(self.record(&text)),
+                Err(error) => std::future::ready(Err(error)),
+            }
+        }
+    }
+
+    impl SessionStore for Arc<RecordingStore> {
+        fn load(&self, id: &SessionId) -> impl Future<Output = SessionResult<Option<SessionState>>> + Send {
+            self.as_ref().load(id)
+        }
+
+        fn save(&self, state: &SessionState) -> impl Future<Output = SessionResult<()>> + Send {
+            self.as_ref().save(state)
+        }
+    }
+
+    /// A strategy that never compacts: the step-save Scenarios run a turn without any compaction.
+    struct NeverCompacts;
+
+    impl CompactionStrategy for NeverCompacts {
+        fn compact(
+            &self,
+            _history: &History,
+            _digest: Option<&Digest>,
+        ) -> impl Future<Output = ContextResult<Vec<Message>>> + Send {
+            std::future::ready(Err(ContextError::Summarizer(
+                "compaction is not expected here".to_owned(),
+            )))
         }
     }
 
@@ -3977,6 +4204,548 @@ mod tests {
             "no TurnLeaseLost is emitted"
         );
         let _saved = saved_state(&parts, "t-lease-none").await;
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : la sauvegarde à chaque étape est offerte à l'hôte
+    #[tokio::test]
+    async fn the_step_save_is_offered_to_the_host() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("s1", "1"),
+            run_script("s2", "2"),
+            say("done"),
+        ]));
+        let profile = ModelProfile::new("p".to_owned(), "prov".to_owned(), "m".to_owned())
+            .with_context_size(100_000)
+            .resolve(None)
+            .expect("the profile resolves");
+        let store = Arc::new(RecordingStore::new());
+        let sink = Arc::new(RecordingSink::new());
+        let plain: Arc<RecordingSink> = Arc::clone(&sink);
+        let events: Arc<dyn EventSink> = plain;
+        let config = TurnConfig::new(
+            Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+            Redactor::new(),
+            events,
+            CancelHandle::new(),
+            Budget::new(100_000, 100, 1000, 1000),
+        )
+        .with_step_save();
+        let mut runner = TurnRunner::new(
+            provider,
+            NeverCompacts,
+            profile,
+            segment_context(),
+            Scratchpad::new(engine_with(|_engine| {})),
+            Arc::clone(&store),
+            new_state("t-step-save"),
+            config,
+        );
+        let output = runner
+            .run_turn("hello", &CancelHandle::new())
+            .await
+            .expect("the turn runs");
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let texts = store.texts();
+        assert_eq!(
+            texts.len(),
+            3,
+            "three saves: after each of the two tool steps, then at the end of the turn"
+        );
+        let first: SessionState = SessionState::from_json(texts.first().expect("the first save"))
+            .expect("the first save is readable");
+        assert_eq!(
+            result_ids(&first),
+            ["s1"],
+            "the first save carries the first call with its result"
+        );
+        let second: SessionState = SessionState::from_json(texts.get(1).expect("the second save"))
+            .expect("the second save is readable");
+        assert_eq!(
+            result_ids(&second),
+            ["s1", "s2"],
+            "the second save carries both calls with their results"
+        );
+        let last: SessionState =
+            SessionState::from_json(texts.last().expect("the last save is the save of the turn"))
+                .expect("the last save is readable");
+        assert_eq!(
+            result_ids(&last),
+            ["s1", "s2"],
+            "the save of the turn carries both calls with their results"
+        );
+        assert!(
+            sink.events().iter().any(|event| matches!(
+                event.kind,
+                EventKind::TurnEnded {
+                    outcome: Outcome::Valid,
+                    ..
+                }
+            )),
+            "the turn ended"
+        );
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : la sauvegarde à chaque étape est offerte à l'hôte (sans `with_step_save`, une seule)
+    #[tokio::test]
+    async fn without_step_save_only_the_turn_saves() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("s1", "1"),
+            run_script("s2", "2"),
+            say("done"),
+        ]));
+        let profile = ModelProfile::new("p".to_owned(), "prov".to_owned(), "m".to_owned())
+            .with_context_size(100_000)
+            .resolve(None)
+            .expect("the profile resolves");
+        let store = Arc::new(RecordingStore::new());
+        let sink = Arc::new(RecordingSink::new());
+        let plain: Arc<RecordingSink> = Arc::clone(&sink);
+        let events: Arc<dyn EventSink> = plain;
+        let config = TurnConfig::new(
+            Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+            Redactor::new(),
+            events,
+            CancelHandle::new(),
+            Budget::new(100_000, 100, 1000, 1000),
+        );
+        let mut runner = TurnRunner::new(
+            provider,
+            NeverCompacts,
+            profile,
+            segment_context(),
+            Scratchpad::new(engine_with(|_engine| {})),
+            Arc::clone(&store),
+            new_state("t-step-save-off"),
+            config,
+        );
+        let output = runner
+            .run_turn("hello", &CancelHandle::new())
+            .await
+            .expect("the turn runs");
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        assert_eq!(
+            store.texts().len(),
+            1,
+            "without `with_step_save`, the storage receives only the save of the turn"
+        );
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : une sauvegarde d'étape qui échoue ne fait pas échouer le tour
+    #[tokio::test]
+    async fn a_failed_step_save_does_not_fail_the_turn() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("s1", "1"),
+            run_script("s2", "2"),
+            say("done"),
+        ]));
+        let profile = ModelProfile::new("p".to_owned(), "prov".to_owned(), "m".to_owned())
+            .with_context_size(100_000)
+            .resolve(None)
+            .expect("the profile resolves");
+        let store = Arc::new(RecordingStore::refusing_first());
+        let sink = Arc::new(RecordingSink::new());
+        let plain: Arc<RecordingSink> = Arc::clone(&sink);
+        let events: Arc<dyn EventSink> = plain;
+        let config = TurnConfig::new(
+            Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+            Redactor::new(),
+            events,
+            CancelHandle::new(),
+            Budget::new(100_000, 100, 1000, 1000),
+        )
+        .with_step_save();
+        let mut runner = TurnRunner::new(
+            provider,
+            NeverCompacts,
+            profile,
+            segment_context(),
+            Scratchpad::new(engine_with(|_engine| {})),
+            Arc::clone(&store),
+            new_state("t-step-save-fails"),
+            config,
+        );
+        let output = runner
+            .run_turn("hello", &CancelHandle::new())
+            .await
+            .expect("a failed step save is not an error of the function");
+        assert_eq!(
+            output.outcome(),
+            Outcome::Valid,
+            "a step save that fails does not fail the turn"
+        );
+        assert_eq!(output.response(), "done", "the final response is kept");
+        assert_eq!(
+            store.texts().len(),
+            2,
+            "the refused step save leaves no text, the two remaining saves go through"
+        );
+        assert!(
+            sink.events().iter().any(|event| matches!(
+                event.kind,
+                EventKind::TurnEnded {
+                    outcome: Outcome::Valid,
+                    ..
+                }
+            )),
+            "the turn ends as a success"
+        );
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : le crochet avant sauvegarde court aussi pour une sauvegarde d'étape
+    #[tokio::test]
+    async fn the_before_save_hook_runs_for_the_step_saves_too() {
+        let provider = Arc::new(ScriptedProvider::new(vec![run_script("s1", "1"), say("done")]));
+        let profile = ModelProfile::new("p".to_owned(), "prov".to_owned(), "m".to_owned())
+            .with_context_size(100_000)
+            .resolve(None)
+            .expect("the profile resolves");
+        let store = Arc::new(RecordingStore::new());
+        let sink = Arc::new(RecordingSink::new());
+        let plain: Arc<RecordingSink> = Arc::clone(&sink);
+        let events: Arc<dyn EventSink> = plain;
+        let config = TurnConfig::new(
+            Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+            Redactor::new(),
+            events,
+            CancelHandle::new(),
+            Budget::new(100_000, 100, 1000, 1000),
+        )
+        .with_step_save();
+        let mut runner = TurnRunner::new(
+            provider,
+            NeverCompacts,
+            profile,
+            segment_context(),
+            Scratchpad::new(engine_with(|_engine| {})),
+            Arc::clone(&store),
+            new_state("t-step-save-hook"),
+            config,
+        );
+        let _hook = runner.with_before_save(Arc::new(|state: &mut SessionState| {
+            state.set_watchers(vec![json!({"hook": true})]);
+        }));
+        let output = runner
+            .run_turn("hello", &CancelHandle::new())
+            .await
+            .expect("the turn runs");
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let texts = store.texts();
+        assert_eq!(
+            texts.len(),
+            2,
+            "the step save and the save of the turn, both with the hook"
+        );
+        for text in &texts {
+            let state: SessionState = SessionState::from_json(text).expect("every save is readable");
+            assert!(
+                state
+                    .watchers()
+                    .iter()
+                    .any(|value| value.get("hook").and_then(Value::as_bool) == Some(true)),
+                "the hook ran for every save, step saves included: {text}"
+            );
+        }
+    }
+
+    /// An image store of the tests: it keeps the bytes under the identifier it gives and reads them back.
+    #[derive(Default)]
+    struct TestImageStore {
+        puts: AtomicUsize,
+        by_id: Mutex<BTreeMap<String, Vec<u8>>>,
+    }
+
+    impl ImageStore for TestImageStore {
+        fn put(
+            &self,
+            _session: &SessionId,
+            image: &ImageData,
+        ) -> impl Future<Output = SessionResult<ImageRef>> + Send {
+            let id = format!("img-{}", self.puts.fetch_add(1, Ordering::SeqCst));
+            let size = u64::try_from(image.bytes().len()).expect("a test size fits in 64 bits");
+            let bytes = image.bytes().to_vec();
+            let _replaced = self
+                .by_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(id.clone(), bytes);
+            std::future::ready(Ok(ImageRef::new(id, image.media_type(), size)))
+        }
+
+        fn get(
+            &self,
+            _session: &SessionId,
+            image: &ImageRef,
+        ) -> impl Future<Output = SessionResult<Vec<u8>>> + Send {
+            let held = self
+                .by_id
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(image.id())
+                .cloned();
+            std::future::ready(held.map_or_else(
+                || {
+                    Err(SessionError::Store(
+                        "the test image store does not hold this image".to_owned(),
+                    ))
+                },
+                Ok,
+            ))
+        }
+    }
+
+    /// The bytes of a small PNG: its signature followed by a payload.
+    fn png_image() -> ImageData {
+        let mut bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        bytes.extend_from_slice(b"a capture");
+        ImageData::new(ImageMediaType::Png, bytes)
+    }
+
+    /// The withheld marks of the image references of the history of a state, in order
+    /// (`src/session/image.sdd`): the step-save Scenarios read them back from what the storage received.
+    fn withheld_marks(state: &SessionState) -> Vec<bool> {
+        state
+            .history()
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::User { images, .. } => Some(images),
+                Message::System { .. }
+                | Message::Assistant { .. }
+                | Message::ToolResult { .. }
+                | Message::Boundary { .. }
+                | Message::Discarded { .. } => None,
+            })
+            .flat_map(|images| images.iter())
+            .map(ImageRef::withheld)
+            .collect()
+    }
+
+    /// A runner of a session that sees images and saves its state after every iteration that ran its tool calls, over
+    /// the store that records every save that went through.
+    fn step_save_runner(
+        session: &'static str,
+        provider: Arc<ScriptedProvider>,
+        store: Arc<RecordingStore>,
+        images: Arc<TestImageStore>,
+    ) -> TurnRunner<Arc<ScriptedProvider>, NeverCompacts, Arc<RecordingStore>> {
+        let profile = ModelProfile::new("p".to_owned(), "prov".to_owned(), "m".to_owned())
+            .with_context_size(100_000)
+            .with_vision(true)
+            .resolve(None)
+            .expect("the profile resolves");
+        let config = TurnConfig::new(
+            Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+            Redactor::new(),
+            Arc::new(RecordingSink::new()),
+            CancelHandle::new(),
+            Budget::new(100_000, 100, 1000, 1000),
+        )
+        .with_step_save()
+        .with_image_store(images);
+        TurnRunner::new(
+            provider,
+            NeverCompacts,
+            profile,
+            segment_context(),
+            Scratchpad::new(engine_with(|_engine| {})),
+            store,
+            new_state(session),
+            config,
+        )
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : une sauvegarde d'étape ne laisse pas repartir les images d'un tour sans réponse
+    #[tokio::test]
+    async fn a_step_save_hands_the_host_images_withheld() {
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("s1", "1"),
+            fail(ErrorClass::Permanent, "the model refuses"),
+        ]));
+        let store = Arc::new(RecordingStore::new());
+        let mut runner = step_save_runner(
+            "t-step-images-failed",
+            provider,
+            Arc::clone(&store),
+            Arc::new(TestImageStore::default()),
+        );
+        let output = runner
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &CancelHandle::new())
+            .await
+            .expect("a turn that submits a valid image runs");
+        assert_eq!(
+            output.outcome(),
+            Outcome::Failed,
+            "the turn has no answer: the model failed after its tool call"
+        );
+        let texts = store.texts();
+        assert_eq!(texts.len(), 2, "the step save, then the save of the turn");
+        for text in &texts {
+            let saved: SessionState = SessionState::from_json(text).expect("every save is readable");
+            assert_eq!(
+                withheld_marks(&saved),
+                [true],
+                "a step save never lets a host restart a turn without an answer from its images: {text}"
+            );
+        }
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : une sauvegarde d'étape ne laisse pas repartir les images d'un tour sans réponse
+    // (un tour `Valid` : la sauvegarde de fin de tour décide de la marque définitive)
+    #[tokio::test]
+    async fn the_save_of_the_turn_undoes_nothing_for_a_valid_turn() {
+        let provider = Arc::new(ScriptedProvider::new(vec![run_script("s1", "1"), say("done")]));
+        let store = Arc::new(RecordingStore::new());
+        let mut runner = step_save_runner(
+            "t-step-images-valid",
+            provider,
+            Arc::clone(&store),
+            Arc::new(TestImageStore::default()),
+        );
+        let output = runner
+            .run_turn_with_images("regarde cette capture", vec![png_image()], &CancelHandle::new())
+            .await
+            .expect("a turn that submits a valid image runs");
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn answers");
+        let texts = store.texts();
+        assert_eq!(texts.len(), 2, "the step save, then the save of the turn");
+        let step: SessionState = SessionState::from_json(texts.first().expect("the step save"))
+            .expect("the step save is readable");
+        assert_eq!(
+            withheld_marks(&step),
+            [true],
+            "the step save hands the host images it must not restart from"
+        );
+        let last: SessionState =
+            SessionState::from_json(texts.last().expect("the last save is the save of the turn"))
+                .expect("the last save is readable");
+        assert_eq!(
+            withheld_marks(&last),
+            [false],
+            "a turn that ends `Valid` sends its images again: the save of the turn decides the mark"
+        );
+        assert_eq!(
+            withheld_marks(runner.state()),
+            [false],
+            "the step save marked a copy, never the state the runner keeps"
+        );
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : pas de sauvegarde d'étape sur un tour annulé ou privé de son bail (annulation)
+    #[tokio::test]
+    async fn a_cancelled_turn_takes_no_step_save() {
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        // The engine holds the cancellation, and `cancel(); 1` lets the script finish after the signal: the step save
+        // would come right after this iteration that did run its call, and must be omitted.
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            run_script("c1", "cancel(); 1"),
+            say("never"),
+        ]));
+        let store = Arc::new(RecordingStore::new());
+        let mut runner = TurnRunner::new(
+            provider,
+            NeverCompacts,
+            ModelProfile::new("p".to_owned(), "prov".to_owned(), "m".to_owned())
+                .with_context_size(100_000)
+                .resolve(None)
+                .expect("the profile resolves"),
+            segment_context(),
+            Scratchpad::new(engine_with(move |engine| {
+                let _cancel = engine.register_fn("cancel", move || trigger.cancel());
+            })),
+            Arc::clone(&store),
+            new_state("t-step-cancelled"),
+            TurnConfig::new(
+                Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+                Redactor::new(),
+                Arc::new(RecordingSink::new()),
+                CancelHandle::new(),
+                Budget::new(100_000, 100, 1000, 1000),
+            )
+            .with_step_save(),
+        );
+        let output = runner
+            .run_turn("go", &cancel)
+            .await
+            .expect("a cancellation is not an error of the function");
+        assert_eq!(
+            output.outcome(),
+            Outcome::Cancelled,
+            "the cancelled turn ends as a cancellation"
+        );
+        let texts = store.texts();
+        assert_eq!(
+            texts.len(),
+            1,
+            "no step save after the signal, even though the script reached its end: only the save of the turn, \
+             which keeps its own rules, got {texts:?}"
+        );
+    }
+
+    // Scenario (turn.sdd, 0.11.0) : pas de sauvegarde d'étape sur un tour annulé ou privé de son bail (bail perdu)
+    #[tokio::test]
+    async fn a_lease_lost_turn_takes_no_step_save() {
+        let gate = Arc::new(TestGate::new(shared_state()));
+        let signal = gate.signal();
+        let lock: Arc<dyn TurnLock> = gate;
+        // `lose(); 1` lets the script finish after the signal: the step save would come right after this iteration
+        // that did run its call, and must be omitted.
+        let provider = Arc::new(ScriptedProvider::new(vec![run_script("c1", "lose(); 1")]));
+        let losing = signal;
+        let store = Arc::new(RecordingStore::new());
+        let mut runner = TurnRunner::new(
+            Arc::clone(&provider),
+            NeverCompacts,
+            ModelProfile::new("p".to_owned(), "prov".to_owned(), "m".to_owned())
+                .with_context_size(100_000)
+                .resolve(None)
+                .expect("the profile resolves"),
+            segment_context(),
+            Scratchpad::new(engine_with(move |engine| {
+                let _lose = engine.register_fn("lose", move || losing.cancel());
+            })),
+            Arc::clone(&store),
+            new_state("t-step-lease-lost"),
+            TurnConfig::new(
+                Arc::new(ManualClock::new(Timestamp::from_millis(0))),
+                Redactor::new(),
+                Arc::new(RecordingSink::new()),
+                CancelHandle::new(),
+                Budget::new(100_000, 100, 1000, 1000),
+            )
+            .with_step_save()
+            .with_turn_lock(lock),
+        );
+        let output = runner
+            .run_turn("go", &CancelHandle::new())
+            .await
+            .expect("a lease loss is not an error of the function");
+        assert_eq!(
+            output.outcome(),
+            Outcome::Cancelled,
+            "the lost lease cancels the turn"
+        );
+        assert!(
+            store.texts().is_empty(),
+            "a turn that loses its lease saves nothing, a step save included"
+        );
+    }
+
+    /// The identifier of every tool result of a state, in order.
+    fn result_ids(state: &SessionState) -> Vec<String> {
+        state
+            .history()
+            .messages()
+            .iter()
+            .filter_map(|message| match message {
+                Message::ToolResult { call_id, .. } => Some(call_id.clone()),
+                Message::System { .. }
+                | Message::User { .. }
+                | Message::Assistant { .. }
+                | Message::Boundary { .. }
+                | Message::Discarded { .. } => None,
+            })
+            .collect()
     }
 
     // Scenario (turn.sdd) : le crochet avant sauvegarde voit chaque sauvegarde
@@ -8257,5 +9026,237 @@ mod tests {
             "the error path does not read the lease signal"
         );
         assert!(runner.state().signals().is_empty(), "no signal is recorded");
+    }
+
+    // Scenario: le pad s'exécute sans modèle
+    #[tokio::test]
+    async fn the_pad_runs_without_the_model() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("s3cr3t-value")
+            .expect("a secret can be declared");
+        // The provider counts its requests: its script is empty, so any call would be a permanent error and would
+        // show up in `requests`.
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut runner, parts) = assemble(
+            Arc::clone(&provider),
+            Options {
+                redactor,
+                ..Options::named("t-pad-outside")
+            },
+        );
+        let before = roles(&runner);
+        let (first, first_failed) = runner
+            .run_pad("let x = 2; x + 1", &CancelHandle::new())
+            .await
+            .expect("the pad runs");
+        assert!(!first_failed, "the script did not fail: {first}");
+        assert!(
+            first.contains('3'),
+            "the text carries the value the model would receive: {first}"
+        );
+        let (second, second_failed) = runner
+            .run_pad("x", &CancelHandle::new())
+            .await
+            .expect("the pad runs");
+        assert!(!second_failed, "the second script did not fail: {second}");
+        assert!(
+            second.contains('2'),
+            "the pad keeps the variable between the two calls: {second}"
+        );
+        assert!(
+            provider.requests().is_empty(),
+            "no request was made to the provider"
+        );
+        assert_eq!(roles(&runner), before, "the history is unchanged");
+        let (secret, secret_failed) = runner
+            .run_pad(r#"print("s3cr3t-value"); 1"#, &CancelHandle::new())
+            .await
+            .expect("the pad runs");
+        assert!(!secret_failed, "the script did not fail: {secret}");
+        assert!(
+            !secret.contains("s3cr3t-value"),
+            "the secret never reaches the text: {secret}"
+        );
+        assert!(
+            secret.contains("*redacted secret*"),
+            "the text is masked as the model would receive it: {secret}"
+        );
+        assert_eq!(
+            script_records(&parts).len(),
+            3,
+            "one Script event per run outside a turn"
+        );
+        let saved = saved_state(&parts, "t-pad-outside").await;
+        assert_eq!(
+            saved.variables().get("x"),
+            Some(&TaggedValue::Int(2)),
+            "the saved state carries the variable"
+        );
+    }
+
+    // Scenario: le pad hors tour respecte la porte de tour
+    #[tokio::test]
+    async fn the_pad_outside_a_turn_respects_the_turn_gate() {
+        let called = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let gated = Gated {
+            called: Arc::clone(&called),
+            release: Arc::clone(&release),
+        };
+        let (mut first, _first_parts) = assemble(gated, Options::named("t-pad-gate"));
+        let task = tokio::spawn(async move {
+            let output = first.run_turn("first", &CancelHandle::new()).await;
+            (first, output)
+        });
+        called.notified().await;
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut second, second_parts) = assemble(Arc::clone(&provider), Options::named("t-pad-gate"));
+        let refused = second.run_pad("1", &CancelHandle::new()).await;
+        assert!(
+            matches!(refused, Err(SessionError::TurnActive(_))),
+            "the pad is refused while a turn is active, got {refused:?}"
+        );
+        assert!(
+            second.state().history().messages().is_empty(),
+            "the refused pad changed the history"
+        );
+        assert!(
+            second.state().variables().is_empty(),
+            "the refused pad ran no script"
+        );
+        assert!(
+            kinds(&second_parts).is_empty(),
+            "the refused pad emitted no event"
+        );
+        assert!(provider.requests().is_empty(), "the refused pad made no request");
+        release.notify_one();
+        let (_finished, output) = task.await.expect("the first turn task");
+        assert_eq!(
+            output.expect("the first turn").outcome(),
+            Outcome::Valid,
+            "the first turn completes"
+        );
+        let after = second.run_pad("1", &CancelHandle::new()).await;
+        assert!(
+            after.is_ok(),
+            "the pad runs once the turn released the gate, got {after:?}"
+        );
+    }
+
+    // Scenario: run_pad sans bail ne sauvegarde rien
+    #[tokio::test]
+    async fn a_run_pad_that_loses_its_lease_saves_nothing() {
+        let gate = Arc::new(TestGate::new(shared_state()));
+        let signal = gate.signal();
+        let lock: Arc<dyn TurnLock> = gate;
+        let losing = signal;
+        let options = Options {
+            engine: engine_with(move |engine| {
+                let _lose = engine.register_fn("lose", move || losing.cancel());
+            }),
+            turn_lock: Some(lock),
+            ..Options::named("t-pad-lease")
+        };
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options);
+        let error = runner
+            .run_pad("lose(); 1", &CancelHandle::new())
+            .await
+            .expect_err("the lost lease is an error of the call");
+        assert!(
+            matches!(&error, SessionError::TurnLock(reason) if reason == "turn lease lost"),
+            "the call renders the fixed lease-loss error: {error:?}"
+        );
+        assert_eq!(
+            kinds(&parts)
+                .iter()
+                .filter(|kind| matches!(kind, EventKind::TurnLeaseLost { .. }))
+                .count(),
+            1,
+            "TurnLeaseLost is emitted once"
+        );
+        assert!(
+            parts
+                .store
+                .load(runner.state().id())
+                .await
+                .expect("the store loads")
+                .is_none(),
+            "the storage received no save for this run"
+        );
+    }
+
+    // Scenario: les éditions de session d'un run_pad sont appliquées
+    #[tokio::test]
+    async fn the_session_edits_of_a_run_pad_are_applied() {
+        let edits = Arc::new(SessionEdits::new());
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options_with_edits("t-pad-edits", &edits));
+        let _wired = runner.with_session_edits(Arc::clone(&edits));
+        let (text, failed) = runner
+            .run_pad(
+                r#"ask_title("  Migration\nloki "); ask_flag("wrong answer"); 1"#,
+                &CancelHandle::new(),
+            )
+            .await
+            .expect("the pad runs");
+        assert!(!failed, "the script did not fail: {text}");
+        assert!(edits.take().is_empty(), "the cell was emptied by the run");
+        assert_eq!(
+            title_events(&parts),
+            vec!["Migration loki".to_owned()],
+            "one TitleChanged event carries the normalized title"
+        );
+        assert_eq!(
+            review_events(&parts),
+            vec!["wrong answer".to_owned()],
+            "one ReviewRequested event carries the reason as stored"
+        );
+        let saved = saved_state(&parts, "t-pad-edits").await;
+        assert_eq!(
+            saved.title(),
+            Some("Migration loki"),
+            "the saved state holds the title"
+        );
+        assert!(
+            saved
+                .labels()
+                .iter()
+                .any(|label| label.text() == "review-requested: wrong answer"),
+            "the saved state holds the review request"
+        );
+    }
+
+    // Scenario: la définition du pad est celle du modèle
+    #[tokio::test]
+    async fn the_pad_definition_is_the_one_the_model_receives() {
+        let provider = Arc::new(ScriptedProvider::new(vec![say("done")]));
+        let options = Options {
+            context: SegmentContext::new(
+                "system prompt",
+                vec![rhai_pad_definition()],
+                ModelSnapshot::new("model", ReplayMode::None),
+            ),
+            ..Options::named("t-pad-definition")
+        };
+        let (mut runner, _parts) = assemble(Arc::clone(&provider), options);
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let request = provider
+            .requests()
+            .into_iter()
+            .next()
+            .expect("the turn made one request");
+        let sent = request
+            .tools()
+            .iter()
+            .find(|tool| tool["name"] == RHAI_PAD_TOOL)
+            .expect("the request carries the definition of rhai_pad");
+        assert_eq!(
+            sent,
+            &TurnRunner::<ScriptedProvider, Strategy, Arc<InMemoryStore>>::pad_definition(),
+            "the pad definition is the one the model receives"
+        );
     }
 }

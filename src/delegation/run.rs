@@ -45,6 +45,9 @@ const NO_RESULT_REASON: &str = "the run ended without a result";
 /// Reason of a batch run whose turn failed.
 const TURN_FAILED_REASON: &str = "a turn of the sub-agent failed";
 
+/// Reason of a batch run whose turn ran out of its limit of model calls.
+const MODEL_CALL_LIMIT_REASON: &str = "the sub-agent reached its limit of model calls";
+
 /// Reason of a batch run that reached its turn limit without an accepted result.
 const NO_RESULT_IN_TURNS_REASON: &str = "no result was accepted within the turn limit";
 
@@ -1017,17 +1020,25 @@ where
     let concluded = || collector.outcome().is_ok_and(|outcome| outcome.is_some());
     let mut message: &str = task;
     for _turn in 0..max_turns.max(1) {
-        match runner
-            .run_turn_until(message, cancel, &concluded)
-            .await
-            .map(|output| output.outcome())
-        {
-            Ok(Outcome::Valid) => {}
-            Ok(Outcome::Cancelled) => {
+        let played = runner.run_turn_until(message, cancel, &concluded).await;
+        match played {
+            Ok(output) if output.outcome() == Outcome::Valid => {}
+            Ok(output) if output.outcome() == Outcome::Cancelled => {
                 conclude_cancelled(collector)?;
                 break;
             }
-            Ok(Outcome::Failed) | Err(_) => {
+            Ok(output) => {
+                // A turn that ran out of its limit of model calls says so in its fixed response; any other failure of
+                // the turn keeps the plain reason.
+                let reason = if output.reached_model_call_limit() {
+                    MODEL_CALL_LIMIT_REASON
+                } else {
+                    TURN_FAILED_REASON
+                };
+                fail(collector, reason)?;
+                break;
+            }
+            Err(_) => {
                 fail(collector, TURN_FAILED_REASON)?;
                 break;
             }
@@ -1056,7 +1067,7 @@ mod tests {
     use super::{
         DEFAULT_BATCH_MAX_TURNS, INTERRUPTED_REASON, LAUNCH_FAILED_REASON, LaunchRequest,
         NO_RESULT_IN_TURNS_REASON, NO_RESULT_REASON, REMINDER, RunProgress, RunRecord, RunRegistry,
-        SubagentLauncher, run_batch,
+        SubagentLauncher, TURN_FAILED_REASON, run_batch,
     };
     use super::{Normalized, resolve};
     use crate::agents::{
@@ -3002,6 +3013,16 @@ mod tests {
         provider: P,
         collector: &Arc<ResultCollector>,
     ) -> TurnRunner<P, DefaultStrategy<NoSummary>, InMemoryStore> {
+        batch_runner_with_max_steps(session, provider, collector, 8)
+    }
+
+    /// As [`batch_runner`], for a sub-agent whose turn stops after `max_steps` model calls.
+    fn batch_runner_with_max_steps<P: InferenceProvider>(
+        session: &str,
+        provider: P,
+        collector: &Arc<ResultCollector>,
+        max_steps: u32,
+    ) -> TurnRunner<P, DefaultStrategy<NoSummary>, InMemoryStore> {
         let collector = Arc::clone(collector);
         let profile = ModelProfile::new("profile-batch".to_owned(), "prov".to_owned(), "model".to_owned())
             .with_context_size(100_000)
@@ -3027,7 +3048,7 @@ mod tests {
             CancelHandle::new(),
             Budget::new(100_000, 100, 1000, 1000),
         )
-        .with_max_steps(8);
+        .with_max_steps(max_steps);
         let state = SessionState::new(
             SessionId::new(session).expect("a non-empty text makes a session identifier"),
             AgentRef::new("sub-agent", "fp-1"),
@@ -3309,9 +3330,60 @@ mod tests {
             "a failed turn makes the run Failed"
         );
         assert_eq!(
+            outcome.reason(),
+            Some(TURN_FAILED_REASON),
+            "a failure that is not the limit of model calls keeps the plain reason"
+        );
+        assert_eq!(
             probe.calls.load(Ordering::SeqCst),
             1,
             "no further turn is started after a failed one"
+        );
+    }
+
+    // Scenario: la limite d'appels au modèle est nommée
+    #[tokio::test]
+    async fn the_model_call_limit_is_named() {
+        let collector = Arc::new(
+            ResultCollector::with_default_corrections("checker", &ok_schema()).expect("the schema compiles"),
+        );
+        let provider = Arc::new(Replies {
+            script: Mutex::new(VecDeque::from(vec![
+                call_script("c1", "1 + 1"),
+                call_script("c2", "2 + 2"),
+                call_script("c3", "3 + 3"),
+            ])),
+            prompts: Mutex::new(Vec::new()),
+        });
+        let mut runner = batch_runner_with_max_steps(
+            "sub-the_model_call_limit_is_named",
+            Arc::clone(&provider),
+            &collector,
+            2,
+        );
+        let outcome = run_batch(
+            &mut runner,
+            "the task",
+            &collector,
+            &CancelHandle::new(),
+            DEFAULT_BATCH_MAX_TURNS,
+        )
+        .await
+        .expect("the batch runs");
+        assert_eq!(
+            outcome.status(),
+            SubagentStatus::Failed,
+            "a turn stopped by the limit of model calls makes the run Failed"
+        );
+        assert_eq!(
+            outcome.reason(),
+            Some("the sub-agent reached its limit of model calls"),
+            "the reason names the limit of model calls, not a plain failed turn"
+        );
+        assert_eq!(
+            lock(&provider.prompts).len(),
+            2,
+            "the turn stops at its limit of model calls"
         );
     }
 

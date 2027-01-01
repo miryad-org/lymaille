@@ -53,8 +53,13 @@ Must:
   Offrir une feature Cargo optionnelle `ts-rs`, hors de `default`, qui seule apporte la dépendance `ts-rs` : sans elle, `ts-rs` est absent du graphe de la crate (`cargo tree -e normal` avec les features par défaut ne le liste pas) ; avec elle, les types de définition dérivent `TS` sans changer leur sérialisation (`agent-sessions#NFR-4`). La librairie n'écrit aucun fichier TypeScript : l'hôte appelle l'export de `ts-rs`.
   Offrir une feature Cargo optionnelle `embedder`, hors de `default`, qui porte le port d'embedding de texte, son client `rig` et les types de profil et d'erreur (`src/agents/embedder.sdd`, `agent-sessions#NFR-5`, `agent-sessions/agents#FR-12` à `FR-14`) : elle partage la dépendance optionnelle `rig-core`, épinglée `=0.43.0` comme la feature `rig`, et ajoute `futures-core` (optionnelle, déjà présente en transitif dans le lock, pour nommer le `Stream` du transport maison de `rig`). Sans elle, rien de ce code n'est compilé et `cargo tree -e normal` ne change pas. L'adaptateur vers l'index de `rig` (`EmbedderModel`) est livré avec elle (`src/agents/embedder.sdd` #4). Côté recherche, le contrat que l'hôte implémente est un port propre à la librairie (@SemanticSearch, `src/modules/semantic.sdd`) : `rig-core` n'y intervient que par le client d'embedding et l'adaptateur d'index (`agent-sessions#DEC-15` amendée, `agent-sessions/modules#FR-16` amendée).
 
-  Relayer chaque feature de `vynil-core` que le moteur offre aux toolsets (`fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`,
-    `feeds`, `prometheus`, `loki` et `diag`) par une feature de même nom, toutes hors de `default` (`agent-sessions#NFR-6`) : `default` ne change pas
+  Les connecteurs `feeds`, `prometheus` et `loki` viennent de `miryad-connectors` 0.1 (features de même nom, avec `rhai` et `metadata`) ;
+    `vynil-core` passe en 0.11 et ses features `feeds`, `prometheus`, `loki`, `query_client` ne sont plus activées (0.11.0, 2026-12-31).
+    Les noms de features de `lymaille` et les noms des modules dans le registre ne changent pas ; le type `QueryClient` reçu par
+    l'hôte change de crate (rupture, d'où la version mineure).
+
+  Relayer chaque feature de `vynil-core` que le moteur offre aux toolsets (`fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`
+    et `diag`) par une feature de même nom, toutes hors de `default` (`agent-sessions#NFR-6`) : `default` ne change pas
     (`mcp-http`, `rig`), et sans aucune de ces features le graphe de dépendances n'ajoute rien de `vynil-core` (`cargo tree -e normal` ne liste
     ni `kube`, ni `object_store`, ni `oci-client`, ni `openssl`, ni `feed-rs`). `k8s` et `s3` ne sont pas relayées (#21, #30) : le module
     `k8s` de `vynil-core` ne prend que des providers globaux au processus (le conflit `serde-saphyr` contre `smallvec` mesuré en #21 se
@@ -70,6 +75,9 @@ Forbids:
   /spikes
 
 Tasks:
+  [x] 0.11.0 connecteurs depuis `miryad-connectors` et `vynil-core` 0.11 (./src/scratchpad/capabilities.sdd) ; version 0.11.0 et CHANGELOG ;
+    tests d'abord.
+    Validé 2026-12-31 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.8.0 images : `tracing` devient dépendance directe (version déjà au graphe, sans feature nouvelle), pour l'avertissement de ./src/session/image.sdd.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #20 Lot 0.4.0-C (prérequis de ./src/scratchpad/capabilities.sdd #1) : features Cargo de `agent-sessions#NFR-6` : `fs`, `shell` (existent), `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki`, chacune relais de la feature de même nom de `vynil-core`, hors de `default` ; commentaire d'en-tête de `[features]` par groupe. Test de non-régression : `cargo tree -e normal` avec les features par défaut est inchangé.

@@ -4,11 +4,12 @@ Library to run an LLM as a durable work agent: persistent sessions, a Rhai scrat
 
 ## Two layers
 
-Raw capabilities (`Capabilities`) are the `vynil-core` modules compiled by the Cargo features listed below, plus the
-host's own modules and MCP modules. They are never shown to the productive LLM: they only exist as dependencies of
-toolsets. The visible face of a capability is a presentation toolset, collected into a `Presentation`. The session's
-`ToolsetContext` lists the toolsets of the session (`select_toolsets`) and is the only place where access rights
-live: an agent definition carries no module list, and a subagent can only restrict the context's list.
+Raw capabilities (`Capabilities`) are the modules of `vynil-core` and of `miryad-connectors` compiled by the Cargo
+features listed below, plus the host's own modules and MCP modules. They are never shown to the productive LLM: they
+only exist as dependencies of toolsets. The visible face of a capability is a presentation toolset, collected into a
+`Presentation`. The session's `ToolsetContext` lists the toolsets of the session (`select_toolsets`) and is the only
+place where access rights live: an agent definition carries no module list, and a subagent can only restrict the
+context's list.
 
 ## Feature flags
 
@@ -19,8 +20,28 @@ live: an agent definition carries no module list, and a subagent can only restri
   function of each Memory module) and of skills (`query` argument of the `skill` tool). The host builds and maintains
   the indexes behind the `SemanticSearch` port; the library stores no vector and never reindexes by itself.
 - `ts-rs` (off by default): TypeScript derivation of the definition types. The library writes no TypeScript file.
-- `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`, `feeds`, `prometheus`, `loki`, `diag` (all off by
-  default): relays of the `vynil-core` features of the same name, compiled into `Capabilities`.
+- `fs`, `shell`, `password`, `quantity`, `crypto`, `http`, `oci`, `diag` (all off by default): relays of the
+  `vynil-core` features of the same name, compiled into `Capabilities`.
+- `feeds`, `prometheus`, `loki` (all off by default): relays of the features of the same name of `miryad-connectors`
+  (since 0.11.0), compiled into `Capabilities`.
+
+## Breaking changes in 0.11.0
+
+- The `feeds`, `prometheus` and `loki` connectors come from `miryad-connectors` 0.1 instead of `vynil-core`: the feature
+  names of this crate and the module names in the registry do not change, but the crate behind them does.
+- `Capabilities::with_prometheus` and `Capabilities::with_loki` take a `miryad_connectors::query_client::QueryClient`,
+  built by the host, instead of a `vynil_core::query_client::QueryClient`. The features `feeds`, `prometheus` and `loki`
+  of `vynil-core` are no longer activated by this crate; `vynil-core` is required at 0.11.
+
+## Changed in 0.11.0
+
+- `TurnConfig::with_step_save`: after every iteration that appended its tool results, and while the lease is not
+  lost, the runner calls the `TurnRunner::with_before_save` hook and then saves a copy of its state where the images
+  of the running turn are marked withheld, so that the host can read the session during the turn. The state the
+  runner keeps is not marked: the save at the end of the turn decides the definitive mark. A step save that fails is
+  logged with a fixed message and never fails the turn; without `with_step_save`, nothing changes. A cancelled turn, or
+  one that lost its lease, takes no step save: the signal is read again right after the tool results, even when the
+  script that raised it still reached its end.
 
 ## Breaking changes in 0.7.0
 

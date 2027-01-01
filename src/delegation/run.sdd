@@ -75,6 +75,8 @@ Must:
   Le décompte des runs et leur table sont protégés par un verrou dont l'empoisonnement est rapporté ; aucune fuite de tâche : un registre détruit n'annule pas les runs, ils finissent et émettent leurs événements.
   Aucun secret : ni la tâche, ni le résultat, ni les erreurs de validation ne figurent dans les événements `RunEnded`, `RunInterrupted` ou de source, ni dans les erreurs ; le résultat est lu par `wait` et `status` seulement. `Debug` de @LaunchRequest ne montre ni la tâche ni le collecteur.
   Restauration tout-ou-rien : tous les enregistrements sont vérifiés (nom autorisé, identifiant non connu, non répété) et leurs collecteurs construits avant toute modification ni émission.
+  0.11.0 : quand un tour d'un run batch est `Failed` parce que la limite d'appels au modèle est atteinte (réponse du tour égale au
+    message fixe de cette limite, ../runtime/turn.sdd), la raison fixe est « the sub-agent reached its limit of model calls ».
 
 Depends on:
   ./result.sdd
@@ -317,7 +319,16 @@ Scenario: une liste dont un schéma est invalide ne remplace rien
   When `set_subagents` est appelé
   Then l'erreur est InvalidSchema et l'ancienne liste reste en vigueur
 
+Scenario: la limite d'appels au modèle est nommée
+  Given un sous-agent batch dont le tour échoue parce que sa limite d'appels au modèle par tour est atteinte
+  When le run est conclu
+  Then l'issue est `Failed` avec la raison fixe « the sub-agent reached its limit of model calls », et un autre échec de tour
+    garde « a turn of the sub-agent failed »
+
+
 Tasks:
+  [x] 0.11.0 raison d'échec sur la limite d'appels au modèle ; test d'abord.
+    Validé 2026-12-31 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.8.0 cible : reprise autorisée, erreur et Debug sans cible, tests du nom transmis et des cibles blanches ; tests d'abord.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.8.0 cible d'un run (FR-19) ; tests d'abord.

@@ -8,6 +8,58 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 
 ## [Unreleased]
 
+## [0.11.0]
+
+### Ajouté
+
+- `TurnConfig::with_step_save` : après chaque itération qui a ajouté les résultats de ses appels d'outils, et tant
+  que le bail n'est pas perdu, le runner appelle le crochet de `TurnRunner::with_before_save` puis sauvegarde une
+  copie de son état où les images du tour en cours sont marquées retenues, pour que l'hôte puisse lire la session
+  pendant le tour. L'état gardé par le runner n'est pas marqué : la sauvegarde de fin de tour décide de la marque
+  définitive (`src/session/image.sdd`). Une sauvegarde d'étape qui échoue est tracée à
+  message fixe et ne fait pas échouer le tour ; sans `with_step_save`, rien ne change : l'état n'est sauvegardé
+  qu'en fin de tour. Un tour annulé, ou privé de son bail, ne reçoit aucune sauvegarde d'étape : le signal est relu
+  juste après les résultats des appels d'outils, même quand le script qui l'a émis s'achève quand même.
+- `TurnOutput::reached_model_call_limit` : vrai si et seulement si l'issue est `Failed` et que la réponse est le
+  message fixe de la limite d'appels au modèle ; un hôte qui délègue distingue ainsi un sous-agent qui boucle d'un
+  autre échec sans relire le texte de la réponse.
+- `TurnRunner::run_pad` et `TurnRunner::pad_definition` : le scratchpad s'exécute hors tour, pour un agent externe
+  (vanyline `app/acp#FR-6`). `run_pad(script, cancel)` exécute un script comme un appel `rhai_pad` du modèle
+  (même présentation, mêmes bornes, même masquage, mêmes événements de script, pad conservé), sous la porte de
+  tour, sans aucun appel au modèle ni message ajouté à l'historique, puis sauvegarde l'état (crochet
+  `with_before_save` compris) ; il rend le texte que le modèle aurait reçu et dit si le script a échoué.
+  La fin suit les règles d'un tour : un bail perdu pendant le script émet `TurnLeaseLost`, ne sauvegarde rien et
+  rend `SessionError::TurnLock("turn lease lost")` ; sinon les éditions de session demandées par le script (titre,
+  demandes de relecture) sont appliquées, masquées, bornées et signalées avant la sauvegarde ; un script annulé ou
+  en échec sauvegarde l'état. Les images qu'un module a rendues pendant le run sont jetées avant le retour (aucun
+  tour suivant ne les reçoit) et le texte rendu se termine par `[images ignorées hors tour : N]` quand N > 0.
+  `pad_definition()` rend le nom, la description et le schéma de l'outil tels que le modèle les reçoit.
+- Transcription externe : `SessionState::record_user`, `SessionState::record_assistant` et
+  `SessionState::record_tool_call` (vanyline `app/acp#FR-8`). Un hôte qui ne fait pas conduire la conversation par
+  la librairie ajoute lui-même les entrées à un état : l'appel et son résultat sont ajoutés ensemble par
+  `record_tool_call(call_id, name, arguments, result, is_error, at)`, l'historique garde l'invariant qu'aucun appel
+  n'est sans résultat ; chaque entrée porte l'instant de son enregistrement et survit à la sauvegarde. La librairie
+  ne masque rien : l'hôte fournit un texte déjà masqué ; un résultat en erreur porte son texte d'échec dans son
+  `outcome` (`src/session/state.sdd`).
+- Marque externe : `SessionState::mark_external` et `SessionState::is_external` (`src/session/state.sdd`). La marque
+  dit que l'hôte conduit lui-même la conversation et enregistre la transcription dans l'état. C'est un champ propre,
+  sérialisé avec l'état, faux par défaut et absent d'un état antérieur (toujours relu) ; rien d'autre ne la pose ni ne
+  la retire.
+
+### Modifié
+
+- Rupture : les connecteurs `feeds`, `prometheus` et `loki` viennent de `miryad-connectors` 0.1 et non plus de
+  `vynil-core`, qui passe en 0.11. Les noms de features de `lymaille` et les noms de modules du registre ne changent
+  pas ; en revanche le type `QueryClient` reçu par l'hôte change de crate :
+  `Capabilities::with_prometheus` et `Capabilities::with_loki` prennent un
+  `miryad_connectors::query_client::QueryClient` au lieu du `vynil_core::query_client::QueryClient`. Les features
+  `feeds`, `prometheus`, `loki` et `query_client` de `vynil-core` ne sont plus activées. Un hôte qui appelle
+  `vynil_core::set_client_name` avant toute requête réelle passe par le ré-export
+  `miryad_connectors::set_client_name` (la même fonction, toujours requise).
+- Un run batch dont un tour s'arrête parce que sa limite d'appels au modèle est atteinte se conclut `Failed` avec la
+  raison « the sub-agent reached its limit of model calls » ; un autre échec de tour garde « a turn of the sub-agent
+  failed ».
+
 ## [0.10.0]
 
 ### Ajouté
