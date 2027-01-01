@@ -100,6 +100,7 @@ Must:
     échec sauvegarde l'état.
   0.11.0, images hors tour : les images qu'un module a rendues pendant `run_pad` sont jetées avant le retour (aucun tour suivant
     ne les reçoit) et le texte rendu se termine par `[images ignorées hors tour : N]` quand N > 0.
+  **Durée du raisonnement (0.12.0)** : chaque réponse dont un raisonnement a été reçu en flux porte, dans l'historique, le temps entre son premier fragment et le premier texte ou appel d'outil (à défaut la fin de la réponse), mesuré à l'horloge du tour. Sans flux, pas de durée.
 
 Must not:
   Lire l'horloge système ou dormir en dehors de @Clock et de @CancelHandle::sleep ; ouvrir un fichier ou un processus.
@@ -515,7 +516,13 @@ Scenario: la définition du pad est celle du modèle
   When `pad_definition` est lue
   Then elle est égale à la définition de `rhai_pad` envoyée au fournisseur par un tour
 
+Scenario: le temps de réflexion est mesuré
+  Given un fournisseur factice qui envoie un fragment de raisonnement, avance l'horloge de 2 s, envoie un autre fragment puis du texte
+  When le tour se termine
+  Then le raisonnement persisté dure 2000 ms
+
 Tasks:
+  [ ] 0.12.0 mesurer la durée du raisonnement ; après history ; test d'abord.
   [x] 0.11.0 corrections de `run_pad` (bail perdu, éditions de session, images) et test de `pad_definition` ; tests d'abord.
       Validé 2027-01-01 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.11.0 `run_pad` et `pad_definition` ; tests d'abord.

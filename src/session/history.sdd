@@ -48,6 +48,7 @@ Must:
     écrit avant l'horodatage se relit avec des messages sans instant, puis se réécrit sans en inventer (`agent-sessions/session#FR-19`,
     règle des champs optionnels de `FR-10`). L'instant n'est pas un contenu de message : les consommateurs qui bâtissent une
     requête, rejouent un raisonnement ou estiment des tokens l'ignorent (specs consommatrices).
+  **Durée du raisonnement (0.12.0)** : `Reasoning` porte une durée facultative en millisecondes (`with_duration_ms`, `duration_ms()`). Elle est persistée ; un état sans elle se relit comme avant, et l'absence ne s'écrit pas.
 
 Depends on:
   ./segment.sdd
@@ -117,7 +118,13 @@ Scenario: l'issue d'un appel est conservée et facultative
   When ils sont relus
   Then le premier se relit sans `outcome`, le second à l'identique ; `outcome` ne part jamais dans la requête au modèle
 
+Scenario: la durée survit à la sauvegarde
+  Given un raisonnement de 1200 ms et un autre sans durée
+  When l'historique est sérialisé puis relu, ainsi qu'un état écrit avant ce champ
+  Then 1200 puis aucune, et l'ancien état se relit sans durée
+
 Tasks:
+  [ ] 0.12.0 durée du raisonnement ; test d'abord.
   [x] 0.8.0 images : voir ./image.sdd #1.
     Validé 2026-12-27 (validator Sonnet PASS, `scripts/check` complet).
   [x] #152-miryad-core : `ToolResult` porte un champ facultatif `outcome { duration_ms, error }` (absent des états déjà persistés, qui restent lisibles : `serde(default)` et non sérialisé quand absent ; `Message::tool_result` inchangé, un bâtisseur `with_outcome` l'ajoute). `error` est le texte d'échec masqué, absent quand l'appel a réussi. Tests d'abord : aller-retour avec et sans, lecture d'un état ancien.
