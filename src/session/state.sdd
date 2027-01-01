@@ -104,8 +104,10 @@ Scenario: la marque externe survit à la relecture
   Then `is_external` rend vrai pour le premier et faux pour le second
 
 Tasks:
-  [ ] 0.11.0 marque externe : `mark_external` et `is_external` ; tests d'abord.
-  [ ] 0.11.0 entrées de transcription externe ; tests d'abord.
+  [x] 0.11.0 marque externe : `mark_external` et `is_external` ; tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS, `scripts/check` complet).
+  [x] 0.11.0 entrées de transcription externe ; tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.9.0 variante `InspectionTargetRef::McpServer { server: String }` ; test d'abord.
   [x] #1 Tests puis implémentation.
   [x] #4 Décidé : aucun mutateur public sur @SessionState. La boucle de tour aura des mutateurs `pub(crate)` ; un hôte construit un état par @SessionState::new puis le confie à la librairie.

@@ -516,8 +516,10 @@ Scenario: la définition du pad est celle du modèle
   Then elle est égale à la définition de `rhai_pad` envoyée au fournisseur par un tour
 
 Tasks:
-  [ ] 0.11.0 corrections de `run_pad` (bail perdu, éditions de session, images) et test de `pad_definition` ; tests d'abord.
-  [ ] 0.11.0 `run_pad` et `pad_definition` ; tests d'abord.
+  [x] 0.11.0 corrections de `run_pad` (bail perdu, éditions de session, images) et test de `pad_definition` ; tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS, `scripts/check` complet).
+  [x] 0.11.0 `run_pad` et `pad_definition` ; tests d'abord.
+      Validé 2027-01-01 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.11.0 `TurnConfig::with_step_save` (voir et suivre la sous-conversation pendant qu'elle tourne) ; tests d'abord.
     Validé 2026-12-31 (validator Sonnet PASS, `scripts/check` complet).
   [x] 0.8.0 images : voir ../session/image.sdd #2.
