@@ -8,6 +8,18 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 
 ## [Unreleased]
 
+## [0.12.0]
+
+### Modifié
+
+- Rupture : le connecteur MCP réel convertit le JSON rendu en texte en valeur JSON. Quand un résultat de tool
+  n'a ni `structuredContent` ni bloc image, que le texte concaténé — blancs de tête et de fin ôtés — commence
+  par `{` ou `[` et se lit entièrement comme du JSON, la valeur rendue par `call_tool` et
+  `call_tool_with_images` est cet objet ou ce tableau ; sinon la chaîne, inchangée, blancs compris. Une
+  erreur d'outil reste une erreur texte, même quand son texte se lirait comme du JSON. Un hôte ou un script
+  qui lisait le résultat d'un tool MCP comme la chaîne JSON qu'il contient doit relire la valeur rendue :
+  elle est désormais l'objet ou le tableau lui-même (`src/modules/mcp_client.sdd`).
+
 ## [0.11.0]
 
 ### Ajouté
