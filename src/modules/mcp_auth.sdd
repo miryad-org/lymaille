@@ -34,6 +34,7 @@ Raises:
   @McpAuth::headers: une @McpError (voir ./mcp.sdd) que le connecteur rend telle quelle.
 
 Must:
+  0.13.0 : @McpAuth porte aussi `refused` : le connecteur le rappelle quand le serveur refuse l'authentification (HTTP 401), avant de redemander les en-têtes. L'hôte y écarte le jeton qu'il croyait valide. Corps par défaut vide : les implémentations existantes compilent sans changement.
   Se compile avec `--no-default-features` : aucune dépendance à `rmcp` ni à `http` ; les en-têtes sont des textes, leur conversion vers les types de transport est celle du connecteur réel (./mcp_client.sdd).
   Les @McpHeaders ne se montrent jamais : leur `Debug` ne contient que les noms d'en-têtes et la présence d'un jeton, jamais une valeur. @McpHeaders::bearer est la seule lecture publique d'une valeur, offerte à l'hôte pour vérifier ce que rend sa propre @McpAuth (un test) ; la librairie ne l'appelle que pour construire la requête du connecteur, et aucune erreur, aucun événement ni aucun journal ne porte un jeton ou une valeur d'en-tête (`agent-sessions#CON-3`).
   @McpAuth est `Send + Sync`.
@@ -60,6 +61,12 @@ Scenario: une authentification d'hôte s'écrit sans le connecteur réel
   When headers est appelé
   Then les @McpHeaders rendus portent ce jeton, lisible par bearer
 
+Scenario: une authentification sans refused reste valide
+  Given une implémentation de @McpAuth qui n'écrit que headers
+  When refused est appelé
+  Then rien ne se passe et headers rend toujours les mêmes en-têtes
+
 Tasks:
+  [ ] 0.13.0 `McpAuth::refused` (méthode asynchrone à corps par défaut vide) ; tests d'abord.
   [x] #1 Lot 0.3.1-A (`miryad-org/lymaille#17` point 3, `#13` point 2, `agent-sessions/modules#FR-13`) : créer ./mcp_auth.rs et y déplacer @McpHeaders et @McpAuth depuis ./mcp_client.rs avec leurs tests (le Scenario « les en-têtes ne se montrent pas » compris, qui quitte ./mcp_client.sdd) ; écrire les tests de @McpHeaders::bearer et de @McpHeaders::custom, les voir échouer, puis les accesseurs. Le déplacement ne change aucun comportement du connecteur. Déclarer le module et ré-exporter @McpHeaders et @McpAuth sans condition de feature (./mod.rs, ../lib.rs) ; @McpClientConfig et @RmcpConnector restent derrière `mcp-http`. En plus de `scripts/check` : `cargo test --no-default-features --lib modules::mcp_auth` et `cargo check --no-default-features` passent.
       Validé le 2026-11-17 (validator) : déplacement pur vérifié (conversion `http` et `set_sensitive` à l'identique, tests du connecteur inchangés), accesseurs portés par leurs Scenario, compilation et tests hors feature vérifiés, harnais intact, 1420 tests verts ; `scripts/check` vert hors `dependencies` (RUSTSEC-2026-0543 `chrono`, préexistant, précédent `SKIP=deny`). Deux dérogations validées : shim `use rustls as _;` hors feature (patron `ts_rs` de ../lib.rs, baseline `unused_crate_dependencies` reproduite) et `#[cfg_attr(..., expect(dead_code, ...))]` sur @McpHeaders::custom (justifié par `clippy --each-feature`). Le champ privé `bearer` devenu `bearer_token` ne change pas le `Debug` public.
