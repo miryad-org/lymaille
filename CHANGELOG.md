@@ -28,6 +28,9 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 
 ### Modifié
 
+- `miryad-connectors` 0.2 : **rupture** pour les scripts qui lisent des flux. `feed_read` et `feed_poll`
+  passent par une garde réseau : adresses publiques seules, sauf autorisation de l'hôte (`set_feeds_net_policy` ou
+  variables `MIRYAD_FEEDS_*`), et une seule erreur pour tout échec réseau.
 - Le connecteur MCP réel retente **une** fois un listage ou un appel refusé par HTTP 401, à l'ouverture de la
   session ou à la requête : `McpAuth::refused` est appelé, la session est jetée et les en-têtes redemandés. Le
   second refus est rendu tel quel (`McpError::Failed`, avec le texte fixe
