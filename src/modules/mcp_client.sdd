@@ -37,6 +37,10 @@ Raises:
   Un échec de @McpAuth::headers (./mcp_auth.sdd) est rendu tel quel (@McpError::Failed ou Unreachable selon l'hôte).
 
 Must:
+  0.13.0, appels simultanés : `refused` n'est appelé qu'**une** fois par session refusée, quel que soit le nombre d'appels qui
+    l'utilisaient ; un appel encore en cours sur une session jetée pour refus ne se termine jamais en @McpError::Unreachable du
+    seul fait de ce remplacement (il ne doit pas pouvoir être exécuté deux fois).
+  0.13.0 : un listage ou un appel refusé par HTTP 401, à l'ouverture de la session ou à la requête, appelle @McpAuth::refused, jette la session et recommence **une** fois ; le second refus est rendu tel quel (@McpError::Failed, jamais Unreachable, donc jamais retenté par ./mcp_module.sdd). Un 401 est refusé avant exécution : recommencer l'appel est sans effet de bord. Un 403 n'est pas retenté.
   Notifications (Décision du 2026-11-01 (accord du développeur principal)) : `RmcpConnector::next_notification` livre les notifications du serveur par un canal borné de 256 ; si le canal est plein les nouvelles sont perdues (le gestionnaire de `rmcp` n'attend pas l'hôte) ; le nom du serveur est celui de son `serverInfo`, sinon `unknown` (l'URL peut porter un secret) ; les notifications de comptabilité de protocole de nos propres requêtes (`cancelled`, `progress`, `subscriptions/acknowledged`) ne sont pas relayées ; aucune URL, jeton ni en-tête n'entre dans une notification.
   Tout le code de ce fichier compile seulement avec la feature Cargo `mcp-http` (activée par défaut, décision du 2026-10-30) ; la dépendance à `rmcp` reste confinée à ce fichier : le reste de la crate ne voit que @McpConnector.
   Aucun fichier, aucun processus, aucun transport stdio : seules les features `client`, `transport-streamable-http-client-reqwest` et `reqwest-tls-no-provider` de `rmcp` sont activées, avec `default-features = false` (la feature `reqwest` de `rmcp` tire `aws-lc` et est proscrite). Le fournisseur TLS de rustls n'est pas choisi par la librairie : l'hôte installe le sien (`reqwest-tls-no-provider`, décision du 2026-10-30), ce qui est documenté.
@@ -150,7 +154,26 @@ Scenario: un délai de requête dépassé n'est pas un serveur injoignable
   When l'outil est appelé
   Then l'erreur est TimedOut
 
+Scenario: un jeton refusé est renouvelé une fois
+  Given un faux serveur qui répond 401 tant que le jeton est `ancien`, et un @McpAuth qui rend `neuf` après refused
+  When un tool est appelé
+  Then refused a été appelé une fois, le serveur a reçu `Authorization: Bearer neuf` et l'appel réussit
+
+Scenario: un refus persistant n'est retenté qu'une fois
+  Given un faux serveur qui répond toujours 401
+  When les tools sont listés
+  Then deux tentatives ont eu lieu, refused a été appelé une fois et l'erreur est Failed « the server requires authentication (HTTP 401) »
+
+Scenario: deux refus simultanés ne jettent pas le jeton neuf
+  Given une session ouverte avec le jeton `ancien`, un serveur qui le refuse à `tools/call`, et deux appels en même temps
+  When les deux sont refusés
+  Then refused a été appelé une fois, les deux appels réussissent avec `neuf`, et chacun n'a été exécuté qu'une fois
+
 Tasks:
+  [x] 0.13.0 refus simultanés, et tests du 401 sur session déjà ouverte (avec et sans challenge) et du 403 (aucun refused, une seule tentative) ; tests d'abord.
+      Validé 2027-01-02 (validator Sonnet PASS).
+  [x] 0.13.0 après un HTTP 401 : `refused`, nouvelle session, une seule nouvelle tentative ; tests d'abord avec le faux serveur HTTP.
+      Validé 2027-01-02 (validator Sonnet PASS).
   [x] Délai de requête rendu en @McpError::TimedOut (2027-01-01) ; le test existant du délai est à adapter.
   [x] 0.12.0 convertir le JSON rendu en texte ; test d'abord.
   [x] #1 Instruire et épingler `rmcp` (cargo add, version exacte à jour, vérification `cargo tree -e features -p rmcp` : ni `schemars`, ni `server`, ni processus ; `cargo tree -d` ; `cargo deny check` avec `ISC`), puis tests et implémentation. Le faux serveur des tests est un serveur HTTP minimal écrit sur `tokio::net::TcpListener` (JSON-RPC `initialize`, `notifications/initialized`, `tools/list`, `tools/call` ; réponses `application/json`), car aucune dépendance de serveur HTTP n'est admise.

@@ -84,6 +84,13 @@ pub trait McpAuth: Send + Sync {
     ///
     /// Returns the [`McpError`] of the host when it cannot resolve the headers; the connector gives it back as is.
     fn headers(&self) -> impl Future<Output = Result<McpHeaders, McpError>> + Send;
+
+    /// Called by the connector when the server refuses the authentication (HTTP 401), before the headers are asked
+    /// again: the host drops there the token it believed valid. The default body does nothing, so an
+    /// implementation that only writes [`Self::headers`] compiles unchanged and stays valid.
+    fn refused(&self) -> impl Future<Output = ()> + Send {
+        std::future::ready(())
+    }
 }
 
 #[cfg(test)]
@@ -160,6 +167,21 @@ mod tests {
             headers.bearer(),
             Some("tok-123"),
             "the headers rendered carry the token, readable by bearer"
+        );
+    }
+
+    // Scenario: une authentification sans refused reste valide (tâche 0.13.0)
+    // `TokenAuth` n'écrit que `headers` : `refused` est appelé sans corps d'implémentation, et le corps par
+    // défaut ne fait rien — les en-têtes rendus sont les mêmes.
+    #[tokio::test]
+    async fn an_auth_without_refused_stays_valid() {
+        let auth = TokenAuth("tok-123");
+        auth.refused().await;
+        let headers = auth.headers().await.expect("the host resolves its headers");
+        assert_eq!(
+            headers.bearer(),
+            Some("tok-123"),
+            "the headers rendered are the same after `refused`"
         );
     }
 

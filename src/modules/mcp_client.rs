@@ -133,12 +133,30 @@ impl fmt::Debug for McpClientConfig {
     }
 }
 
+/// One opened session and the generation that identifies it across concurrent calls.
+struct Session {
+    generation: u64,
+    service: RunningService<RoleClient, NotificationRelay>,
+}
+
+/// The current session and the last generation opened by the connector.
+struct SessionState {
+    current: Option<Arc<Session>>,
+    generation: u64,
+}
+
+/// The result of one request on a particular session generation.
+struct Attempt<T> {
+    generation: u64,
+    result: Result<T, McpError>,
+}
+
 /// Connector to a remote MCP server over streamable HTTP. The connection is lazy: it is made by the first listing or call,
 /// and a single session serves the concurrent calls.
 pub struct RmcpConnector<A> {
     config: McpClientConfig,
     auth: Arc<A>,
-    session: Mutex<Option<RunningService<RoleClient, NotificationRelay>>>,
+    session: Mutex<SessionState>,
     relay: mpsc::Sender<McpNotification>,
     notifications: Mutex<mpsc::Receiver<McpNotification>>,
 }
@@ -246,21 +264,20 @@ impl<A: McpAuth> RmcpConnector<A> {
         Self {
             config,
             auth,
-            session: Mutex::new(None),
+            session: Mutex::new(SessionState {
+                current: None,
+                generation: 0,
+            }),
             relay,
             notifications: Mutex::new(receiver),
         }
     }
 
-    /// Returns the peer of the current session, opening the session first when there is none.
-    async fn peer(&self) -> Result<Peer<RoleClient>, McpError> {
-        let mut session = self.session.lock().await;
-        if let Some(open) = session.as_ref()
-            && !open.is_closed()
-        {
-            return Ok(open.peer().clone());
-        }
-        let headers = self.auth.headers().await?;
+    /// Opens one transport with `headers`, without retrying a refusal.
+    async fn open_session_once(
+        &self,
+        headers: McpHeaders,
+    ) -> Result<RunningService<RoleClient, NotificationRelay>, McpError> {
         let mut transport_config = StreamableHttpClientTransportConfig::with_uri(self.config.url.as_str())
             .custom_headers(custom_headers(&headers)?);
         if let Some(token) = headers.bearer() {
@@ -271,7 +288,7 @@ impl<A: McpAuth> RmcpConnector<A> {
         transport_config.max_sse_event_size = self.config.max_response_bytes;
         transport_config.max_json_response_size = self.config.max_response_bytes;
         let transport = StreamableHttpClientTransport::from_config(transport_config);
-        let opened = timeout(
+        timeout(
             self.config.connect_timeout,
             NotificationRelay {
                 sender: self.relay.clone(),
@@ -280,11 +297,40 @@ impl<A: McpAuth> RmcpConnector<A> {
         )
         .await
         .map_err(|_elapsed| McpError::Unreachable("the connection timed out".to_owned()))?
-        .map_err(|error| initialize_error(&error))?;
-        let peer = opened.peer().clone();
-        *session = Some(opened);
-        drop(session);
-        Ok(peer)
+        .map_err(|error| initialize_error(&error))
+    }
+
+    /// Returns the current session, opening it first when there is none. A refusal during the handshake is renewed and
+    /// retried once while the session lock is held, so concurrent callers cannot open competing sessions.
+    async fn current_session(&self) -> Result<Arc<Session>, McpError> {
+        let mut state = self.session.lock().await;
+        if let Some(open) = state.current.as_ref()
+            && !open.service.is_closed()
+        {
+            return Ok(Arc::clone(open));
+        }
+        let mut retried = false;
+        loop {
+            let headers = self.auth.headers().await?;
+            let opened = match self.open_session_once(headers).await {
+                Ok(opened) => opened,
+                Err(error) if !retried && is_refused(&error) => {
+                    self.auth.refused().await;
+                    retried = true;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let generation = state.generation.saturating_add(1);
+            state.generation = generation;
+            let session = Arc::new(Session {
+                generation,
+                service: opened,
+            });
+            state.current = Some(Arc::clone(&session));
+            drop(state);
+            return Ok(session);
+        }
     }
 
     /// Bounds a request by the request time limit. The request had left: an elapsed limit is [`McpError::TimedOut`],
@@ -332,6 +378,63 @@ impl<A: McpAuth> RmcpConnector<A> {
         }
         Ok(tools)
     }
+
+    /// Reports a refusal of the authentication (HTTP 401) only when `generation` is still current. The first caller
+    /// to observe that generation calls the host and removes the session; later callers reuse the replacement. Each
+    /// caller keeps an `Arc` to its session while its request is in flight, so removing the current session cannot
+    /// cancel another call on the old generation (task 0.13.0).
+    async fn note_refused(&self, generation: u64) {
+        let mut state = self.session.lock().await;
+        let is_current = state
+            .current
+            .as_ref()
+            .is_some_and(|session| session.generation == generation);
+        if is_current {
+            self.auth.refused().await;
+            state.current = None;
+        }
+    }
+
+    /// Lists all pages on one session generation. Opening errors are returned directly; request errors stay in the
+    /// attempt so the caller can compare their generation with the current session.
+    async fn list_once(&self) -> Result<Attempt<Vec<McpTool>>, McpError> {
+        let session = self.current_session().await?;
+        let result = self
+            .list_all_pages(session.service.peer())
+            .await
+            .map(|tools| tools.iter().map(mcp_tool).collect());
+        Ok(Attempt {
+            generation: session.generation,
+            result,
+        })
+    }
+
+    /// Calls the tool once on one session generation, opening the session first when there is none.
+    async fn call_once(&self, name: &str, arguments: &Value) -> Result<Attempt<CallToolResult>, McpError> {
+        let params = call_params(name, arguments)?;
+        let session = self.current_session().await?;
+        let result = self.bounded(session.service.peer().call_tool(params)).await;
+        Ok(Attempt {
+            generation: session.generation,
+            result,
+        })
+    }
+
+    /// Calls the tool, retrying once after a refusal of the authentication (HTTP 401): the current generation is
+    /// reported once, the session is replaced, and the call starts over with fresh headers (task 0.13.0). The second
+    /// refusal is given back as is; a 403 is not retried.
+    async fn call_once_with_retry(&self, name: &str, arguments: &Value) -> Result<CallToolResult, McpError> {
+        match self.call_once(name, arguments).await? {
+            Attempt {
+                generation,
+                result: Err(error),
+            } if is_refused(&error) => {
+                self.note_refused(generation).await;
+                self.call_once(name, arguments).await?.result
+            }
+            Attempt { result, .. } => result,
+        }
+    }
 }
 
 impl<A> fmt::Debug for RmcpConnector<A> {
@@ -368,12 +471,20 @@ fn mcp_tool(tool: &Tool) -> McpTool {
     )
 }
 
+/// The fixed text of a refusal of the authentication (HTTP 401) classified by type (`rmcp`'s `AuthRequiredError`, a
+/// 401 with a challenge): the one retry of task 0.13.0 keys on it.
+const AUTH_REFUSED: &str = "the server requires authentication (HTTP 401)";
+
+/// The fixed text of a refusal of the authentication (HTTP 401) read in the text of the transport (a 401 without a
+/// challenge): the one retry of task 0.13.0 keys on it too.
+const REQUEST_REFUSED: &str = "the server refused the request (HTTP 401)";
+
 /// Classifies an error of the transport: by type when `rmcp` lets us name it, else by its text.
 fn classify(error: &(dyn StdError + 'static)) -> McpError {
     let mut current = Some(error);
     while let Some(cause) = current {
         if cause.downcast_ref::<AuthRequiredError>().is_some() {
-            return McpError::Failed("the server requires authentication (HTTP 401)".to_owned());
+            return McpError::Failed(AUTH_REFUSED.to_owned());
         }
         if cause.downcast_ref::<InsufficientScopeError>().is_some() {
             return McpError::Failed("the server refuses the scope of the token (HTTP 403)".to_owned());
@@ -381,6 +492,17 @@ fn classify(error: &(dyn StdError + 'static)) -> McpError {
         current = cause.source();
     }
     classify_text(&error.to_string())
+}
+
+/// Tells whether an error is the refusal of the authentication (HTTP 401): the listing or the call is then retried
+/// once, after [`McpAuth::refused`] and a new session (task 0.13.0). The two texts are the fixed ones of
+/// [`classify`] and [`classify_text`]: a 401 with a challenge is classified by type, a 401 without one by text. A
+/// 403 is not a refusal of the authentication: it is never retried.
+fn is_refused(error: &McpError) -> bool {
+    matches!(
+        error,
+        McpError::Failed(text) if text == AUTH_REFUSED || text == REQUEST_REFUSED
+    )
 }
 
 /// The three digits that follow `marker` in `text`, if any.
@@ -597,10 +719,19 @@ fn tool_result_with_images(result: &CallToolResult) -> Result<(Value, Vec<ImageD
 }
 
 impl<A: McpAuth> McpLister for RmcpConnector<A> {
+    // Task 0.13.0: a listing refused by HTTP 401 calls `refused`, drops the session and starts over once; the
+    // second refusal is given back as is. A 403 is not retried.
     async fn list_tools(&self) -> Result<Vec<McpTool>, McpError> {
-        let peer = self.peer().await?;
-        let tools = self.list_all_pages(&peer).await?;
-        Ok(tools.iter().map(mcp_tool).collect())
+        match self.list_once().await? {
+            Attempt {
+                generation,
+                result: Err(error),
+            } if is_refused(&error) => {
+                self.note_refused(generation).await;
+                self.list_once().await?.result
+            }
+            Attempt { result, .. } => result,
+        }
     }
 }
 
@@ -620,30 +751,28 @@ fn call_params(name: &str, arguments: &Value) -> Result<CallToolRequestParams, M
 }
 
 impl<A: McpAuth> McpConnector for RmcpConnector<A> {
+    // Task 0.13.0: a call refused by HTTP 401 calls `refused`, drops the session and starts over once; the second
+    // refusal is given back as is. A 403 is not retried.
     async fn call_tool(&self, name: &str, arguments: &Value) -> Result<Value, McpError> {
-        let params = call_params(name, arguments)?;
-        let peer = self.peer().await?;
-        let result = self.bounded(peer.call_tool(params)).await?;
+        let result = self.call_once_with_retry(name, arguments).await?;
         tool_value(&result)
     }
 
     // The images of the result come back apart from the value, which carries one line per image block
     // (task 0.10.0 of ./mcp_client.sdd): the bounds are those of `src/session/image.sdd`, four images at most
-    // per call.
+    // per call. The same one retry after a refusal of the authentication as above.
     async fn call_tool_with_images(
         &self,
         name: &str,
         arguments: &Value,
     ) -> Result<(Value, Vec<ImageData>), McpError> {
-        let params = call_params(name, arguments)?;
-        let peer = self.peer().await?;
-        let result = self.bounded(peer.call_tool(params)).await?;
+        let result = self.call_once_with_retry(name, arguments).await?;
         tool_result_with_images(&result)
     }
 
     // The session is dropped; the next listing or call asks the host for fresh headers and opens a new one.
     async fn reconnect(&self) {
-        drop(self.session.lock().await.take());
+        self.session.lock().await.current = None;
     }
 
     // Waits for the next notification of the server, whichever session delivered it: the queue outlives a reconnection. It
@@ -723,13 +852,25 @@ mod tests {
         Pages(usize),
         /// Answers `tools/list` with a single SSE event holding an answer far beyond 4 KiB (`miryad-org/lymaille#41`).
         SseBig,
+        /// Answers 401 with a challenge while a request carries this bearer token, and answers like a healthy
+        /// server otherwise (task 0.13.0 of ./`mcp_client.sdd`).
+        RefuseBearer(&'static str),
+        /// Answers `tools/call` with this HTTP status when the optional bearer token matches. Other methods and
+        /// tokens are answered like a healthy server (task 0.13.0 of ./`mcp_client.sdd`).
+        RefuseCall {
+            status: u16,
+            bearer: Option<&'static str>,
+            challenge: Option<&'static str>,
+        },
     }
 
-    /// A request the fake server received: its JSON-RPC method (empty when it has none) and its headers, in lower case.
+    /// A request the fake server received: its JSON-RPC method (empty when it has none), its headers, in lower case,
+    /// and its JSON-RPC message.
     #[derive(Debug, Clone)]
     struct Seen {
         method: String,
         headers: BTreeMap<String, String>,
+        message: Value,
     }
 
     /// Minimal HTTP/1.1 MCP server on a local port: JSON answers only, one request per connection.
@@ -742,6 +883,13 @@ mod tests {
 
     impl FakeServer {
         async fn start(mode: Mode) -> Self {
+            Self::start_with_refusal_barrier(mode, None).await
+        }
+
+        /// Starts a server whose refused calls can be held until a chosen number of them has arrived. The barrier is
+        /// shared by the connection tasks, so two simultaneous calls can both receive their refusal before either
+        /// connector call retries.
+        async fn start_with_refusal_barrier(mode: Mode, barrier: Option<Arc<tokio::sync::Barrier>>) -> Self {
             install_tls_provider();
             let listener = TcpListener::bind("127.0.0.1:0")
                 .await
@@ -750,7 +898,13 @@ mod tests {
             let seen = Arc::new(Mutex::new(Vec::new()));
             let accepted = Arc::clone(&seen);
             let connections = Arc::new(AtomicUsize::new(0));
-            let _acceptor = tokio::spawn(accept_loop(listener, mode, accepted, Arc::clone(&connections)));
+            let _acceptor = tokio::spawn(accept_loop(
+                listener,
+                mode,
+                accepted,
+                Arc::clone(&connections),
+                barrier,
+            ));
             Self {
                 addr,
                 seen,
@@ -786,10 +940,16 @@ mod tests {
         mode: Mode,
         seen: Arc<Mutex<Vec<Seen>>>,
         connections: Arc<AtomicUsize>,
+        refusal_barrier: Option<Arc<tokio::sync::Barrier>>,
     ) {
         while let Ok((stream, _peer)) = listener.accept().await {
             let _previous = connections.fetch_add(1, Ordering::SeqCst);
-            let _connection = tokio::spawn(serve_connection(stream, mode, Arc::clone(&seen)));
+            let _connection = tokio::spawn(serve_connection(
+                stream,
+                mode,
+                Arc::clone(&seen),
+                refusal_barrier.clone(),
+            ));
         }
     }
 
@@ -853,6 +1013,84 @@ mod tests {
         let _closed = stream.shutdown().await;
     }
 
+    /// Records the request as received and returns its `authorization` header, when any.
+    fn record_request(
+        seen: &Mutex<Vec<Seen>>,
+        method: String,
+        headers: BTreeMap<String, String>,
+        message: &Value,
+    ) -> Option<String> {
+        let authorization = headers.get("authorization").cloned();
+        seen.lock().unwrap_or_else(PoisonError::into_inner).push(Seen {
+            method,
+            headers,
+            message: message.clone(),
+        });
+        authorization
+    }
+
+    /// Answers every request with the status `code` and its challenge, when any.
+    async fn answer_status(stream: &mut TcpStream, code: u16, challenge: Option<&'static str>) {
+        let extra: Vec<(&str, &str)> = challenge
+            .map(|value| ("www-authenticate", value))
+            .into_iter()
+            .collect();
+        respond(stream, code, &extra, BODY_SECRET).await;
+    }
+
+    /// Tells whether `authorization` carries exactly this bearer token.
+    fn has_bearer(authorization: Option<&str>, token: &str) -> bool {
+        authorization.and_then(|value| value.strip_prefix("Bearer ")) == Some(token)
+    }
+
+    /// Task 0.13.0: answers 401 with a challenge when `authorization` carries the refused bearer token, and tells
+    /// so; otherwise answers nothing and the request is served like `Mode::Normal`.
+    async fn answer_refused_token(stream: &mut TcpStream, authorization: Option<&str>, bad: &str) -> bool {
+        let refused_token = format!("Bearer {bad}");
+        if authorization == Some(refused_token.as_str()) {
+            respond(
+                stream,
+                401,
+                &[("www-authenticate", "Bearer realm=\"mcp\"")],
+                BODY_SECRET,
+            )
+            .await;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Answers a request refused by one of the authentication modes, and tells whether it was handled. The optional
+    /// barrier holds concurrent `RefuseCall` responses until all of them have arrived.
+    async fn answer_refused_request(
+        stream: &mut TcpStream,
+        mode: Mode,
+        method: &str,
+        authorization: Option<&str>,
+        refusal_barrier: Option<&Arc<tokio::sync::Barrier>>,
+    ) -> bool {
+        if let Mode::RefuseBearer(bad) = mode {
+            return answer_refused_token(stream, authorization, bad).await;
+        }
+        let Mode::RefuseCall {
+            status,
+            bearer,
+            challenge,
+        } = mode
+        else {
+            return false;
+        };
+        if method != "tools/call" || !bearer.is_none_or(|bad| has_bearer(authorization, bad)) {
+            return false;
+        }
+        if let Some(barrier) = refusal_barrier {
+            let _wait = barrier.wait().await;
+        }
+        answer_status(stream, status, challenge).await;
+        true
+    }
+
     /// Writes an event stream answer holding server notifications (two, or `FLOOD` numbered ones), then the JSON-RPC
     /// answer, and closes.
     async fn respond_with_notifications(stream: &mut TcpStream, answer: &Value, flood: bool) {
@@ -890,7 +1128,12 @@ mod tests {
         let _closed = stream.shutdown().await;
     }
 
-    async fn serve_connection(mut stream: TcpStream, mode: Mode, seen: Arc<Mutex<Vec<Seen>>>) {
+    async fn serve_connection(
+        mut stream: TcpStream,
+        mode: Mode,
+        seen: Arc<Mutex<Vec<Seen>>>,
+        refusal_barrier: Option<Arc<tokio::sync::Barrier>>,
+    ) {
         let Some((http_method, headers, body)) = read_request(&mut stream).await else {
             return;
         };
@@ -900,22 +1143,26 @@ mod tests {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        seen.lock().unwrap_or_else(PoisonError::into_inner).push(Seen {
-            method: method.clone(),
-            headers,
-        });
+        let authorization = record_request(&seen, method.clone(), headers, &message);
         if http_method != "POST" {
             respond(&mut stream, 405, &[], "").await;
+            return;
+        }
+        if answer_refused_request(
+            &mut stream,
+            mode,
+            &method,
+            authorization.as_deref(),
+            refusal_barrier.as_ref(),
+        )
+        .await
+        {
             return;
         }
         match mode {
             Mode::Drop => return,
             Mode::Status(code, challenge) => {
-                let extra: Vec<(&str, &str)> = challenge
-                    .map(|value| ("www-authenticate", value))
-                    .into_iter()
-                    .collect();
-                respond(&mut stream, code, &extra, BODY_SECRET).await;
+                answer_status(&mut stream, code, challenge).await;
                 return;
             }
             Mode::Hang(hung) if hung == method => std::future::pending::<()>().await,
@@ -944,14 +1191,21 @@ mod tests {
             | Mode::BigList
             | Mode::BigCall
             | Mode::Pages(_)
-            | Mode::SseBig => {}
+            | Mode::SseBig
+            | Mode::RefuseBearer(_)
+            | Mode::RefuseCall { .. } => {}
         }
+        respond_to_rpc(&mut stream, mode, &method, &message).await;
+    }
+
+    /// Answers one JSON-RPC request, including the notification and oversized-event variants of the fake server.
+    async fn respond_to_rpc(stream: &mut TcpStream, mode: Mode, method: &str, message: &Value) {
         let Some(id) = message.get("id").cloned() else {
-            respond(&mut stream, 202, &[], "").await;
+            respond(stream, 202, &[], "").await;
             return;
         };
         let mut answer = json!({"jsonrpc": "2.0", "id": id});
-        match rpc_answer(mode, &method, &message) {
+        match rpc_answer(mode, method, message) {
             Ok(result) => answer["result"] = result,
             Err(error) => answer["error"] = error,
         }
@@ -959,17 +1213,17 @@ mod tests {
             && method == "tools/list"
             && message.pointer("/params/cursor").is_none()
         {
-            respond_with_notifications(&mut stream, &answer, matches!(mode, Mode::Flood)).await;
+            respond_with_notifications(stream, &answer, matches!(mode, Mode::Flood)).await;
             return;
         }
         if matches!(mode, Mode::SseBig)
             && method == "tools/list"
             && message.pointer("/params/cursor").is_none()
         {
-            respond_with_one_event(&mut stream, &answer).await;
+            respond_with_one_event(stream, &answer).await;
             return;
         }
-        respond(&mut stream, 200, &[], &answer.to_string()).await;
+        respond(stream, 200, &[], &answer.to_string()).await;
     }
 
     fn text(text: &str) -> Value {
@@ -1026,7 +1280,9 @@ mod tests {
                 | Mode::NotJson
                 | Mode::Notify
                 | Mode::Flood
-                | Mode::BigCall => {
+                | Mode::BigCall
+                | Mode::RefuseBearer(_)
+                | Mode::RefuseCall { .. } => {
                     if message.pointer("/params/cursor").is_none() {
                         Ok(json!({"tools": [{
                             "name": "echo",
@@ -1144,12 +1400,63 @@ mod tests {
         }
     }
 
+    /// Host authentication that renews its token when the server refuses it (task 0.13.0): it renders its tokens
+    /// in order, the last one repeating, and counts the refusals the connector reports to it.
+    struct RenewingAuth {
+        tokens: Vec<&'static str>,
+        current: AtomicUsize,
+        refused: AtomicUsize,
+    }
+
+    impl RenewingAuth {
+        fn new(tokens: &[&'static str]) -> Self {
+            Self {
+                tokens: tokens.to_vec(),
+                current: AtomicUsize::new(0),
+                refused: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl McpAuth for RenewingAuth {
+        fn headers(&self) -> impl Future<Output = Result<McpHeaders, McpError>> + Send {
+            let index = self.current.load(Ordering::SeqCst);
+            let token = self
+                .tokens
+                .get(index)
+                .or_else(|| self.tokens.last())
+                .copied()
+                .unwrap_or("");
+            std::future::ready(Ok(McpHeaders::new().with_bearer(token)))
+        }
+
+        fn refused(&self) -> impl Future<Output = ()> + Send {
+            let _refused = self.refused.fetch_add(1, Ordering::SeqCst);
+            let _renewed = self.current.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(())
+        }
+    }
+
     fn anonymous() -> Arc<StaticAuth> {
         Arc::new(StaticAuth(McpHeaders::new()))
     }
 
     fn connector_for(server: &FakeServer) -> RmcpConnector<StaticAuth> {
         RmcpConnector::new(McpClientConfig::new(&server.url()), anonymous())
+    }
+
+    /// The `tools/call` requests received with `token`, or all of them when `token` is `None`.
+    fn tool_calls(server: &FakeServer, token: Option<&str>) -> Vec<Seen> {
+        server
+            .seen()
+            .into_iter()
+            .filter(|request| {
+                request.method == "tools/call"
+                    && token.is_none_or(|token| {
+                        has_bearer(request.headers.get("authorization").map(String::as_str), token)
+                    })
+            })
+            .collect()
     }
 
     fn assert_send_sync<T: Send + Sync>() {}
@@ -1564,6 +1871,227 @@ mod tests {
             "a 401 without challenge must be Failed, got {error:?}"
         );
         assert_no_secret(&error);
+    }
+
+    // Scenario: un jeton refusé est renouvelé une fois (tâche 0.13.0)
+    #[tokio::test]
+    async fn a_refused_token_is_renewed_once() {
+        let server = FakeServer::start(Mode::RefuseBearer("ancien")).await;
+        let auth = Arc::new(RenewingAuth::new(&["ancien", "neuf"]));
+        let connector = RmcpConnector::new(McpClientConfig::new(&server.url()), Arc::clone(&auth));
+        let value = connector
+            .call_tool("echo", &json!({"msg": "ok"}))
+            .await
+            .expect("the call succeeds with the renewed token");
+        assert_eq!(value, json!("ok"), "the renewed token lets the call through");
+        assert_eq!(
+            auth.refused.load(Ordering::SeqCst),
+            1,
+            "refused is called exactly once"
+        );
+        let seen = server.seen();
+        assert!(
+            seen.first()
+                .is_some_and(|request| request.headers.get("authorization").map(String::as_str)
+                    == Some("Bearer ancien")),
+            "the first attempt carries the refused token, got {seen:?}"
+        );
+        assert!(
+            seen.iter().any(|request| request.method == "tools/call"
+                && request.headers.get("authorization").map(String::as_str) == Some("Bearer neuf")),
+            "the renewed attempt reaches the tool with the new token, got {seen:?}"
+        );
+        assert!(
+            !seen.iter().any(|request| request.method == "tools/call"
+                && request.headers.get("authorization").map(String::as_str) == Some("Bearer ancien")),
+            "the refused token never reaches a tool call, got {seen:?}"
+        );
+    }
+
+    /// A call refused on an already opened session must be retried once with the renewed token. The fake server
+    /// refuses only `tools/call`, so the first session has really been opened before the refusal.
+    async fn assert_open_session_call_refusal(challenge: Option<&'static str>) {
+        let server = FakeServer::start(Mode::RefuseCall {
+            status: 401,
+            bearer: Some("ancien"),
+            challenge,
+        })
+        .await;
+        let auth = Arc::new(RenewingAuth::new(&["ancien", "neuf"]));
+        let connector = RmcpConnector::new(McpClientConfig::new(&server.url()), Arc::clone(&auth));
+        let _tools = connector
+            .list_tools()
+            .await
+            .expect("the first session opens with the old token");
+        let value = connector
+            .call_tool("echo", &json!({"msg": "renewed"}))
+            .await
+            .expect("the refused call succeeds with the renewed token");
+        assert_eq!(value, json!("renewed"), "the renewed call returns its result");
+        assert_eq!(
+            auth.refused.load(Ordering::SeqCst),
+            1,
+            "one refusal renews the authentication"
+        );
+        assert_eq!(
+            tool_calls(&server, Some("ancien")).len(),
+            1,
+            "the old token is refused before tool execution"
+        );
+        assert_eq!(
+            tool_calls(&server, Some("neuf")).len(),
+            1,
+            "the renewed token executes the call once"
+        );
+    }
+
+    // Scenario: un jeton refusé est renouvelé une fois, sur une session déjà ouverte, avec challenge (0.13.0).
+    #[tokio::test]
+    async fn a_401_on_an_open_session_is_renewed_with_a_challenge() {
+        assert_open_session_call_refusal(Some("Bearer realm=\"mcp\"")).await;
+    }
+
+    // Scenario: un jeton refusé est renouvelé une fois, sur une session déjà ouverte, sans challenge (0.13.0).
+    #[tokio::test]
+    async fn a_401_on_an_open_session_is_renewed_without_a_challenge() {
+        assert_open_session_call_refusal(None).await;
+    }
+
+    // Scenario: un 403 sur une session déjà ouverte n'est ni signalé comme refus ni retenté (0.13.0).
+    #[tokio::test]
+    async fn a_403_on_an_open_session_is_not_retried() {
+        let server = FakeServer::start(Mode::RefuseCall {
+            status: 403,
+            bearer: None,
+            challenge: None,
+        })
+        .await;
+        let auth = Arc::new(RenewingAuth::new(&["ancien", "neuf"]));
+        let connector = RmcpConnector::new(McpClientConfig::new(&server.url()), Arc::clone(&auth));
+        let _tools = connector
+            .list_tools()
+            .await
+            .expect("the first session opens with the old token");
+        let error = connector
+            .call_tool("echo", &json!({"msg": "forbidden"}))
+            .await
+            .expect_err("the server refuses the tool call");
+        assert!(
+            matches!(&error, McpError::Failed(text) if text == "the server refused the request (HTTP 403)"),
+            "a 403 is Failed, got {error:?}"
+        );
+        assert_eq!(
+            auth.refused.load(Ordering::SeqCst),
+            0,
+            "a 403 never calls refused"
+        );
+        assert_eq!(
+            tool_calls(&server, None).len(),
+            1,
+            "a 403 makes exactly one tool attempt"
+        );
+        assert!(
+            tool_calls(&server, Some("neuf")).is_empty(),
+            "a 403 does not open a session with a renewed token"
+        );
+    }
+
+    // Scenario: deux refus simultanés ne jettent pas le jeton neuf (0.13.0).
+    #[tokio::test]
+    async fn simultaneous_refusals_reuse_one_renewed_session() {
+        let server = FakeServer::start_with_refusal_barrier(
+            Mode::RefuseCall {
+                status: 401,
+                bearer: Some("ancien"),
+                challenge: Some("Bearer realm=\"mcp\""),
+            },
+            Some(Arc::new(tokio::sync::Barrier::new(2))),
+        )
+        .await;
+        let auth = Arc::new(RenewingAuth::new(&["ancien", "neuf", "autre"]));
+        let connector = RmcpConnector::new(McpClientConfig::new(&server.url()), Arc::clone(&auth));
+        let _tools = connector
+            .list_tools()
+            .await
+            .expect("the first session opens with the old token");
+        let first_arguments = json!({"msg": "a"});
+        let second_arguments = json!({"msg": "b"});
+        let (first, second) = timeout(Duration::from_secs(10), async {
+            tokio::join!(
+                connector.call_tool("echo", &first_arguments),
+                connector.call_tool("echo", &second_arguments)
+            )
+        })
+        .await
+        .expect("both simultaneous calls finish");
+        let first = first.expect("the first call succeeds after the shared renewal");
+        let second = second.expect("the second call succeeds after the shared renewal");
+        assert_eq!(first, json!("a"), "the first call keeps its own result");
+        assert_eq!(second, json!("b"), "the second call keeps its own result");
+        assert_eq!(
+            auth.refused.load(Ordering::SeqCst),
+            1,
+            "only the first refusal of the old generation renews the token"
+        );
+        assert_eq!(
+            tool_calls(&server, Some("ancien")).len(),
+            2,
+            "both old-generation calls are refused before execution"
+        );
+        let renewed = tool_calls(&server, Some("neuf"));
+        assert_eq!(
+            renewed.len(),
+            2,
+            "each call executes exactly once with the renewed token"
+        );
+        let mut messages: Vec<String> = renewed
+            .iter()
+            .map(|request| {
+                request
+                    .message
+                    .pointer("/params/arguments/msg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_owned()
+            })
+            .collect();
+        messages.sort();
+        assert_eq!(
+            messages,
+            vec!["a".to_owned(), "b".to_owned()],
+            "each call is executed once, with its own arguments"
+        );
+        assert!(
+            tool_calls(&server, Some("autre")).is_empty(),
+            "a stale refusal cannot discard the renewed token"
+        );
+    }
+
+    // Scenario: un refus persistant n'est retenté qu'une fois (tâche 0.13.0)
+    #[tokio::test]
+    async fn a_persistent_refusal_is_retried_once() {
+        let server = FakeServer::start(Mode::Status(401, Some("Bearer realm=\"mcp\""))).await;
+        let auth = Arc::new(RenewingAuth::new(&["toujours"]));
+        let connector = RmcpConnector::new(McpClientConfig::new(&server.url()), Arc::clone(&auth));
+        let error = connector
+            .list_tools()
+            .await
+            .expect_err("the server keeps refusing the authentication");
+        assert!(
+            matches!(&error, McpError::Failed(text) if text == "the server requires authentication (HTTP 401)"),
+            "the second refusal is given back as is, got {error:?}"
+        );
+        assert_eq!(
+            auth.refused.load(Ordering::SeqCst),
+            1,
+            "refused is called once, not again after the second refusal"
+        );
+        let attempts = server
+            .methods()
+            .iter()
+            .filter(|method| *method == "initialize")
+            .count();
+        assert_eq!(attempts, 2, "exactly two attempts were made");
     }
 
     #[tokio::test]

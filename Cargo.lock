@@ -117,6 +117,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "async-trait"
+version = "0.1.96"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6491e096401d419d2abba99a285e935e36e791093ff7cb9ce1fc2f45ee595ae6"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 3.0.9",
+]
+
+[[package]]
 name = "atomic-waker"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1915,7 +1926,7 @@ checksum = "4050469837a6ff301cd14c1f8f24f88549e6d548f24f64e2148eb0f72cebc51f"
 
 [[package]]
 name = "lymaille"
-version = "0.12.0"
+version = "0.13.0"
 dependencies = [
  "base64 0.23.1",
  "futures-core",
@@ -1999,13 +2010,15 @@ dependencies = [
 
 [[package]]
 name = "miryad-connectors"
-version = "0.1.1"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1cb7c0a11ef70474d68528ddb86581b75fd8f49ca63dd0b1aefcd11d83994f05"
+checksum = "0035ec0349965d96a6d18524d38fcc0e7ba0fabe773c1ca2f3bd05940799b37e"
 dependencies = [
+ "async-trait",
  "chrono",
  "feed-rs",
  "hex",
+ "ipnet",
  "reqwest 0.12.28",
  "rhai",
  "rustls-pki-types",

@@ -8,6 +8,35 @@ exister avant le tag. Les versions antérieures à 0.9.1 ne sont pas décrites i
 
 ## [Unreleased]
 
+## [0.13.0]
+
+### Ajouté
+
+- `TurnRunner::offered_tools`, `TurnRunner::instructions` et `TurnRunner::run_tool` : les outils et les
+  instructions hors tour, pour un agent externe (vanyline `app/acp#FR-13`). `offered_tools` rend les définitions
+  que le modèle recevrait au prochain tour (`rhai_pad` puis les outils natifs, dont `skill`), dans le même ordre
+  et sous la même forme ; `instructions` rend le texte système que le tour enverrait. Tous deux lisent le contexte
+  du segment courant, celui que la requête envoie : ils ne peuvent pas diverger de ce que le modèle reçoit, et
+  aucun ne rappelle le modèle ni ne modifie l'état. `run_tool(name, arguments, cancel)` exécute un de ces outils
+  comme un appel du modèle (mêmes bornes, même masquage, mêmes événements) et rend `(texte, a échoué)` :
+  `rhai_pad` prend l'argument `script` et suit `run_pad` ; un outil natif suit les mêmes règles de porte de tour,
+  de bail et de sauvegarde que `run_pad` ; un nom que `offered_tools` ne rend pas, ou des arguments illisibles,
+  rendent `(message fixe, true)` sans rien exécuter (`src/runtime/turn.sdd`).
+- `McpAuth::refused` : méthode asynchrone à corps par défaut vide, appelée par le connecteur quand le serveur
+  refuse l'authentification (HTTP 401), avant de redemander les en-têtes ; l'hôte y écarte le jeton qu'il croyait
+  valide. Les implémentations existantes compilent sans changement (`src/modules/mcp_auth.sdd`).
+
+### Modifié
+
+- `miryad-connectors` 0.2 : **rupture** pour les scripts qui lisent des flux. `feed_read` et `feed_poll`
+  passent par une garde réseau : adresses publiques seules, sauf autorisation de l'hôte (`set_feeds_net_policy` ou
+  variables `MIRYAD_FEEDS_*`), et une seule erreur pour tout échec réseau.
+- Le connecteur MCP réel retente **une** fois un listage ou un appel refusé par HTTP 401, à l'ouverture de la
+  session ou à la requête : `McpAuth::refused` est appelé, la session est jetée et les en-têtes redemandés. Le
+  second refus est rendu tel quel (`McpError::Failed`, avec le texte fixe
+  `the server requires authentication (HTTP 401)`). Un 401 est refusé avant exécution : recommencer l'appel est
+  sans effet de bord. Un 403 n'est pas retenté (`src/modules/mcp_client.sdd`).
+
 ## [0.12.0]
 
 ### Ajouté

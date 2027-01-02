@@ -1348,6 +1348,122 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         rhai_pad_definition()
     }
 
+    /// The tool definitions the model would receive at the next turn: `rhai_pad` first, then the registered native
+    /// tools, in the same order and under the same form as the request carries them (`src/runtime/turn.sdd`, 0.13.0,
+    /// an external agent like the ACP of vanyline). They are read from the context of the current segment, the one
+    /// the request builder `build_request` sends, so they cannot diverge from what the model receives. Neither the
+    /// model is called nor the state modified.
+    #[must_use]
+    pub fn offered_tools(&self) -> Vec<Value> {
+        self.request_context().tool_definitions().to_vec()
+    }
+
+    /// The system text the next turn would send: the instructions of the agent and the presentation of the toolsets
+    /// and the skills the host rendered into the segment context (`src/runtime/turn.sdd`, 0.13.0). It is read from
+    /// the context of the current segment, the one the request builder `build_request` sends, so it cannot diverge
+    /// from what the model receives. Neither the model is called nor the state modified.
+    #[must_use]
+    #[expect(
+        clippy::unused_async,
+        reason = "the signature is the contract of src/runtime/turn.sdd (« TurnRunner::instructions() (asynchrone) »); the system text is already rendered in the segment context, so nothing is awaited"
+    )]
+    #[expect(
+        clippy::unused_async_trait_impl,
+        reason = "same signature reason as `unused_async`: the two variants of the lint see the same async signature of src/runtime/turn.sdd"
+    )]
+    pub async fn instructions(&self) -> String {
+        self.request_context().system_prompt().to_owned()
+    }
+
+    /// Runs one of the tools [`Self::offered_tools`] renders, as a call of the model: the same bounds, the same
+    /// masking and the same events, and it gives back the text the model would have received and tells whether the
+    /// call failed (`src/runtime/turn.sdd`, 0.13.0). `rhai_pad` takes the `script` argument and follows
+    /// [`Self::run_pad`]; a native tool follows the same turn gate, lease and save rules as `run_pad`. A name
+    /// `offered_tools` does not render, or arguments that cannot be read, give `(fixed message, true)` without
+    /// running anything: no event, no save, and the state untouched.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::run_pad`]: [`crate::SessionError::TurnActive`] when a turn is already active for the
+    /// session, [`crate::SessionError::TurnLock`] when the turn gate of the host fails for a reason of its own or
+    /// the lease of the run was lost during the call (the event `TurnLeaseLost` is emitted and the state is not
+    /// saved), and [`crate::SessionError::Store`] when the save after the call fails. A refusal of an unknown name
+    /// or of unreadable arguments is a value of the call, not an error.
+    pub async fn run_tool(
+        &mut self,
+        name: &str,
+        arguments: &Value,
+        cancel: &CancelHandle,
+    ) -> SessionResult<(String, bool)> {
+        if name == RHAI_PAD_TOOL {
+            // `rhai_pad` takes the `script` argument and follows `run_pad`; unreadable arguments run nothing and
+            // are a recorded failure, as the missing-script result of the loop.
+            return match arguments.get("script").and_then(Value::as_str) {
+                Some(script) => self.run_pad(script, cancel).await,
+                None => Ok((MISSING_SCRIPT.to_owned(), true)),
+            };
+        }
+        // Only the tools `offered_tools` renders run: a name the next request does not carry is refused with the
+        // fixed message that names the tool, as the loop refuses an unknown call, without running anything.
+        let is_offered = self
+            .offered_tools()
+            .iter()
+            .any(|tool| tool.get("name").and_then(Value::as_str) == Some(name));
+        let Some(tool) = self.natives.get(name).cloned().filter(|_| is_offered) else {
+            return Ok((format!("unknown tool `{name}`"), true));
+        };
+        let permit = self.config.turn_lock.try_begin(self.state.id().clone()).await?;
+        let lost = permit.lost();
+        // The identifier the session would give its next turn, as a turn names itself: the lease-loss event of the
+        // run carries it, as the one of `run_pad`.
+        let turn = self
+            .state
+            .signals()
+            .keys()
+            .next_back()
+            .map_or(TurnId::new(1), |last| last.next());
+        // A run without a turn: the native path only needs the merged cancellation to run the call under it.
+        let run = TurnRun {
+            turn,
+            cancel: TurnCancel::new(cancel, &self.config.cancel, &lost),
+            started: self.config.clock.now(),
+            overrun_sent: false,
+            steps: 0,
+            calls: 0,
+            rhai_errors: 0,
+            empty_retry: false,
+            reasoning_emitted: 0,
+            reasoning_duration_ms: None,
+            stats: Stats::default(),
+            backoff: Backoff::new(),
+            submitted_images: Vec::new(),
+            tool_images_pending: Vec::new(),
+            tool_images_ignored: 0,
+        };
+        let output = self.run_native(tool.as_ref(), arguments, &run).await;
+        // The call failed when the tool answered an error; a cancelled call produced no result, as a cancelled
+        // script is no failure of the pad in `run_pad`.
+        let failed = output
+            .outcome
+            .as_ref()
+            .is_some_and(|outcome| outcome.error().is_some());
+        drop(run);
+        // The lease-loss rule of `run_pad` applies here: the state is not saved, the loss is told by the event,
+        // and the call renders the fixed error.
+        if lost.is_cancelled() {
+            self.emitter.emit(EventKind::TurnLeaseLost { turn });
+            return Err(SessionError::TurnLock("turn lease lost".to_owned()));
+        }
+        // The edits the call asked for apply before the save, as after each tool call of a turn.
+        self.apply_session_edits();
+        if let Some(hook) = &self.before_save {
+            hook(&mut self.state);
+        }
+        self.store.save(&self.state).await?;
+        drop(permit);
+        Ok((output.text, failed))
+    }
+
     /// The `TurnStats` event of the turn, measured from its start to now (`agent-sessions/session#FR-22`).
     fn turn_stats_event(&self, run: &TurnRun, turn: TurnId) -> EventKind {
         let elapsed_ms = self
@@ -1666,17 +1782,23 @@ impl<P: InferenceProvider, C: CompactionStrategy, S: SessionStore> TurnRunner<P,
         }
     }
 
+    /// The context of the current segment: the one the next request carries, `Start`, `Restore` and compaction
+    /// segments included. [`Self::build_request`] sends it, and [`Self::offered_tools`] and [`Self::instructions`]
+    /// read it, so they cannot diverge from what the model receives.
+    fn request_context(&self) -> &SegmentContext {
+        self.state
+            .segments()
+            .last()
+            .map_or(&self.context, Segment::context)
+    }
+
     /// The request for the model: the segment context, the messages of the segment and the replayed reasoning, with the
     /// estimate of its size in tokens. Discarded messages never enter the request, and their reasoning is never
     /// replayed (`agent-sessions/session#FR-16`). The images of the kept user messages are read back by the port and
     /// carried by the request; the estimate counts [`SENT_IMAGE_CHARS`] characters per image actually sent
     /// (`src/session/image.sdd`).
     async fn build_request(&self, submitted: &[ImageRef]) -> (InferenceRequest, u64) {
-        let context = self
-            .state
-            .segments()
-            .last()
-            .map_or(&self.context, Segment::context);
+        let context = self.request_context();
         let mut messages: Vec<Message> = segment_messages(self.state.history())
             .iter()
             .filter(|message| !matches!(message, Message::Discarded { .. }))
@@ -9411,6 +9533,404 @@ mod tests {
             sent,
             &TurnRunner::<ScriptedProvider, Strategy, Arc<InMemoryStore>>::pad_definition(),
             "the pad definition is the one the model receives"
+        );
+    }
+
+    // Scenario: les outils hors tour sont ceux du modèle
+    //
+    // Task (turn.sdd 0.13.0): `offered_tools` and `instructions` read the context of the current segment, the one
+    // `build_request` sends, so they cannot diverge from what the model receives.
+    #[tokio::test]
+    async fn the_out_of_turn_tools_are_the_ones_of_the_model() {
+        let skill: Arc<dyn NativeTool> = Native::fixed("skill", "guide");
+        let context = SegmentContext::new(
+            "instructions of the agent",
+            vec![rhai_pad_definition(), skill.definition()],
+            ModelSnapshot::new("model", ReplayMode::None),
+        );
+        let provider = Arc::new(ScriptedProvider::new(vec![say("done")]));
+        let (mut runner, _parts) = assemble(
+            Arc::clone(&provider),
+            Options {
+                context,
+                ..Options::named("t-offered-tools")
+            },
+        );
+        assert!(
+            runner.with_native_tool(Arc::clone(&skill)).is_ok(),
+            "the skill tool is registered"
+        );
+        let offered = runner.offered_tools();
+        let instructions = runner.instructions().await;
+        assert_eq!(offered.len(), 2, "rhai_pad then the native tool: {offered:?}");
+        assert_eq!(
+            offered.first().and_then(|tool| tool.get("name")),
+            Some(&json!("rhai_pad")),
+            "rhai_pad comes first: {offered:?}"
+        );
+        assert_eq!(
+            offered.get(1).and_then(|tool| tool.get("name")),
+            Some(&json!("skill")),
+            "the native tool follows: {offered:?}"
+        );
+        assert_eq!(
+            offered.get(1),
+            Some(&skill.definition()),
+            "the schema is the one of the tool"
+        );
+        assert_eq!(instructions, "instructions of the agent", "the system text");
+        let output = run(&mut runner, "go").await;
+        assert_eq!(output.outcome(), Outcome::Valid, "the turn is valid");
+        let request = provider
+            .requests()
+            .into_iter()
+            .next()
+            .expect("the turn made one request");
+        assert_eq!(
+            request.tools(),
+            offered.as_slice(),
+            "the tools are the ones the model received, in the same order and form"
+        );
+        assert_eq!(
+            request.system_prompt(),
+            instructions,
+            "the system text is the one the model received"
+        );
+    }
+
+    // Scenario: lire une skill hors tour
+    //
+    // Task (turn.sdd 0.13.0): `run_tool` runs a registered tool as a call of the model — same bounds, same masking,
+    // same events — without any request, under the turn gate and the save rules of `run_pad`.
+    #[tokio::test]
+    async fn reading_a_skill_outside_a_turn_makes_no_request() {
+        let mut redactor = Redactor::new();
+        redactor
+            .add_secret("s3cr3t-value")
+            .expect("a secret can be declared");
+        // The provider counts its requests: its script is empty, so any call would be a permanent error and would
+        // show up in `requests`.
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let skill: Arc<dyn NativeTool> = Native::fixed("skill", "the guide says s3cr3t-value");
+        let context = SegmentContext::new(
+            "instructions of the agent",
+            vec![rhai_pad_definition(), skill.definition()],
+            ModelSnapshot::new("model", ReplayMode::None),
+        );
+        let (mut runner, parts) = assemble(
+            Arc::clone(&provider),
+            Options {
+                redactor,
+                context,
+                ..Options::named("t-skill-outside")
+            },
+        );
+        assert!(
+            runner.with_native_tool(Arc::clone(&skill)).is_ok(),
+            "the skill tool is registered"
+        );
+        let before = roles(&runner);
+        let (text, failed) = runner
+            .run_tool("skill", &json!({"name": "guide"}), &CancelHandle::new())
+            .await
+            .expect("the tool runs");
+        assert!(!failed, "the tool did not fail: {text}");
+        assert!(
+            text.contains("the guide says"),
+            "the text carries the content of the skill: {text}"
+        );
+        assert!(
+            !text.contains("s3cr3t-value"),
+            "the secret never reaches the text: {text}"
+        );
+        assert!(
+            text.contains("*redacted secret*"),
+            "the text is masked as the model would receive it: {text}"
+        );
+        assert!(
+            provider.requests().is_empty(),
+            "no request was made to the provider"
+        );
+        assert_eq!(roles(&runner), before, "the history is unchanged");
+        // The native tool follows the save rules of `run_pad`: the state is saved after the call.
+        let _saved = saved_state(&parts, "t-skill-outside").await;
+    }
+
+    // Scenario: un outil inconnu n'exécute rien
+    //
+    // Task (turn.sdd 0.13.0): a name `offered_tools` does not render gives the fixed message, marked as failed, and
+    // runs nothing: no event, no save, and the state untouched.
+    #[tokio::test]
+    async fn an_unknown_tool_runs_nothing() {
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let skill: Arc<dyn NativeTool> = Native::echo("skill");
+        let context = SegmentContext::new(
+            "instructions of the agent",
+            vec![rhai_pad_definition(), skill.definition()],
+            ModelSnapshot::new("model", ReplayMode::None),
+        );
+        let (mut runner, parts) = assemble(
+            Arc::clone(&provider),
+            Options {
+                context,
+                ..Options::named("t-unknown-tool")
+            },
+        );
+        assert!(
+            runner.with_native_tool(Arc::clone(&skill)).is_ok(),
+            "the skill tool is registered"
+        );
+        let before = roles(&runner);
+        let (text, failed) = runner
+            .run_tool("shell", &json!({}), &CancelHandle::new())
+            .await
+            .expect("the refusal is a value of the call");
+        assert!(failed, "the refusal is marked as failed");
+        assert_eq!(
+            text, "unknown tool `shell`",
+            "the return is the fixed message that names the tool, as in the loop"
+        );
+        assert_eq!(roles(&runner), before, "the state is unchanged");
+        assert!(kinds(&parts).is_empty(), "no event was emitted");
+        assert!(
+            provider.requests().is_empty(),
+            "no request was made to the provider"
+        );
+        assert!(
+            parts
+                .store
+                .load(runner.state().id())
+                .await
+                .expect("the store loads")
+                .is_none(),
+            "nothing was saved"
+        );
+    }
+
+    /// A native tool that loses the lease of the run while it is called, as a script of `run_pad` does with the
+    /// `lose` function (`turn.sdd`, 0.13.0).
+    struct LeaseLosing {
+        name: &'static str,
+        lost: CancelHandle,
+    }
+
+    impl NativeTool for LeaseLosing {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn definition(&self) -> Value {
+            json!({"name": self.name, "description": "a test tool", "parameters": {"type": "object"}})
+        }
+
+        fn call<'call>(
+            &'call self,
+            _arguments: &'call Value,
+            _cancel: &'call CancelHandle,
+        ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + 'call>> {
+            self.lost.cancel();
+            Box::pin(std::future::ready(Ok("done".to_owned())))
+        }
+    }
+
+    // Scenario: run_tool respecte la porte de tour et le bail
+    //
+    // Task (turn.sdd 0.13.0): `run_tool` runs under the turn gate of the session: while a turn is active for the
+    // session, the call is refused with `SessionError::TurnActive` and runs nothing.
+    #[tokio::test]
+    async fn a_run_tool_during_an_active_turn_is_refused() {
+        let called = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let gated = Gated {
+            called: Arc::clone(&called),
+            release: Arc::clone(&release),
+        };
+        let skill: Arc<dyn NativeTool> = Native::fixed("skill", "the guide");
+        let context = SegmentContext::new(
+            "system prompt",
+            vec![rhai_pad_definition(), skill.definition()],
+            ModelSnapshot::new("model", ReplayMode::None),
+        );
+        let (mut first, _first_parts) = assemble(gated, Options::named("t-tool-gate"));
+        let task = tokio::spawn(async move {
+            let output = first.run_turn("first", &CancelHandle::new()).await;
+            (first, output)
+        });
+        called.notified().await;
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut second, second_parts) = assemble(
+            Arc::clone(&provider),
+            Options {
+                context,
+                ..Options::named("t-tool-gate")
+            },
+        );
+        assert!(
+            second.with_native_tool(Arc::clone(&skill)).is_ok(),
+            "the tool is registered"
+        );
+        let refused = second
+            .run_tool("skill", &json!({"name": "guide"}), &CancelHandle::new())
+            .await;
+        assert!(
+            matches!(refused, Err(SessionError::TurnActive(_))),
+            "the tool is refused while a turn is active, got {refused:?}"
+        );
+        assert!(
+            second.state().history().messages().is_empty(),
+            "the refused call changed the history"
+        );
+        assert!(
+            kinds(&second_parts).is_empty(),
+            "the refused call emitted no event"
+        );
+        assert!(provider.requests().is_empty(), "the refused call made no request");
+        release.notify_one();
+        let (_finished, output) = task.await.expect("the first turn task");
+        assert_eq!(
+            output.expect("the first turn").outcome(),
+            Outcome::Valid,
+            "the first turn completes"
+        );
+        let after = second
+            .run_tool("skill", &json!({"name": "guide"}), &CancelHandle::new())
+            .await;
+        assert!(
+            after.is_ok(),
+            "the call runs once the turn released the gate, got {after:?}"
+        );
+    }
+
+    // Scenario: run_tool respecte la porte de tour et le bail
+    //
+    // Task (turn.sdd 0.13.0): a lease lost during the call of a native tool follows the rules of `run_pad`: the
+    // call renders `SessionError::TurnLock`, `TurnLeaseLost` is emitted once and nothing is saved.
+    #[tokio::test]
+    async fn a_run_tool_that_loses_its_lease_saves_nothing() {
+        let gate = Arc::new(TestGate::new(shared_state()));
+        let signal = gate.signal();
+        let lock: Arc<dyn TurnLock> = gate;
+        let losing = signal;
+        let tool: Arc<dyn NativeTool> = Arc::new(LeaseLosing {
+            name: "skill",
+            lost: losing,
+        });
+        let context = SegmentContext::new(
+            "system prompt",
+            vec![rhai_pad_definition(), tool.definition()],
+            ModelSnapshot::new("model", ReplayMode::None),
+        );
+        let options = Options {
+            context,
+            turn_lock: Some(lock),
+            ..Options::named("t-tool-lease")
+        };
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), options);
+        assert!(
+            runner.with_native_tool(Arc::clone(&tool)).is_ok(),
+            "the tool is registered"
+        );
+        let error = runner
+            .run_tool("skill", &json!({"text": "x"}), &CancelHandle::new())
+            .await
+            .expect_err("the lost lease is an error of the call");
+        assert!(
+            matches!(&error, SessionError::TurnLock(reason) if reason == "turn lease lost"),
+            "the call renders the fixed lease-loss error: {error:?}"
+        );
+        assert_eq!(
+            kinds(&parts)
+                .iter()
+                .filter(|kind| matches!(kind, EventKind::TurnLeaseLost { .. }))
+                .count(),
+            1,
+            "TurnLeaseLost is emitted once"
+        );
+        assert!(
+            parts
+                .store
+                .load(runner.state().id())
+                .await
+                .expect("the store loads")
+                .is_none(),
+            "the storage received no save for this run"
+        );
+    }
+
+    // Must (turn.sdd 0.13.0, précision) : `rhai_pad` est toujours offert à `run_tool`, comme à la boucle ; un
+    // appel annulé rend `(texte, false)`.
+    //
+    // Task (turn.sdd 0.13.0): a call cancelled during the run gives back the cancelled text, not marked as failed,
+    // as a cancelled script is no failure of the pad in `run_pad`.
+    #[tokio::test]
+    async fn a_cancelled_run_tool_call_is_not_a_failure() {
+        let slow: Arc<dyn NativeTool> = Native::waiting("slow");
+        let context = SegmentContext::new(
+            "system prompt",
+            vec![rhai_pad_definition(), slow.definition()],
+            ModelSnapshot::new("model", ReplayMode::None),
+        );
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut runner, _parts) = assemble(
+            Arc::clone(&provider),
+            Options {
+                context,
+                ..Options::named("t-cancel-tool")
+            },
+        );
+        assert!(
+            runner.with_native_tool(Arc::clone(&slow)).is_ok(),
+            "the native tool is registered"
+        );
+        let cancel = CancelHandle::new();
+        let trigger = cancel.clone();
+        let arguments = json!({});
+        let (result, ()) = tokio::join!(runner.run_tool("slow", &arguments, &cancel), async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            trigger.cancel();
+        });
+        let (text, failed) = result.expect("a cancelled call is not an error");
+        assert!(!failed, "a cancelled call is not a failure: {text}");
+        assert_eq!(
+            text, "tool call cancelled",
+            "the text says the call was cancelled, as the loop records it"
+        );
+    }
+
+    // Must (turn.sdd 0.13.0, précision) : `rhai_pad` est toujours offert à `run_tool`, comme à la boucle.
+    //
+    // Task (turn.sdd 0.13.0): `rhai_pad` without the `script` argument is a recorded failure: the fixed message
+    // that says the script is missing, marked as failed, and nothing runs.
+    #[tokio::test]
+    async fn a_run_tool_rhai_pad_without_a_script_fails() {
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (mut runner, parts) = assemble(Arc::clone(&provider), Options::named("t-no-script"));
+        let before = roles(&runner);
+        let (text, failed) = runner
+            .run_tool(RHAI_PAD_TOOL, &json!({}), &CancelHandle::new())
+            .await
+            .expect("the missing script is a value of the call");
+        assert!(failed, "the call is marked as failed");
+        assert_eq!(
+            text,
+            super::MISSING_SCRIPT,
+            "the text is the fixed message of the loop"
+        );
+        assert_eq!(roles(&runner), before, "the state is unchanged");
+        assert!(kinds(&parts).is_empty(), "no event was emitted");
+        assert!(
+            parts
+                .store
+                .load(runner.state().id())
+                .await
+                .expect("the store loads")
+                .is_none(),
+            "nothing was saved"
+        );
+        assert!(
+            provider.requests().is_empty(),
+            "no request was made to the provider"
         );
     }
 }
