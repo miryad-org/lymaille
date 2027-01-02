@@ -51,6 +51,7 @@ Raises:
   Les échecs du modèle ne sont pas des erreurs de la fonction : ils donnent un @TurnOutput d'issue `Failed` (erreur permanente ou débordement non résolu) après avoir émis `TurnEnded`.
 
 Must:
+  0.13.0 (précision) : `rhai_pad` est toujours offert à `run_tool`, comme à la boucle ; un appel annulé rend `(texte, false)`.
   0.13.0, outils et instructions hors tour (agent externe, vanyline `app/acp#FR-13`, `DEC-10`, `DEC-11`) :
     `TurnRunner::offered_tools()` rend les définitions d'outils que le modèle recevrait au prochain tour (`rhai_pad` puis les outils natifs
     enregistrés, dont `skill`), dans le même ordre et sous la même forme ; `TurnRunner::instructions()` (asynchrone) rend le texte système que ce
@@ -544,7 +545,14 @@ Scenario: le temps de réflexion est mesuré
   When le tour se termine
   Then le raisonnement persisté dure 2000 ms
 
+Scenario: run_tool respecte la porte de tour et le bail
+  Given un outil natif, d'abord pendant un tour actif, puis avec un bail perdu pendant l'appel
+  When `run_tool` est appelé
+  Then le premier rend `SessionError::TurnActive` sans rien exécuter ; le second rend `SessionError::TurnLock`, émet
+    `TurnLeaseLost` et ne sauvegarde rien
+
 Tasks:
+  [ ] 0.13.0 tests de run_tool : porte de tour, bail perdu, annulation, `rhai_pad` sans `script` ; tests d'abord.
   [ ] 0.13.0 `offered_tools`, `instructions`, `run_tool` hors tour ; tests d'abord.
   [x] 0.12.0 mesurer la durée du raisonnement ; après history ; test d'abord.
   [x] 0.11.0 corrections de `run_pad` (bail perdu, éditions de session, images) et test de `pad_definition` ; tests d'abord.
