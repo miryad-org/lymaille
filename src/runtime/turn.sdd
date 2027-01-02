@@ -552,8 +552,10 @@ Scenario: run_tool respecte la porte de tour et le bail
     `TurnLeaseLost` et ne sauvegarde rien
 
 Tasks:
-  [ ] 0.13.0 tests de run_tool : porte de tour, bail perdu, annulation, `rhai_pad` sans `script` ; tests d'abord.
-  [ ] 0.13.0 `offered_tools`, `instructions`, `run_tool` hors tour ; tests d'abord.
+  [x] 0.13.0 tests de run_tool : porte de tour, bail perdu, annulation, `rhai_pad` sans `script` ; tests d'abord.
+      Validé 2027-01-02 (validator Sonnet PASS).
+  [x] 0.13.0 `offered_tools`, `instructions`, `run_tool` hors tour ; tests d'abord.
+      Validé 2027-01-02 (validator Sonnet PASS).
   [x] 0.12.0 mesurer la durée du raisonnement ; après history ; test d'abord.
   [x] 0.11.0 corrections de `run_pad` (bail perdu, éditions de session, images) et test de `pad_definition` ; tests d'abord.
       Validé 2027-01-01 (validator Sonnet PASS, `scripts/check` complet).

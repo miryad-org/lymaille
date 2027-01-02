@@ -170,8 +170,10 @@ Scenario: deux refus simultanés ne jettent pas le jeton neuf
   Then refused a été appelé une fois, les deux appels réussissent avec `neuf`, et chacun n'a été exécuté qu'une fois
 
 Tasks:
-  [ ] 0.13.0 refus simultanés, et tests du 401 sur session déjà ouverte (avec et sans challenge) et du 403 (aucun refused, une seule tentative) ; tests d'abord.
-  [ ] 0.13.0 après un HTTP 401 : `refused`, nouvelle session, une seule nouvelle tentative ; tests d'abord avec le faux serveur HTTP.
+  [x] 0.13.0 refus simultanés, et tests du 401 sur session déjà ouverte (avec et sans challenge) et du 403 (aucun refused, une seule tentative) ; tests d'abord.
+      Validé 2027-01-02 (validator Sonnet PASS).
+  [x] 0.13.0 après un HTTP 401 : `refused`, nouvelle session, une seule nouvelle tentative ; tests d'abord avec le faux serveur HTTP.
+      Validé 2027-01-02 (validator Sonnet PASS).
   [x] Délai de requête rendu en @McpError::TimedOut (2027-01-01) ; le test existant du délai est à adapter.
   [x] 0.12.0 convertir le JSON rendu en texte ; test d'abord.
   [x] #1 Instruire et épingler `rmcp` (cargo add, version exacte à jour, vérification `cargo tree -e features -p rmcp` : ni `schemars`, ni `server`, ni processus ; `cargo tree -d` ; `cargo deny check` avec `ISC`), puis tests et implémentation. Le faux serveur des tests est un serveur HTTP minimal écrit sur `tokio::net::TcpListener` (JSON-RPC `initialize`, `notifications/initialized`, `tools/list`, `tools/call` ; réponses `application/json`), car aucune dépendance de serveur HTTP n'est admise.
